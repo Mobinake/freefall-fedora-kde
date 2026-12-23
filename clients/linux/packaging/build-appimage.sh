@@ -61,7 +61,7 @@ rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 install -m 0755 "$CARGO_TARGET_DIR/release/freefall-linux" "$APPDIR/usr/bin/freefall-linux"
 install -m 0755 "$ROOT/clients/linux/packaging/AppRun" "$APPDIR/AppRun"
-install -m 0644 "$ROOT/clients/linux/packaging/freefall.desktop" "$APPDIR/freefall.desktop"
+install -m 0644 "$ROOT/clients/linux/packaging/freefall.desktop" "$APPDIR/ai.freefall.app.desktop"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/freefall.svg"
 if [ -n "$FEATURES" ]; then
   # AppRun checks for the host's libpipewire before it starts the client
@@ -89,7 +89,7 @@ done
 
 echo "5/6 no build machine paths in what we ship"
 SITE=$(echo "$APPDIR"/python/lib/python3*/site-packages)
-OURS=("$APPDIR/usr" "$APPDIR/AppRun" "$APPDIR/freefall.desktop" "$SITE/freefall" "$SITE"/freefall-*.dist-info)
+OURS=("$APPDIR/usr" "$APPDIR/AppRun" "$APPDIR/ai.freefall.app.desktop" "$SITE/freefall" "$SITE"/freefall-*.dist-info)
 LEAKS=$(grep -rlF --binary-files=text -e "$HOME" -e "$ROOT" "${OURS[@]}" || true)
 if [ -n "$LEAKS" ]; then
   echo "build machine paths found in:" >&2

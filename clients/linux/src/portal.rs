@@ -22,6 +22,8 @@ pub const SOURCE_WINDOW: u32 = 2;
 /// RemoteDesktop device types.
 pub const DEVICE_KEYBOARD: u32 = 1;
 pub const DEVICE_POINTER: u32 = 2;
+/// ScreenCast cursor mode: hidden (not drawn into frames).
+pub const CURSOR_HIDDEN: u32 = 1;
 /// ScreenCast cursor mode: drawn into the frames (so the model sees it).
 pub const CURSOR_EMBEDDED: u32 = 2;
 /// How long a started stream may take to deliver its first frame.
@@ -159,14 +161,103 @@ pub fn stream_failed(error: &str) -> String {
     }
 }
 
-/// Whether a failed `SelectSources` with `CURSOR_EMBEDDED` should be tried
-/// again without a cursor mode. User cancels, timeouts, and a disconnected
-/// portal are final.
+/// Picks the preferred ScreenCast `cursor_mode` from the portal's
+/// `AvailableCursorModes` bitmask: embedded (2) when available, else hidden
+/// (1), else omit the option.
+pub fn select_cursor_mode(available: Option<u32>) -> Option<u32> {
+    let modes = available?;
+    if modes & CURSOR_EMBEDDED != 0 {
+        Some(CURSOR_EMBEDDED)
+    } else if modes & CURSOR_HIDDEN != 0 {
+        Some(CURSOR_HIDDEN)
+    } else {
+        None
+    }
+}
+
+/// Whether a failed `SelectSources` with a `cursor_mode` should be tried
+/// again without one. Only retries for errors indicating an unsupported or
+/// invalid cursor mode / argument; user cancels, timeouts, disconnects, and
+/// unrelated portal errors are final.
 pub fn retry_without_cursor(error: &str) -> bool {
-    !(error.contains("cancelled")
-        || error.contains("did not answer")
-        || error.contains("timed out")
-        || error.contains("the portal went away"))
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("cancelled")
+        || lower.contains("did not answer")
+        || lower.contains("timed out")
+        || lower.contains("the portal went away")
+    {
+        return false;
+    }
+    lower.contains("cursor")
+        || lower.contains("invalid")
+        || lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("unknown property")
+        || lower.contains("unknown option")
+}
+
+/// Computes `(effective_stride, needed_bytes)` for a 32-bit RGB frame using
+/// checked arithmetic. Rejects empty dimensions, strides narrower than one
+/// pixel row, and overflowing sizes.
+pub fn frame_bytes_needed(width: u32, height: u32, stride: i32) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
+    let effective_stride = if stride > 0 {
+        usize::try_from(stride).ok()?
+    } else {
+        row_bytes
+    };
+    if effective_stride < row_bytes {
+        return None;
+    }
+    let rows_before_last = usize::try_from(height - 1).ok()?;
+    let needed = effective_stride.checked_mul(rows_before_last)?.checked_add(row_bytes)?;
+    Some((effective_stride, needed))
+}
+
+/// Validates chunk bounds for a mapped buffer and returns the exact `needed`
+/// frame slice starting at `offset`.
+pub fn checked_frame_bytes(bytes: &[u8], offset: usize, size: usize, needed: usize) -> Option<&[u8]> {
+    if size < needed {
+        return None;
+    }
+    let chunk_end = offset.checked_add(size)?;
+    if chunk_end > bytes.len() {
+        return None;
+    }
+    let end = offset.checked_add(needed)?;
+    bytes.get(offset..end)
+}
+
+/// Computes `(mmap_offset, mmap_len, slice_offset)` for a DMA-BUF mapping,
+/// aligning `mapoffset` down to `page_size` and validating bounds and overflow.
+pub fn dmabuf_map_range(
+    mapoffset: usize,
+    offset: usize,
+    size: usize,
+    len: usize,
+    max: usize,
+    page_size: usize,
+) -> Option<(i64, usize, usize)> {
+    if len == 0 || page_size == 0 || (size > 0 && size < len) {
+        return None;
+    }
+    if size > 0 {
+        mapoffset.checked_add(size)?;
+    }
+    mapoffset.checked_add(offset)?.checked_add(len)?;
+    // why: spa_data.maxsize describes the region starting at mapoffset, not byte 0 of the fd
+    let region_end = offset.checked_add(len)?;
+    if max > 0 && region_end > max {
+        return None;
+    }
+    let base = mapoffset - (mapoffset % page_size);
+    let slice_offset = (mapoffset - base).checked_add(offset)?;
+    let map_len = slice_offset.checked_add(len)?;
+    let base_i64 = i64::try_from(base).ok()?;
+    Some((base_i64, map_len, slice_offset))
 }
 
 /// Records why a frame was dropped before the first frame arrived.
@@ -379,15 +470,77 @@ mod tests {
     }
 
     #[test]
-    fn retry_without_cursor_stops_on_cancel_timeout_and_disconnect() {
-        assert!(retry_without_cursor("the portal request failed"));
+    fn select_cursor_mode_prefers_embedded_then_hidden_then_none() {
+        assert_eq!(
+            select_cursor_mode(Some(CURSOR_HIDDEN | CURSOR_EMBEDDED)),
+            Some(CURSOR_EMBEDDED)
+        );
+        assert_eq!(select_cursor_mode(Some(CURSOR_EMBEDDED | 4)), Some(CURSOR_EMBEDDED));
+        assert_eq!(select_cursor_mode(Some(CURSOR_HIDDEN | 4)), Some(CURSOR_HIDDEN));
+        assert_eq!(select_cursor_mode(Some(4)), None);
+        assert_eq!(select_cursor_mode(Some(0)), None);
+        assert_eq!(select_cursor_mode(None), None);
+    }
+
+    #[test]
+    fn retry_without_cursor_only_retries_cursor_or_invalid_argument_errors() {
         assert!(retry_without_cursor("portal: unsupported cursor_mode"));
+        assert!(retry_without_cursor("portal: Invalid argument"));
+        assert!(retry_without_cursor("portal: option not supported"));
+        assert!(retry_without_cursor("portal: unknown cursor option"));
+        assert!(!retry_without_cursor("the portal request failed"));
+        assert!(!retry_without_cursor("unknown error"));
+        assert!(!retry_without_cursor("permission denied"));
         assert!(!retry_without_cursor("the user cancelled the portal dialog"));
         assert!(!retry_without_cursor(
             "the portal did not answer SelectSources within 120 s"
         ));
         assert!(!retry_without_cursor("request timed out"));
         assert!(!retry_without_cursor("the portal went away"));
+    }
+
+    #[test]
+    fn frame_bytes_needed_checks_dimensions_stride_and_overflow() {
+        assert_eq!(frame_bytes_needed(10, 4, 0), Some((40, 160)));
+        assert_eq!(frame_bytes_needed(10, 4, 64), Some((64, 232)));
+        assert_eq!(frame_bytes_needed(0, 4, 0), None);
+        assert_eq!(frame_bytes_needed(10, 0, 0), None);
+        assert_eq!(frame_bytes_needed(10, 4, 39), None);
+        assert_eq!(frame_bytes_needed(u32::MAX, 2, i32::MAX), None);
+        assert_eq!(frame_bytes_needed(u32::MAX, u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn checked_frame_bytes_returns_exact_needed_slice_within_bounds() {
+        let buf: Vec<u8> = (0..32).collect();
+        assert_eq!(checked_frame_bytes(&buf, 4, 16, 12), Some(&buf[4..16]));
+        assert_eq!(checked_frame_bytes(&buf, 4, 12, 12), Some(&buf[4..16]));
+        assert_eq!(checked_frame_bytes(&buf, 4, 11, 12), None);
+        assert_eq!(checked_frame_bytes(&buf, 24, 12, 12), None);
+        assert_eq!(checked_frame_bytes(&buf, 4, 30, 12), None);
+        assert_eq!(checked_frame_bytes(&buf, usize::MAX, 12, 12), None);
+    }
+
+    #[test]
+    fn dmabuf_map_range_aligns_mapoffset_and_checks_bounds_and_overflow() {
+        // Page-aligned and unaligned mapoffset.
+        assert_eq!(dmabuf_map_range(0, 10, 20, 20, 8192, 4096), Some((0, 30, 10)));
+        assert_eq!(dmabuf_map_range(4096, 10, 20, 20, 8192, 4096), Some((4096, 30, 10)));
+        assert_eq!(dmabuf_map_range(4106, 8, 20, 20, 8192, 4096), Some((4096, 38, 18)));
+        // size == 0 is allowed when unknown.
+        assert_eq!(dmabuf_map_range(4096, 0, 0, 4096, 8192, 4096), Some((4096, 4096, 0)));
+        // size > 0 && size < len is rejected.
+        assert_eq!(dmabuf_map_range(0, 0, 19, 20, 8192, 4096), None);
+        // spa_data.maxsize is relative to mapoffset, not byte 0 of the fd.
+        assert_eq!(dmabuf_map_range(4096, 0, 4096, 4096, 4096, 4096), Some((4096, 4096, 0)));
+        // offset + len > max is rejected.
+        assert_eq!(dmabuf_map_range(4096, 16, 4096, 4096, 4096, 4096), None);
+        // Overflow on mapoffset + size or mapoffset + offset + len.
+        assert_eq!(dmabuf_map_range(usize::MAX, 0, 1, 1, 0, 4096), None);
+        assert_eq!(dmabuf_map_range(4096, usize::MAX, 0, 1, 0, 4096), None);
+        // Empty len or zero page_size.
+        assert_eq!(dmabuf_map_range(0, 0, 0, 0, 8192, 4096), None);
+        assert_eq!(dmabuf_map_range(0, 0, 0, 4, 8192, 0), None);
     }
 
     #[test]

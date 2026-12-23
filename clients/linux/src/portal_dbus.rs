@@ -36,6 +36,8 @@ type Options<'a> = HashMap<&'a str, Value<'a>>;
 pub struct Portal {
     conn: Connection,
     tokens: u32,
+    app_id: String,
+    registered: Result<(), String>,
 }
 
 /// A portal method call itself (not the user's answer) must not hang.
@@ -50,7 +52,41 @@ impl Portal {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
-        Ok(Portal { conn, tokens: 0 })
+        // An unsandboxed client must name an app id on the bus before calling
+        // portals such as GlobalShortcuts (public #906). Registering must be
+        // the connection's first portal call and is best-effort: older portals
+        // have no Registry, and KDE/wlroots may not require a .desktop file.
+        let app_id = monitor::app_id(std::env::var("FREEFALL_APP_ID").ok());
+        let registered = conn
+            .call_method(
+                Some(DESTINATION),
+                OBJECT,
+                Some("org.freedesktop.host.portal.Registry"),
+                "Register",
+                &(app_id.as_str(), Options::new()),
+            )
+            .map(|_| ())
+            .map_err(e);
+        Ok(Portal {
+            conn,
+            tokens: 0,
+            app_id,
+            registered,
+        })
+    }
+
+    fn available_cursor_modes(&self) -> Option<u32> {
+        let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&self.conn)
+            .destination(DESTINATION)
+            .ok()?
+            .path(OBJECT)
+            .ok()?
+            .interface(SC)
+            .ok()?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .ok()?;
+        proxy.get_property::<u32>("AvailableCursorModes").ok()
     }
 
     fn token(&mut self) -> String {
@@ -196,25 +232,26 @@ impl Portal {
             add_restore(&mut o, remote, restore::Step::SelectDevices, restore_token);
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
-        let sources = |token: &str, cursor: bool| {
+        let cursor_mode = portal::select_cursor_mode(self.available_cursor_modes());
+        let sources = |token: &str, mode: Option<u32>| {
             let mut o = Options::new();
             o.insert("handle_token", Value::from(token.to_string()));
             o.insert("types", Value::from(portal::source_type(private)));
             o.insert("multiple", Value::from(false));
-            if cursor {
-                o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+            if let Some(m) = mode {
+                o.insert("cursor_mode", Value::from(m));
             }
             add_restore(&mut o, remote, restore::Step::SelectSources, restore_token);
             o
         };
         let token = self.token();
-        if let Err(err) = self.request(SC, "SelectSources", &token, &(&handle, sources(&token, true))) {
-            if !portal::retry_without_cursor(&err) {
+        if let Err(err) = self.request(SC, "SelectSources", &token, &(&handle, sources(&token, cursor_mode))) {
+            if cursor_mode.is_none() || !portal::retry_without_cursor(&err) {
                 return Err(err);
             }
-            // Some backends do not offer an embedded cursor: ask without it.
+            // Some backends advertise a cursor mode they reject: ask without it.
             let token = self.token();
-            self.request(SC, "SelectSources", &token, &(&handle, sources(&token, false)))?;
+            self.request(SC, "SelectSources", &token, &(&handle, sources(&token, None)))?;
         }
         let token = self.token();
         let mut o = Options::new();
@@ -555,23 +592,13 @@ impl Input for RemoteInput {
 pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
-    // An unsandboxed client must name an app id on the bus before it can bind
-    // GlobalShortcuts; GNOME refuses with "An app id is required" (public
-    // #906). Registering must be the connection's first portal call, and it
-    // is best-effort: older portals have no Registry (monitor::bind_error).
-    let app_id = monitor::app_id(std::env::var("FREEFALL_APP_ID").ok());
-    let registered = p
-        .conn
-        .call_method(
-            Some(DESTINATION),
-            OBJECT,
-            Some("org.freedesktop.host.portal.Registry"),
-            "Register",
-            &(app_id.as_str(), Options::new()),
-        )
-        .map(|_| ())
-        .map_err(e);
     let session = p.create_session(GS)?;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(DESTINATION)
+        .map_err(e)?
+        .build();
+    let signals = zbus::blocking::MessageIterator::for_match_rule(rule, &p.conn, None).map_err(e)?;
     let token = p.token();
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
@@ -586,39 +613,42 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
             &token,
             &(ObjectPath::from(&session), shortcuts, "", o),
         )
-        .map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
+        .map_err(|err| monitor::bind_error(err, &p.app_id, &p.registered))?;
     // Only a shortcut the compositor bound to real keys can stop the agent.
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-    let keys = monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
-    let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
-        .destination(DESTINATION)
-        .map_err(e)?
-        .path(OBJECT)
-        .map_err(e)?
-        .interface(GS)
-        .map_err(e)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .map_err(e)?;
-    let activated = proxy.receive_signal("Activated").map_err(e)?;
+    let keys = monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &p.app_id, &p.registered))?;
     std::thread::Builder::new()
         .name("freefall-stop-shortcut".into())
         .spawn(move || {
             let _keep = (p, session.clone());
-            for msg in activated {
-                let Ok((handle, id, _ts, _o)) = msg
-                    .body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
-                else {
-                    continue;
-                };
-                if handle != session {
-                    continue;
-                }
-                if let Some(ev) = monitor::shortcut_activated(&id)
-                    && tx.send(ev).is_err()
+            for item in signals {
+                let Ok(msg) = item else { continue };
+                let header = msg.header();
+                let iface = header.interface().map(|i| i.as_str());
+                let member = header.member().map(|m| m.as_str());
+                let path = header.path().map(|p| p.as_str());
+                if iface == Some("org.freedesktop.portal.Session")
+                    && member == Some("Closed")
+                    && path == Some(session.as_str())
                 {
+                    let _ = tx.send(monitor::Signal::Stop);
                     return;
+                }
+                if iface == Some(GS) && member == Some("Activated") && path == Some(OBJECT) {
+                    let Ok((handle, id, _ts, _o)) =
+                        msg.body()
+                            .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                    else {
+                        continue;
+                    };
+                    if handle != session {
+                        continue;
+                    }
+                    if let Some(ev) = monitor::shortcut_activated(&id)
+                        && tx.send(ev).is_err()
+                    {
+                        return;
+                    }
                 }
             }
         })

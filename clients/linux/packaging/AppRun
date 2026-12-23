@@ -5,6 +5,7 @@
 #                                      none is running, then the client
 #   Freefall.AppImage brain [flags]    run only the brain (loopback)
 #   Freefall.AppImage client [flags]   run only the client
+#   Freefall.AppImage doctor [flags]   run the bundled brain's doctor check
 #   Freefall.AppImage stop             stop the running client (works on every
 #                                      desktop; bind it to a key)
 #
@@ -57,6 +58,7 @@ need_pipewire() {
 case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
+  doctor) shift; exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' doctor "$@" ;;
   # Only writes the stop file: no brain is started and no screen is opened
   # (the client binary still needs PipeWire's library to load).
   stop) shift; need_pipewire; exec "$CLIENT" stop "$@" ;;
@@ -117,10 +119,16 @@ until listening; do
 done
 # Wait in the shell so it can run a signal trap without waiting for a foreground client.
 # Save stdin before the shell gives the asynchronous command /dev/null.
-{
-  "$CLIENT" "$@" <&3 3<&- &
+# Guard against fd 0 being closed under `set -eu` (e.g. desktop launchers).
+if (exec 3<&0) 2>/dev/null; then
+  {
+    "$CLIENT" "$@" <&3 3<&- &
+    CLIENT_PID=$!
+  } 3<&0
+else
+  "$CLIENT" "$@" </dev/null &
   CLIENT_PID=$!
-} 3<&0
+fi
 status=0
 wait "$CLIENT_PID" || status=$?
 CLIENT_PID=
