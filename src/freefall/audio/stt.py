@@ -1,6 +1,7 @@
 """Pluggable speech-to-text. Specs:
 
   openai:<model>          OpenAI /v1/audio/transcriptions (e.g. gpt-4o-mini-transcribe)
+  openrouter:<model>      OpenRouter /api/v1/audio/transcriptions (e.g. openai/whisper-large-v3-turbo)
   groq:<model>            any OpenAI-compatible transcription endpoint via base_urls
   gemini:<model>          Google Gemini generateContent with inline WAV audio
   whisper-local[:<model>] a Whisper server on this Mac (whisper.cpp or faster-whisper),
@@ -79,14 +80,23 @@ def language_name(code: str | None) -> str:
     return LANGUAGES.get(base, base)
 
 
-VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
+VENDOR_LABELS = {
+    "openai": "OpenAI",
+    "openrouter": "OpenRouter",
+    "groq": "Groq",
+    "deepseek": "DeepSeek",
+    "gemini": "Gemini",
+}
 
 
 class MissingSTTKey(RuntimeError):
     """The configured speech-to-text vendor has no key."""
 
-    def __init__(self, name: str):
-        super().__init__(f"no API key for STT {name}")
+    def __init__(self, name: str, key_envs: tuple[str, ...] | list[str] = ()):
+        msg = f"no API key for STT {name}"
+        if key_envs:
+            msg = f"{msg} (set {' or '.join(key_envs)})"
+        super().__init__(msg)
         vendor = split_spec(name)[0]
         self.vendor_label = VENDOR_LABELS.get(vendor, vendor)
 
@@ -121,11 +131,20 @@ KEYLESS_VENDORS = {"openai-compatible"}
 
 
 class OpenAITranscription:
-    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str = "openai", language: str = ""):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        vendor: str = "openai",
+        language: str = "",
+        key_envs: tuple[str, ...] | list[str] = (),
+    ):
         self.model = model
         self.vendor = vendor
         self.name = f"{vendor}:{model}"
         self._key = api_key
+        self._key_envs = tuple(key_envs)
         self.base_url = base_url
         self.language = normalize_language(language)
         self.last_ms = 0.0
@@ -143,7 +162,7 @@ class OpenAITranscription:
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         if self.key_missing:
-            raise MissingSTTKey(self.name)
+            raise MissingSTTKey(self.name, self._key_envs)
         t0 = time.perf_counter()
         data = self.form()
         self.last_request = data
@@ -425,8 +444,15 @@ def make_stt(spec: str, config: Config) -> STT:
         return OffSTT()
     if vendor == LOCAL_VENDOR:
         return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
-    if vendor in {"openai", "groq", "openai-compatible"}:
-        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
+    if vendor in {"openai", "openrouter", "groq", "openai-compatible"}:
+        return OpenAITranscription(
+            model,
+            config.api_key(vendor),
+            config.base_url(vendor),
+            vendor,
+            language,
+            key_envs=config.key_envs.get(vendor, ()),
+        )
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
     if is_local(spec):
