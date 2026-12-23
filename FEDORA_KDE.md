@@ -31,6 +31,10 @@ Based on upstream `main` (`9c4912d`):
 7. **Restore tokens & symlink hardening (`restore.rs`, `stopfile.rs`, `portal_dbus.rs`):** Preserves valid `restore_token` files on unrelated errors, adds unique `.tmp` suffixes, shares `restore::private_dir` with `stopfile.rs` (`symlink_metadata` before `0o700`), and restricts `stopfile::check` to regular files.
 8. **AppImage UX & safety (`AppRun`, `freefall.desktop`, `build-appimage.sh`):** Guards `AppRun` stdin duplication against closed fd 0 under `set -eu`, adds `Freefall.AppImage doctor`, sets `Exec=freefall-linux`, and packages the desktop entry as `ai.freefall.app.desktop` matching `DEFAULT_APP_ID`.
 
+### Floating Desktop GUI (PySide6 / Qt 6)
+12. **Native floating buddy pill & popover (`clients/linux/gui/`):** Translucent dark-glass floating pill (`DropMark` SVG teardrop with live state glyphs: `idle`, `connecting`, `listening`, `thinking`, `working`, `waiting`, `paused`, `done`, `error`, plus Private-mode lock badge), draggable and always-on-top via XWayland (`xcb`, `--wayland` override), expandable `360px` command card, `Dry-run | Background | Guide | Fake` mode pills, click-only `ConfirmPill` countdown ring, consent banner, selectable plain-text answer/error card, step timeline, `Settings` dialog storing API keys in `0600` `~/.config/freefall/secrets.env` (never on argv), and dynamic KDE system tray (`QSystemTrayIcon`).
+13. **Real-time JSONL events & fail-closed stdin control (`clients/core/src/{runner,session}.rs`, `clients/linux/src/lib.rs`):** Optional `--events-json` (flushed JSONL events on stdout, diagnostics on stderr) and `--confirm-stdin` (fail-closed `consent`, `confirm`, `stop` replies). Also surfaces `BrainEvent::Error` (`task`, `timeout`, API errors) immediately and returns non-zero instead of silently exiting `0`.
+14. **KDE menu launcher & `GlobalShortcuts` (`ai.freefall.app.desktop`):** Installing `ai.freefall.app.desktop` in `~/.local/share/applications/` and `freefall.svg` in `~/.local/share/icons/hicolor/scalable/apps/` launches the floating GUI (`AppRun gui`) and resolves `org.freedesktop.portal.Error.NotAllowed: An app id is required` so KWin binds `Meta+Esc` natively.
 ### Python Brain & CLI
 9. **`local_platform()` returns `"linux"` (`platforms.py`):** Stops defaulting Linux to macOS shortcuts, safety rules, and prompts.
 10. **Native Linux `freefall doctor` (`cli.py`):** Checks `WAYLAND_DISPLAY`/`DISPLAY`, `libpipewire-0.3.so.0`, `xdg-desktop-portal` + KDE backend, and AT-SPI/D-Bus without importing Quartz, calling `/usr/bin/defaults`, or printing `x-apple.systempreferences:` links.
@@ -71,6 +75,24 @@ Output: `.scratch/appimage/Freefall-x86_64.AppImage` (~73 MB, zstd-compressed, b
 ### Run on Fedora 45
 
 ```bash
+# Install desktop launcher + icon (enables KDE app menu & KWin Meta+Esc GlobalShortcut)
+install -Dm644 clients/linux/packaging/freefall.svg ~/.local/share/icons/hicolor/scalable/apps/freefall.svg
+cat > ~/.local/share/applications/ai.freefall.app.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=Freefall
+Comment=Floating computer-use agent for Linux (Wayland & PipeWire)
+Exec=$PWD/.scratch/appimage/Freefall-x86_64.AppImage gui
+Icon=freefall
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+EOF
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+
+# Launch the floating desktop GUI (or just run Freefall-x86_64.AppImage with no args)
+./.scratch/appimage/Freefall-x86_64.AppImage gui
+
 # Check Wayland, PipeWire, portal, AT-SPI, and configured models
 ./.scratch/appimage/Freefall-x86_64.AppImage doctor
 
@@ -92,9 +114,11 @@ export OPENROUTER_API_KEY=...
 - `cargo fmt --manifest-path clients/Cargo.toml --all -- --check` — passed
 - `cargo clippy --locked --manifest-path clients/Cargo.toml -p freefall-linux --all-targets -- -D warnings` — passed (0 warnings)
 - `cargo clippy --locked --manifest-path clients/Cargo.toml -p freefall-linux --all-targets --features pipewire -- -D warnings` — passed (0 warnings)
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --lib` — **94 passed, 0 failed**
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire --lib` — **98 passed, 0 failed**
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire --test bare_launch` — **1 passed, 0 failed**
+- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core --lib` — **73 passed, 0 failed**
+- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --lib` — **96 passed, 0 failed**
+- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire --lib` — **100 passed, 0 failed**
+- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire --test bare_launch` — **2 passed, 0 failed**
+- `python3 -m unittest discover -s clients/linux/gui -p 'test_*.py' -v` — **10 passed, 0 failed**
 - `pytest` (bundled CPython 3.12.16, 9 targeted suites incl. `test_linux_doctor.py`, `test_platform.py`, `test_gemini_providers.py`, `test_firstrun.py`, `test_pointer.py`, `test_voice_local.py`) — **261 passed, 12 skipped, 0 failed**
 - `python3 scripts/ci/gate.py leaks` — passed (`leaks: ok`)
 - `sh -n clients/linux/packaging/AppRun && bash -n clients/linux/packaging/build-appimage.sh` — passed
@@ -102,11 +126,13 @@ export OPENROUTER_API_KEY=...
 ### Live Fedora 45 host checks (`Freefall-x86_64.AppImage`)
 - `ldd freefall-linux` resolves `/lib64/libpipewire-0.3.so.0` and `/lib64/libc.so.6` (`glibc 2.44`) cleanly
 - `Freefall-x86_64.AppImage doctor` — exit 0; Wayland (`wayland-1`), PipeWire, `xdg-desktop-portal` + KDE backend, and AT-SPI bus all `ok`
-- `Freefall-x86_64.AppImage --fake --mode dry-run --text "fedora smoke test"` — exit 0; owner-token HMAC handshake verified, 5/5 commands `ok=true`
-- Closed-stdin launch (`0<&-`) — exit 0; 5/5 commands `ok=true`
-- `Freefall-x86_64.AppImage stop` — exit 0
+- Real KWin Wayland + PipeWire `1.6.12` + `restore_token` capture (`fake:demo`, dry-run) — exit 0, 5/5 commands `ok=true`
+- KDE `GlobalShortcuts` with `~/.local/share/applications/ai.freefall.app.desktop` — binds **`Meta+Esc`** natively (no more `An app id is required`)
+- `--events-json --confirm-stdin` real-time JSONL stream — verified `session.created`, `Listening`, `Thinking`, `say`, `Working`, 5/5 `command.result`, `done`; missing `OPENROUTER_API_KEY` emits structured `missing_key` error and exits `1`
+- Offscreen GUI smoke screenshot (`freefall_gui.py --smoke-screenshot`) — clean layout across pill, icons, banners, modes, and footer
+- Closed-stdin launch (`0<&-`) — exit 0; `Freefall-x86_64.AppImage stop` — exit 0
 
 ### Not yet tested
-- Interactive live screen capture / DMA-BUF frame decoding against `kwin_wayland` + `xdg-desktop-portal-kde` (requires interactive portal permission prompt).
-- Live `GlobalShortcuts` `Session::Closed` revocation delivery on KDE System Settings.
+- Live OpenRouter `deepseek/deepseek-v4.1-flash-1214` + `jev:openrouter:typesafe/jev-1.16` API turn with a valid `OPENROUTER_API_KEY`.
+- Live `GlobalShortcuts` `Session::Closed` revocation delivery in KDE System Settings.
 - Full upstream `make ci` (macOS Swift, Windows cross-clippy).
