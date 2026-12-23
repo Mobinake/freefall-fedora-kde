@@ -268,7 +268,88 @@ def _perm_checks_macos() -> list[tuple[str, str, str]]:
     return rows
 
 
+def _perm_checks_linux() -> list[tuple[str, str, str]]:
+    """Report the Linux desktop prerequisites that the native client relies on."""
+    import ctypes
+
+    rows: list[tuple[str, str, str]] = []
+    wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    x11 = os.environ.get("DISPLAY", "").strip()
+    if wayland:
+        rows.append(("Display session", "ok", f"Wayland ({wayland})"))
+    elif x11:
+        rows.append(("Display session", "ok", f"X11 ({x11}); Wayland is recommended on KDE Plasma"))
+    else:
+        rows.append(("Display session", "MISSING", "set WAYLAND_DISPLAY or DISPLAY (run from a desktop session)"))
+
+    try:
+        ctypes.CDLL("libpipewire-0.3.so.0")
+    except OSError:
+        rows.append(
+            (
+                "PipeWire",
+                "MISSING",
+                "libpipewire-0.3.so.0 not found (Fedora: sudo dnf install pipewire-libs; "
+                "Debian/Ubuntu: sudo apt install libpipewire-0.3-0)",
+            )
+        )
+    else:
+        rows.append(("PipeWire", "ok", "libpipewire-0.3.so.0 available for screen capture"))
+
+    portal_found = bool(
+        shutil.which("xdg-desktop-portal")
+        or os.path.isfile("/usr/libexec/xdg-desktop-portal")
+        or os.path.isfile("/usr/lib/xdg-desktop-portal")
+    )
+    is_kde = "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    kde_portal_found = os.path.isfile("/usr/libexec/xdg-desktop-portal-kde") or os.path.isfile(
+        "/usr/lib/xdg-desktop-portal-kde"
+    )
+    if portal_found and (not is_kde or kde_portal_found):
+        backend = " + KDE backend" if is_kde else ""
+        rows.append(("Desktop portal", "ok", f"xdg-desktop-portal{backend} found"))
+    elif portal_found and is_kde:
+        rows.append(
+            (
+                "Desktop portal",
+                "limited",
+                "xdg-desktop-portal-kde not found (Fedora: sudo dnf install xdg-desktop-portal-kde)",
+            )
+        )
+    else:
+        pkg = "xdg-desktop-portal xdg-desktop-portal-kde" if is_kde else "xdg-desktop-portal"
+        rows.append(("Desktop portal", "MISSING", f"xdg-desktop-portal not found (Fedora: sudo dnf install {pkg})"))
+
+    has_dbus = bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip())
+    has_atspi = bool(
+        shutil.which("at-spi-bus-launcher")
+        or os.path.isfile("/usr/libexec/at-spi-bus-launcher")
+        or os.path.isfile("/usr/lib/at-spi2-core/at-spi-bus-launcher")
+    )
+    if has_dbus and has_atspi:
+        rows.append(("Accessibility bus", "ok", "AT-SPI launcher and D-Bus session bus available"))
+    elif not has_atspi:
+        rows.append(
+            (
+                "Accessibility bus",
+                "MISSING",
+                "at-spi-bus-launcher not found (Fedora: sudo dnf install at-spi2-core)",
+            )
+        )
+    else:
+        rows.append(
+            (
+                "Accessibility bus",
+                "limited",
+                "DBUS_SESSION_BUS_ADDRESS is not set (run from a desktop session for AT-SPI)",
+            )
+        )
+    return rows
+
+
 def _perm_checks() -> list[tuple[str, str, str]]:
+    if sys.platform.startswith("linux"):
+        return _perm_checks_linux()
     if sys.platform == "win32":
         return _perm_checks_windows()
     return _perm_checks_macos()
@@ -425,6 +506,10 @@ def app_selection(run=_run_quiet) -> tuple[str | None, bool | None]:
     Reads the app's settings and asks the Keychain whether an item exists
     (`security find-generic-password` without -g/-w: attributes only, the key
     is never read or printed, and there is no prompt)."""
+    # why: keep direct callers passing a fake `run` testable off macOS, while
+    # never invoking macOS-only /usr/bin/defaults or /usr/bin/security there.
+    if run is _run_quiet and sys.platform != "darwin":
+        return None, None
     r = run(["/usr/bin/defaults", "read", APP_ID, "provider"])
     if r is None or r.returncode != 0 or not r.stdout.strip():
         return None, None
@@ -538,10 +623,17 @@ def all_good_line(has_app: bool, terminal_ready: bool) -> str:
     return line
 
 
+_LINUX_PERM_NAMES = frozenset({"Display session", "PipeWire", "Desktop portal", "Accessibility bus"})
+
+
 def terminal_permission_fixes(perms: list[tuple[str, str, str]], host_app: str) -> list[str]:
     """Fixes for the permissions of the app that runs this terminal."""
     fixes: list[str] = []
-    for name, status, _why in perms:
+    for name, status, why in perms:
+        if name in _LINUX_PERM_NAMES:
+            if status != "ok":
+                fixes.append(f"{name} ({status}): {why}")
+            continue
         if name == "Microphone":
             if status == "DENIED":
                 fixes.append(
@@ -573,6 +665,14 @@ def _model_fixes(
         fixes.append(
             "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
             "For an offline demo run freefall run --provider fake:demo --text hi"
+        )
+    elif not usable and sys.platform.startswith("linux"):
+        fixes.append(
+            "No model is reachable: no API key in the environment and no local server running. Pick one: "
+            "export OPENROUTER_API_KEY=... (one key, many models), configure ~/.config/freefall/config.toml, "
+            "start Ollama (ollama serve), or use your ChatGPT plan: install the Codex CLI, run codex login, "
+            "then --provider chatgpt:. To try it with no model at all: "
+            "freefall run --provider fake:demo --text hi"
         )
     elif not usable:
         fixes.append(
@@ -774,20 +874,24 @@ def cmd_doctor(args) -> int:
         for line in app_lines:
             lead = line[: len(line) - len(line.lstrip())]
             print_report(line.lstrip(), first=lead, rest=lead + "    ")
-    try:
-        from .capture.displays import cursor_position, list_displays
-
+    if sys.platform.startswith("linux"):
         print("\nDisplays:")
-        unit = "px" if sys.platform == "win32" else "pt"
-        for d in list_displays():
-            main = " main" if d.is_main else ""
-            print(
-                f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
-            )
-        cx, cy = cursor_position()
-        print(f"  cursor at ({cx:.0f},{cy:.0f})")
-    except Exception as exc:
-        print(f"\nDisplays: error {exc}")
+        print("  Live screen capture on Linux runs through the native client (freefall-linux / AppImage).")
+    else:
+        try:
+            from .capture.displays import cursor_position, list_displays
+
+            print("\nDisplays:")
+            unit = "px" if sys.platform == "win32" else "pt"
+            for d in list_displays():
+                main = " main" if d.is_main else ""
+                print(
+                    f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
+                )
+            cx, cy = cursor_position()
+            print(f"  cursor at ({cx:.0f},{cy:.0f})")
+        except Exception as exc:
+            print(f"\nDisplays: error {exc}")
     print()
     print_report("Provider keys (env var names only, values never printed):")
     for vendor in (
@@ -820,14 +924,14 @@ def cmd_doctor(args) -> int:
             print_report(line.strip(), rest="  ")
     print()
     print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
-    selection = (None, None) if sys.platform == "win32" else app_selection()
+    selection = (None, None) if sys.platform != "darwin" else app_selection()
     for line in selected_key_report(cfg, *selection):
         print_report(line, rest="  ")
     brain_up = _port_open("127.0.0.1", 8765)
-    if sys.platform == "win32":
-        how = "start with freefall serve"
-    else:
+    if sys.platform == "darwin":
         how = "Freefall.app starts one by itself; by hand: freefall serve"
+    else:
+        how = "start with freefall serve"
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
     failed_pings = []
     if args.ping:
@@ -844,7 +948,8 @@ def cmd_doctor(args) -> int:
     print_report(f"Voice (speech-to-text): {voice_line}", rest="  ")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print_report(f"ChatGPT plan: {plan_line}", rest="  ")
-    print_report("Agent CLIs signed in on this Mac (their own status command only):")
+    machine = "on this Mac" if sys.platform == "darwin" else "on this computer"
+    print_report(f"Agent CLIs signed in {machine} (their own status command only):")
     for line in agent_accounts_check():
         print_report(line, first="  ", rest="    ")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
@@ -936,6 +1041,11 @@ async def _run_async(args, cfg: Config) -> int:
         config={k: v for k, v in cfg.public_dict().items() if k not in {"key_envs", "base_urls"}},
     )
 
+    if live and sys.platform.startswith("linux"):
+        out("Linux screen capture and live input run through the native client (freefall-linux / AppImage).")
+        tele.close()
+        await aclose_all()
+        return 2
     try:
         display = pick_display(cfg.display)
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
@@ -966,7 +1076,7 @@ async def _run_async(args, cfg: Config) -> int:
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
         on_capture_lost=capture_lost,
     )
-    unit = "px" if sys.platform == "win32" else "pt"
+    unit = "pt" if sys.platform == "darwin" else "px"
     out(
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
@@ -999,7 +1109,7 @@ async def _run_async(args, cfg: Config) -> int:
         killswitch=killswitch,
         printer=out,
         cursor=cursor_position,
-        ax_chain=None if sys.platform == "win32" else element_chain,
+        ax_chain=element_chain if sys.platform == "darwin" else None,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
@@ -1256,6 +1366,13 @@ def cmd_run(args) -> int:
         if sys.platform == "win32" and args.no_tap:
             print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
             return 2
+        if sys.platform.startswith("linux"):
+            print(
+                "Linux live input runs through the native client (freefall-linux / AppImage), "
+                "not `freefall run --live`.",
+                file=sys.stderr,
+            )
+            return 2
     # Before the live confirmation and before capture starts.
     if not (args.voice or args.voice_file or (args.text or "").strip()):
         print("nothing to do: pass --text or --voice/--voice-file")
@@ -1358,7 +1475,7 @@ def cmd_replay(args) -> int:
 
 # ----------------------------------------------------------------------- bench
 def cmd_bench(args) -> int:
-    if args.target == "live" and sys.platform == "win32":
+    if args.target == "live" and sys.platform != "darwin":
         print("bench live requires the macOS app", file=sys.stderr)
         return 2
     if args.target == "live":
@@ -1374,6 +1491,12 @@ def cmd_bench(args) -> int:
     from .capture.gate import encode_jpeg
 
     cfg = _config_from_args(args)
+    if sys.platform.startswith("linux"):
+        print(
+            "Linux screen capture runs through the native client (freefall-linux / AppImage).",
+            file=sys.stderr,
+        )
+        return 2
     try:
         display = pick_display(cfg.display)
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
@@ -1452,7 +1575,7 @@ class _ExactArgs(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     p = _ExactArgs(
         prog="freefall",
-        description="Voice-and-screen computer-use agent for macOS and Windows",
+        description="Voice-and-screen computer-use agent for macOS, Windows and Linux",
     )
     p.add_argument("--version", action="version", version=f"freefall {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1762,9 +1885,10 @@ def serve_notes(cfg: Config) -> list[str]:
 
     if split_spec(cfg.stt)[0] == LOCAL_VENDOR:
         try:
+            where = "this Mac" if sys.platform == "darwin" else "this computer"
             notes.append(
                 f"speech-to-text {cfg.stt} at {loopback_url(cfg.base_url_unchecked(LOCAL_VENDOR))}: "
-                "audio stays on this Mac"
+                f"audio stays on {where}"
             )
         except LocalURLError as exc:
             notes.append(f"speech-to-text {cfg.stt} is refused: {exc}")
@@ -1867,7 +1991,12 @@ def cmd_serve(args):
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
-            check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
+            if sys.platform == "win32":
+                check = f"netstat -ano | findstr :{args.port}"
+            elif sys.platform.startswith("linux"):
+                check = f"ss -tlnp | grep :{args.port}"
+            else:
+                check = f"lsof -i :{args.port}"
             print(
                 f"error: port {args.port} is already in use. Another brain may be running "
                 f"(check with: {check}), or pass --port.",

@@ -16,6 +16,7 @@ import sys
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
+from .. import platforms
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
 from .gemini import output_budget
@@ -260,7 +261,7 @@ def action_to_lines(
                 return [_unsupported_say(action, data, "invalid x/y for type")]
             lines.append(f"click {pt[0]} {pt[1]}")
         if data.get("clear_before_typing"):
-            lines.append("press ctrl+a" if sys.platform == "win32" else "press cmd+a")
+            lines.append("press ctrl+a" if platforms.local_platform() in ("windows", "linux") else "press cmd+a")
             lines.append("press delete")
         text = data.get("text")
         if isinstance(text, str) and text:

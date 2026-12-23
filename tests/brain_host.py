@@ -29,7 +29,7 @@ def as_brain_host(monkeypatch, platform: str) -> None:
 
     name = SYS_PLATFORM[platform]
     monkeypatch.setattr(sys.modules[__name__], "HOST", platform)
-    own = "windows" if name == "win32" else "macos"  # as platforms.local_platform decides
+    own = "linux" if name.startswith("linux") else "windows" if name == "win32" else "macos"  # as platforms.local_platform decides
     monkeypatch.setattr(keys, "sys", types.SimpleNamespace(platform=name))
     monkeypatch.setattr(platforms, "local_platform", lambda: own)
     monkeypatch.setattr(prompt, "local_platform", lambda: own)  # imported by name there

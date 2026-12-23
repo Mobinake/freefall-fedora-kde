@@ -16,6 +16,8 @@ from typing import Any
 
 import msgpack
 
+from .. import platforms
+
 PROTOCOL_VERSION = 106
 STATE_WIDTH = ROW_WIDTH = 5  # x, y (0..1 of the capture), left, right, scroll
 SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -70,7 +72,11 @@ def pack(kind: str, **fields: Any) -> bytes:
 
 def config(package_version: str) -> bytes:
     return pack(
-        "config", protocol_version=PROTOCOL_VERSION, package_version=package_version, platform="macos", features=[]
+        "config",
+        protocol_version=PROTOCOL_VERSION,
+        package_version=package_version,
+        platform=platforms.local_platform(),
+        features=[],
     )
 
 
