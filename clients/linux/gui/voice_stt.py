@@ -1,0 +1,442 @@
+"""Voice capture and speech-to-text helpers for Freefall's Linux GUI.
+
+Pure Python standard library module so recording/transcription logic can be
+tested without a display or third-party dependencies. Never prints or leaks
+API key values in error messages.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+
+DEFAULT_STT = "openrouter:openai/whisper-large-v3-turbo"
+LOCAL_DEFAULT_MODEL = "whisper-1"
+MAX_RECORD_SECONDS = 60
+MIN_WAV_BYTES = 1000
+
+OPENROUTER_DEFAULT_BASE = "https://openrouter.ai/api/v1"
+OPENAI_DEFAULT_BASE = "https://api.openai.com/v1"
+OPENAI_COMPAT_DEFAULT_BASE = "http://localhost:8000/v1"
+WHISPER_LOCAL_DEFAULT_BASE = "http://127.0.0.1:8178/v1"
+
+_BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-+/=]+")
+
+
+class SttError(RuntimeError):
+    """Error raised when voice recording or transcription fails."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise SttError("Redirects are refused for speech-to-text requests.")
+
+
+def find_recorder() -> tuple[str, list[str]] | None:
+    """Locate a PipeWire or ALSA command-line WAV recorder (no shell)."""
+    pw = shutil.which("pw-record")
+    if pw:
+        return pw, ["--rate", "16000", "--channels", "1", "--format", "s16", "--container", "wav"]
+    arecord = shutil.which("arecord")
+    if arecord:
+        return arecord, ["-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", "-q"]
+    return None
+
+
+class VoiceRecorder:
+    """Captures 16 kHz mono 16-bit PCM WAV into a 0600 temporary file."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._path: Path | None = None
+        self._started_at: float = 0.0
+
+    @property
+    def is_recording(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
+
+    def elapsed_seconds(self) -> float:
+        if not self._started_at:
+            return 0.0
+        return max(0.0, time.monotonic() - self._started_at)
+
+    def start(self) -> Path:
+        if self.is_recording:
+            raise SttError("Already recording.")
+        recorder = find_recorder()
+        if recorder is None:
+            raise SttError("No audio recorder found (install pipewire-utils or alsa-utils).")
+        program, args = recorder
+        fd, raw_path = tempfile.mkstemp(prefix="freefall-voice-", suffix=".wav")
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        wav_path = Path(raw_path)
+        try:
+            proc = subprocess.Popen(
+                [program, *args, str(wav_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except OSError as exc:
+            self.cleanup(wav_path)
+            raise SttError(f"Could not start audio recorder: {exc}") from exc
+        self._proc = proc
+        self._path = wav_path
+        self._started_at = time.monotonic()
+        return wav_path
+
+    def stop(self) -> Path | None:
+        proc = self._proc
+        wav_path = self._path
+        self._proc = None
+        self._path = None
+        self._started_at = 0.0
+        if proc is None:
+            return wav_path
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+            except OSError:
+                pass
+        return wav_path
+
+    def cancel(self) -> None:
+        wav_path = self.stop()
+        self.cleanup(wav_path)
+        self._path = None
+
+    def cleanup(self, path: Path | None = None) -> None:
+        target = path if path is not None else self._path
+        if target is None:
+            return
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if target == self._path:
+            self._path = None
+
+
+def parse_stt_spec(spec: str) -> tuple[str, str]:
+    """Parse an STT spec string into (vendor, model)."""
+    raw = (spec or "").strip()
+    if not raw or raw.lower() == "off":
+        return "off", ""
+    vendor, sep, model = raw.partition(":")
+    v = vendor.strip().lower()
+    m = model.strip()
+    if v == "whisper-local":
+        return "whisper-local", (m or LOCAL_DEFAULT_MODEL)
+    if v in ("openrouter", "openai", "openai-compatible"):
+        if not sep or not m:
+            raise ValueError(f"STT spec '{raw}' requires a model name (e.g. {v}:model).")
+        return v, m
+    raise ValueError(f"Unsupported STT provider '{vendor}'.")
+
+
+def stt_needs_key(spec: str) -> str | None:
+    """Return required API key env var for an STT spec, or None if keyless."""
+    try:
+        vendor, _ = parse_stt_spec(spec)
+    except ValueError:
+        return None
+    if vendor == "openrouter":
+        return "OPENROUTER_API_KEY"
+    if vendor == "openai":
+        return "OPENAI_API_KEY"
+    return None
+
+
+def is_loopback_url(url: str) -> bool:
+    """Return True iff url uses http(s), no userinfo/query/fragment, and literal 127.0.0.0/8 or ::1 host."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback and getattr(ip, "ipv4_mapped", None) is None
+
+
+def _validate_remote_base_url(
+    url: str,
+    env: Mapping[str, str],
+    *,
+    require_tls: bool = True,
+) -> str:
+    """Validate STT base URL (http(s), no userinfo/query/fragment, TLS unless loopback or opted in)."""
+    cleaned = (url or "").strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise SttError(f"Invalid STT base URL: {exc}") from None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise SttError(f"STT base URL must be http(s), got {cleaned!r}.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise SttError("STT base URL must not contain userinfo.")
+    if parsed.query or parsed.fragment:
+        raise SttError("STT base URL must not contain query or fragment components.")
+    if (
+        parsed.scheme == "http"
+        and require_tls
+        and not is_loopback_url(cleaned)
+        and env.get("FREEFALL_ALLOW_CLEARTEXT_BASE_URL") != "1"
+    ):
+        raise SttError(
+            "Refusing cleartext http:// STT base URL with credentials "
+            "(use https://, literal loopback, or set FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1)."
+        )
+    return cleaned
+
+
+def redact_secret(msg: str, secrets: Iterable[str] = ()) -> str:
+    """Scrub secret values and Bearer tokens from error messages."""
+    cleaned = msg or ""
+    for secret in secrets:
+        if secret and len(secret) >= 4:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+    return cleaned
+
+
+def _encode_multipart(
+    fields: Mapping[str, str],
+    file_field: str,
+    filename: str,
+    data: bytes,
+    content_type: str = "audio/wav",
+) -> tuple[bytes, str]:
+    boundary = f"----freefall-{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, value in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(str(value).encode("utf-8"))
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+    chunks.append(
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(data)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _open_json(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    no_proxy: bool,
+    no_redirect: bool,
+    secrets: Iterable[str],
+) -> dict[str, object]:
+    handlers: list[urllib.request.BaseHandler] = []
+    if no_proxy:
+        handlers.append(urllib.request.ProxyHandler({}))
+    if no_redirect:
+        handlers.append(_NoRedirectHandler())
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except SttError:
+        raise
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            raw_err = exc.read(65536)
+            body = raw_err.decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        redacted_body = redact_secret(body or str(exc.reason), secrets)
+        detail = redacted_body
+        if body:
+            try:
+                err_json = json.loads(redacted_body)
+                if isinstance(err_json, dict):
+                    err_obj = err_json.get("error")
+                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                        detail = str(err_obj["message"]).strip()
+                    elif err_json.get("message"):
+                        detail = str(err_json["message"]).strip()
+            except json.JSONDecodeError:
+                pass
+        detail = redact_secret(detail, secrets)[:300]
+        raise SttError(f"Transcription failed (HTTP {exc.code}): {detail}") from None
+    except urllib.error.URLError as exc:
+        reason = redact_secret(str(exc.reason), secrets)
+        raise SttError(f"Transcription network error: {reason}") from None
+    except OSError as exc:
+        reason = redact_secret(str(exc), secrets)
+        raise SttError(f"Transcription failed: {reason}") from None
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SttError(f"Invalid JSON response from transcription server: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise SttError("Unexpected response format from transcription server.")
+    return parsed
+
+
+def transcribe_file(
+    wav_path: str | Path,
+    stt_spec: str,
+    language: str = "",
+    env: Mapping[str, str] | None = None,
+    timeout: float = 30.0,
+) -> str:
+    """Transcribe a recorded WAV file using the configured STT backend."""
+    vendor, model = parse_stt_spec(stt_spec)
+    if vendor == "off":
+        raise ValueError("Voice input is disabled in Settings (STT = off).")
+
+    target = Path(wav_path)
+    try:
+        size = target.stat().st_size
+    except OSError as exc:
+        raise SttError("No speech captured.") from exc
+    if size < MIN_WAV_BYTES:
+        raise SttError("No speech captured.")
+
+    wav_bytes = target.read_bytes()
+    environ = os.environ if env is None else env
+    lang = (language or "").strip()
+
+    if vendor == "openrouter":
+        api_key = environ.get("OPENROUTER_API_KEY", "").strip()
+        if not api_key:
+            raise SttError("Missing OPENROUTER_API_KEY for voice transcription.")
+        base = _validate_remote_base_url(
+            environ.get("FREEFALL_OPENROUTER_BASE_URL") or OPENROUTER_DEFAULT_BASE,
+            environ,
+            require_tls=True,
+        )
+        fields = {"model": model, "response_format": "json"}
+        if lang:
+            fields["language"] = lang
+        body, ctype = _encode_multipart(fields, "file", "audio.wav", wav_bytes)
+        req = urllib.request.Request(
+            f"{base}/audio/transcriptions",
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": ctype,
+                "HTTP-Referer": "https://freefall.run",
+                "X-Title": "Freefall",
+            },
+        )
+        data = _open_json(req, timeout=timeout, no_proxy=False, no_redirect=True, secrets=(api_key,))
+        return str(data.get("text") or "").strip()
+
+    if vendor == "openai":
+        api_key = environ.get("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            raise SttError("Missing OPENAI_API_KEY for voice transcription.")
+        base = _validate_remote_base_url(
+            environ.get("FREEFALL_OPENAI_BASE_URL") or OPENAI_DEFAULT_BASE,
+            environ,
+            require_tls=True,
+        )
+        fields = {"model": model, "response_format": "json"}
+        if lang:
+            fields["language"] = lang
+        body, ctype = _encode_multipart(fields, "file", "audio.wav", wav_bytes)
+        req = urllib.request.Request(
+            f"{base}/audio/transcriptions",
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": ctype,
+            },
+        )
+        data = _open_json(req, timeout=timeout, no_proxy=False, no_redirect=True, secrets=(api_key,))
+        return str(data.get("text") or "").strip()
+
+    if vendor == "openai-compatible":
+        api_key = environ.get("OPENAI_COMPATIBLE_API_KEY", "").strip()
+        base = _validate_remote_base_url(
+            environ.get("FREEFALL_OPENAI_COMPATIBLE_BASE_URL") or OPENAI_COMPAT_DEFAULT_BASE,
+            environ,
+            require_tls=bool(api_key),
+        )
+        fields = {"model": model, "response_format": "json"}
+        if lang:
+            fields["language"] = lang
+        body, ctype = _encode_multipart(fields, "file", "audio.wav", wav_bytes)
+        headers = {"Content-Type": ctype}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(
+            f"{base}/audio/transcriptions",
+            data=body,
+            method="POST",
+            headers=headers,
+        )
+        secrets = (api_key,) if api_key else ()
+        data = _open_json(req, timeout=timeout, no_proxy=False, no_redirect=True, secrets=secrets)
+        return str(data.get("text") or "").strip()
+
+    if vendor == "whisper-local":
+        base = (environ.get("FREEFALL_WHISPER_LOCAL_BASE_URL") or WHISPER_LOCAL_DEFAULT_BASE).rstrip("/")
+        if not is_loopback_url(base):
+            raise SttError(
+                f"whisper-local URL must use literal loopback 127.0.0.1 or ::1, got {base!r}."
+            )
+        fields = {"model": model or LOCAL_DEFAULT_MODEL, "response_format": "json"}
+        if lang:
+            fields["language"] = lang
+        body, ctype = _encode_multipart(fields, "file", "audio.wav", wav_bytes)
+        req = urllib.request.Request(
+            f"{base}/audio/transcriptions",
+            data=body,
+            method="POST",
+            headers={"Content-Type": ctype},
+        )
+        data = _open_json(req, timeout=timeout, no_proxy=True, no_redirect=True, secrets=())
+        return str(data.get("text") or "").strip()
+
+    raise ValueError(f"Unsupported STT vendor '{vendor}'.")

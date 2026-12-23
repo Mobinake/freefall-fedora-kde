@@ -7,6 +7,7 @@ white inner stroke, state tints, inner state glyphs, and optional private lock b
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -176,6 +177,12 @@ def _ui_svg(name: str, color: str) -> str:
             f'L2.8 12 L5.1 10.8 L4.6 8.2 L7.1 7.2 L8 4.7 L10.6 5.1 Z" '
             f'stroke="{color}" stroke-width="1.5" stroke-linejoin="round" fill="none"/>'
         ),
+        "mic": (
+            f'<rect x="9" y="3.5" width="6" height="11" rx="3" {stroke}/>'
+            f'<path d="M5.5 11 A6.5 6.5 0 0 0 18.5 11" {stroke}/>'
+            f'<path d="M12 17.5 V21 M8.8 21 H15.2" {stroke}/>'
+        ),
+        "chevron-down": f'<path d="M6.5 9.5 L12 15 L17.5 9.5" {stroke}/>',
         "expand": f'<path d="M6.5 9.5 L12 15 L17.5 9.5" {stroke}/>',
         "collapse": f'<path d="M6.5 14.5 L12 9 L17.5 14.5" {stroke}/>',
         "copy": (
@@ -314,3 +321,82 @@ def ui_pixmap(name: str, color: str = INK, size: int = 16) -> QPixmap:
 def ui_icon(name: str, color: str = INK, size: int = 16) -> QIcon:
     """Return a QIcon of a crisp vector UI icon."""
     return QIcon(ui_pixmap(name, color=color, size=size))
+
+
+# Fallback matching clients/linux/packaging/freefall.svg & app/scripts/make_icon.swift
+_APP_ICON_FALLBACK_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">'
+    '<defs>'
+    '<clipPath id="squircleClip"><rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35"/></clipPath>'
+    '<linearGradient id="bgGrad" x1="25" y1="25" x2="231" y2="231" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#1C233B"/><stop offset="55%" stop-color="#12172A"/>'
+    '<stop offset="100%" stop-color="#0B0E1A"/></linearGradient>'
+    '<radialGradient id="glowGrad" cx="136.24" cy="140.36" r="119.48" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#FF6233" stop-opacity="0.34"/>'
+    '<stop offset="45%" stop-color="#FF6233" stop-opacity="0.10"/>'
+    '<stop offset="100%" stop-color="#FF6233" stop-opacity="0"/></radialGradient>'
+    '<radialGradient id="dropGlow" cx="15" cy="17.5" r="13.5" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#FF4514" stop-opacity="0.42"/>'
+    '<stop offset="55%" stop-color="#FF4514" stop-opacity="0.16"/>'
+    '<stop offset="100%" stop-color="#FF4514" stop-opacity="0"/></radialGradient>'
+    '<linearGradient id="dropGrad" x1="3" y1="3" x2="23" y2="24" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#FF9666"/><stop offset="52%" stop-color="#FF6233"/>'
+    '<stop offset="100%" stop-color="#DF4216"/></linearGradient>'
+    '<clipPath id="dropClip"><path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z"/></clipPath>'
+    '</defs>'
+    '<rect x="25" y="28" width="206" height="206" rx="46.35" ry="46.35" fill="#000000" fill-opacity="0.16"/>'
+    '<rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="#0E1222"/>'
+    '<g clip-path="url(#squircleClip)">'
+    '<rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="url(#bgGrad)"/>'
+    '<rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="url(#glowGrad)"/>'
+    '<g transform="translate(53.84 53.84) scale(5.297143)">'
+    '<circle cx="15" cy="17.5" r="13.5" fill="url(#dropGlow)"/>'
+    '<path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z" transform="translate(0 0.9)" fill="#FF4514" fill-opacity="0.22"/>'
+    '<g clip-path="url(#dropClip)">'
+    '<path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z" fill="url(#dropGrad)"/>'
+    '<ellipse cx="13.6" cy="13.8" rx="4.2" ry="2.4" fill="#FFFFFF" fill-opacity="0.34" transform="rotate(-45 13.6 13.8)"/>'
+    '</g>'
+    '<path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.25" stroke-width="0.242" stroke-linejoin="round"/>'
+    '</g>'
+    '<rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2.05"/>'
+    '</g></svg>'
+)
+
+
+def _app_icon_svg() -> str:
+    here = Path(__file__).resolve().parent
+    candidates = (
+        here.parent / "packaging" / "freefall.svg",
+        here.parent / "icons" / "hicolor" / "scalable" / "apps" / "freefall.svg",
+        here.parent.parent / "icons" / "hicolor" / "scalable" / "apps" / "freefall.svg",
+        Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "freefall.svg",
+    )
+    for path in candidates:
+        try:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8")
+                if "<svg" in text:
+                    return text
+        except OSError:
+            continue
+    return _APP_ICON_FALLBACK_SVG
+
+
+def app_pixmap(size: int = 64) -> QPixmap:
+    """Return a HiDPI QPixmap of the official Freefall application icon."""
+    dpr = _device_pixel_ratio()
+    key = ("app", size, round(dpr, 2))
+    cached = _CACHE.get(key)
+    if cached is not None:
+        return cached
+    if _HAS_QT_SVG:
+        pixmap = _render_svg(_app_icon_svg(), size)
+    else:
+        pixmap = _fallback_drop_pixmap("idle", size)
+    _CACHE[key] = pixmap
+    return pixmap
+
+
+def app_icon(size: int = 64) -> QIcon:
+    """Return a QIcon of the official Freefall application icon."""
+    return QIcon(app_pixmap(size=size))

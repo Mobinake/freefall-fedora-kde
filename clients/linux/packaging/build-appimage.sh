@@ -63,6 +63,9 @@ install -m 0755 "$CARGO_TARGET_DIR/release/freefall-linux" "$APPDIR/usr/bin/free
 install -m 0755 "$ROOT/clients/linux/packaging/AppRun" "$APPDIR/AppRun"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.desktop" "$APPDIR/ai.freefall.app.desktop"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/freefall.svg"
+install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/.DirIcon"
+mkdir -p "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/freefall.svg"
 mkdir -p "$APPDIR/usr/share/freefall/gui"
 for f in "$ROOT/clients/linux/gui/"*.py; do
   [ -e "$f" ] || continue

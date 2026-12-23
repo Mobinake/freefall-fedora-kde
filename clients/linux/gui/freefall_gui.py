@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ def _configure_qt_platform(argv: list[str]) -> None:
 _configure_qt_platform(sys.argv[1:])
 
 from PySide6.QtCore import (  # noqa: E402
+    QEvent,
     QPoint,
     QProcess,
     QProcessEnvironment,
@@ -58,6 +60,7 @@ from PySide6.QtGui import (  # noqa: E402
     QCursor,
     QFont,
     QGuiApplication,
+    QIcon,
     QKeySequence,
     QPainter,
     QPen,
@@ -65,6 +68,7 @@ from PySide6.QtGui import (  # noqa: E402
     QShortcut,
 )
 from PySide6.QtWidgets import (  # noqa: E402
+    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -75,6 +79,8 @@ from PySide6.QtWidgets import (  # noqa: E402
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -84,7 +90,9 @@ from PySide6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
+import apps_catalog  # noqa: E402
 import icons  # noqa: E402
+import voice_stt  # noqa: E402
 
 WINDOW_WIDTH = 360
 SHADOW_MARGIN = 12
@@ -102,6 +110,27 @@ DECIDER_PRESETS: tuple[str, ...] = (
     "jev:openrouter:typesafe/jev-1.14",
     "local",
 )
+
+STT_PRESETS: tuple[str, ...] = (
+    "openrouter:openai/whisper-large-v3-turbo",
+    "openrouter:openai/gpt-4o-mini-transcribe",
+    "openrouter:nvidia/parakeet-tdt-0.6b-v3",
+    "openrouter:mistralai/voxtral-mini-transcribe-3-1",
+    "whisper-local",
+    "off",
+)
+
+STT_LANGUAGES: tuple[tuple[str, str], ...] = (
+    ("", "Auto-detect"),
+    ("es", "Spanish (es)"),
+    ("en", "English (en)"),
+    ("pt", "Portuguese (pt)"),
+    ("fr", "French (fr)"),
+    ("de", "German (de)"),
+    ("it", "Italian (it)"),
+)
+
+APPS_CACHE_TTL_S = 30.0
 
 _PLAIN_CMD_RE = re.compile(r"^(\S+)\s+ok=(true|false)(?:\s+(.*))?$")
 
@@ -398,8 +427,164 @@ class ConfirmRing(QWidget):
         painter.end()
 
 
+class AppPickerPopup(QFrame):
+    """Dark-glass anchored popup listing installed applications with live filtering."""
+
+    app_selected = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("appPickerPopup")
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._entries: list[apps_catalog.AppEntry] = []
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        card = QFrame()
+        card.setObjectName("appPickerCard")
+        card.setStyleSheet(
+            "QFrame#appPickerCard {"
+            "  background-color: #15171C;"
+            "  border: 1px solid rgba(126, 175, 255, 110);"
+            "  border-radius: 10px;"
+            "}"
+        )
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(4, 4, 4, 4)
+        card_layout.setSpacing(0)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.list_widget.setUniformItemSizes(True)
+        self.list_widget.setStyleSheet(
+            "QListWidget {"
+            "  background: transparent;"
+            "  border: none;"
+            "  outline: none;"
+            "}"
+            "QListWidget::item {"
+            "  border-radius: 7px;"
+            "  padding: 2px;"
+            "}"
+            "QListWidget::item:selected {"
+            "  background-color: rgba(126, 175, 255, 48);"
+            "}"
+            "QListWidget::item:hover {"
+            "  background-color: rgba(255, 255, 255, 16);"
+            "}"
+        )
+        self.list_widget.itemClicked.connect(self._on_item_clicked)
+        card_layout.addWidget(self.list_widget)
+        outer.addWidget(card)
+
+    def populate(self, entries: list[apps_catalog.AppEntry], width: int) -> None:
+        self._entries = entries
+        self.list_widget.clear()
+        if not entries:
+            empty_item = QListWidgetItem()
+            empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            empty_item.setSizeHint(QSize(max(120, width - 16), 34))
+            empty_lbl = QLabel("No matching apps")
+            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_lbl.setStyleSheet("color: #6D7380; font-size: 11px;")
+            self.list_widget.addItem(empty_item)
+            self.list_widget.setItemWidget(empty_item, empty_lbl)
+            self.setFixedSize(max(200, width), 44)
+            return
+
+        fallback_icon = icons.ui_icon("terminal", icons.INK3, 18)
+        visible_count = min(len(entries), 60)
+        for entry in entries[:visible_count]:
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, entry.exec_token)
+            item.setSizeHint(QSize(max(120, width - 16), 34))
+
+            row = QWidget()
+            row.setStyleSheet("background: transparent;")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(6, 2, 6, 2)
+            rl.setSpacing(8)
+
+            icon_lbl = QLabel()
+            icon_lbl.setFixedSize(20, 20)
+            qicon = QIcon.fromTheme(entry.icon_name) if entry.icon_name else QIcon()
+            if qicon.isNull():
+                qicon = fallback_icon
+            icon_lbl.setPixmap(qicon.pixmap(18, 18))
+            rl.addWidget(icon_lbl)
+
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(0)
+            name_lbl = QLabel(entry.display_name)
+            name_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            name_lbl.setStyleSheet("font-size: 11.5px; font-weight: 500; color: #F3F4F7;")
+            tok_lbl = QLabel(entry.exec_token)
+            tok_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            tok_lbl.setStyleSheet("font-size: 9.5px; color: #6D7380;")
+            text_col.addWidget(name_lbl)
+            text_col.addWidget(tok_lbl)
+            rl.addLayout(text_col, 1)
+
+            if entry.running:
+                dot = QLabel("running")
+                dot.setStyleSheet(
+                    "font-size: 9.5px; font-weight: 600; color: #38C98B;"
+                    "background-color: rgba(56, 201, 139, 32);"
+                    "border-radius: 6px; padding: 2px 6px;"
+                )
+                rl.addWidget(dot)
+
+            self.list_widget.addItem(item)
+            self.list_widget.setItemWidget(item, row)
+
+        self.list_widget.setCurrentRow(0)
+        row_h = 34
+        height = min(240, max(44, min(visible_count, 7) * row_h + 12))
+        self.setFixedSize(max(200, width), height)
+
+    def move_selection(self, delta: int) -> None:
+        count = self.list_widget.count()
+        if count == 0 or not self._entries:
+            return
+        cur = self.list_widget.currentRow()
+        if cur < 0:
+            nxt = 0
+        else:
+            nxt = max(0, min(count - 1, cur + delta))
+        self.list_widget.setCurrentRow(nxt)
+        item = self.list_widget.item(nxt)
+        if item is not None:
+            self.list_widget.scrollToItem(item)
+
+    def selected_exec_token(self) -> str | None:
+        if not self._entries:
+            return None
+        item = self.list_widget.currentItem()
+        if item is None:
+            return None
+        val = item.data(Qt.ItemDataRole.UserRole)
+        return str(val) if val else None
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        val = item.data(Qt.ItemDataRole.UserRole)
+        if val:
+            self.app_selected.emit(str(val))
+
+
 class SettingsDialog(QDialog):
-    """Settings modal for provider, decider, API key (0600 secrets.env), and max width."""
+    """Settings modal for provider, decider, voice STT, API key (0600 secrets.env), and max width."""
 
     def __init__(
         self,
@@ -410,6 +595,7 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Freefall Settings")
+        self.setWindowIcon(icons.app_icon(64))
         self.setModal(True)
         self.setMinimumWidth(420)
         self._saved_config: dict[str, Any] | None = None
@@ -486,7 +672,7 @@ class SettingsDialog(QDialog):
 
         header = QHBoxLayout()
         logo = QLabel()
-        logo.setPixmap(icons.drop_pixmap("idle", 22))
+        logo.setPixmap(icons.app_pixmap(22))
         title = QLabel("Freefall Settings")
         title.setStyleSheet("font-size: 15px; font-weight: 600;")
         header.addWidget(logo)
@@ -516,6 +702,32 @@ class SettingsDialog(QDialog):
         self.decider_box.setCurrentText(str(cfg.get("decider", config_store.DEFAULT_DECIDER)))
         root.addWidget(dec_lbl)
         root.addWidget(self.decider_box)
+
+        # Voice input (STT model + language)
+        stt_lbl = QLabel("Voice Input (STT Model)")
+        stt_lbl.setStyleSheet("font-weight: 600;")
+        self.stt_box = QComboBox()
+        self.stt_box.setEditable(True)
+        for preset in STT_PRESETS:
+            self.stt_box.addItem(preset)
+        self.stt_box.setCurrentText(str(cfg.get("stt", config_store.DEFAULT_STT)))
+        root.addWidget(stt_lbl)
+        root.addWidget(self.stt_box)
+
+        lang_row = QHBoxLayout()
+        lang_lbl = QLabel("Voice Language")
+        lang_lbl.setStyleSheet("font-weight: 600;")
+        self.stt_lang_box = QComboBox()
+        for code, label in STT_LANGUAGES:
+            self.stt_lang_box.addItem(label, code)
+        cur_lang = str(cfg.get("stt_language", config_store.DEFAULT_STT_LANGUAGE)).strip()
+        lang_idx = self.stt_lang_box.findData(cur_lang)
+        self.stt_lang_box.setCurrentIndex(lang_idx if lang_idx >= 0 else 0)
+        self.stt_lang_box.setFixedWidth(180)
+        lang_row.addWidget(lang_lbl)
+        lang_row.addStretch()
+        lang_row.addWidget(self.stt_lang_box)
+        root.addLayout(lang_row)
 
         # OpenRouter API key
         key_lbl = QLabel("OpenRouter API Key")
@@ -601,10 +813,18 @@ class SettingsDialog(QDialog):
     def _on_save(self) -> None:
         provider = self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER
         decider = self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER
+        stt = self.stt_box.currentText().strip() or "off"
+        stt_language = str(self.stt_lang_box.currentData() or "").strip()
         max_width = int(self.max_width_spin.value())
         new_key = self.key_input.text().strip()
         try:
-            config_store.write_config(provider, decider, max_width)
+            config_store.write_config(
+                provider,
+                decider,
+                max_width,
+                stt=stt,
+                stt_language=stt_language,
+            )
             if self.remove_key_cb.isChecked():
                 config_store.write_secrets({"OPENROUTER_API_KEY": None})
             elif new_key:
@@ -617,6 +837,8 @@ class SettingsDialog(QDialog):
             "provider": provider,
             "decider": decider,
             "max_width": max_width,
+            "stt": stt,
+            "stt_language": stt_language,
         }
         self.accept()
 
@@ -628,6 +850,7 @@ class FreefallWindow(QWidget):
     """Frameless floating buddy pill with expandable command popover."""
 
     state_changed = Signal(str, bool)
+    transcript_ready = Signal(int, str, str)
 
     def __init__(self, *, fake_default: bool = False, start_expanded: bool = False) -> None:
         super().__init__()
@@ -669,15 +892,33 @@ class FreefallWindow(QWidget):
         self._confirm_timer.setInterval(100)
         self._confirm_timer.timeout.connect(self._on_confirm_tick)
 
+        self._recorder = voice_stt.VoiceRecorder()
+        self._voice_recording = False
+        self._voice_transcribing = False
+        self._voice_gen = 0
+        self._voice_timer = QTimer(self)
+        self._voice_timer.setInterval(250)
+        self._voice_timer.timeout.connect(self._on_voice_tick)
+        self.transcript_ready.connect(self._on_transcript_ready)
+
+        self._apps_cache: list[apps_catalog.AppEntry] = []
+        self._apps_cache_ts = 0.0
+        self._app_picker = AppPickerPopup(self)
+        self._app_picker.app_selected.connect(self._on_app_picked)
+
         self._build_ui()
         self._refresh_key_banner()
         self._refresh_status_display()
         self.set_expanded(start_expanded, adjust_pos=False)
         self._place_top_right()
 
-        # Esc cancels active confirm countdown if visible.
+        # Esc cancels voice recording, closes app picker, or cancels confirm countdown.
         self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._esc_shortcut.activated.connect(self._on_escape_pressed)
+        self._voice_ctrl_space = QShortcut(QKeySequence("Ctrl+Space"), self)
+        self._voice_ctrl_space.activated.connect(self.toggle_voice_input)
+        self._voice_f8 = QShortcut(QKeySequence(Qt.Key.Key_F8), self)
+        self._voice_f8.activated.connect(self.toggle_voice_input)
 
     def _load_config_safe(self) -> dict[str, Any]:
         try:
@@ -687,6 +928,8 @@ class FreefallWindow(QWidget):
                 "provider": config_store.DEFAULT_PROVIDER,
                 "decider": config_store.DEFAULT_DECIDER,
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
+                "stt": config_store.DEFAULT_STT,
+                "stt_language": config_store.DEFAULT_STT_LANGUAGE,
             }
 
     def _is_private(self) -> bool:
@@ -824,11 +1067,22 @@ class FreefallWindow(QWidget):
         pr.setContentsMargins(10, 5, 5, 5)
         pr.setSpacing(6)
         self.prompt_input = QLineEdit()
-        self.prompt_input.setPlaceholderText("Ask Freefall to do or describe something...")
+        self.prompt_input.setPlaceholderText("Ask or speak a task...")
         self.prompt_input.setStyleSheet(
             "QLineEdit { background: transparent; border: none; color: #F3F4F7; font-size: 12.5px; padding: 3px 0; }"
         )
         self.prompt_input.returnPressed.connect(self.submit_prompt)
+        self.mic_btn = IconButton(
+            "mic",
+            "Speak a task (Ctrl+Space or F8)",
+            size=30,
+            icon_size=15,
+            color=icons.INK2,
+            hover_bg="rgba(255, 255, 255, 24)",
+            pressed_bg="rgba(255, 255, 255, 36)",
+            radius=8,
+        )
+        self.mic_btn.clicked.connect(self.toggle_voice_input)
         self.send_btn = IconButton(
             "send",
             "Send",
@@ -842,6 +1096,7 @@ class FreefallWindow(QWidget):
         )
         self.send_btn.clicked.connect(self._on_send_or_stop_clicked)
         pr.addWidget(self.prompt_input, 1)
+        pr.addWidget(self.mic_btn)
         pr.addWidget(self.send_btn)
         pop.addWidget(self.prompt_frame)
 
@@ -884,18 +1139,30 @@ class FreefallWindow(QWidget):
             "}"
         )
         priv_layout = QHBoxLayout(self.private_row)
-        priv_layout.setContentsMargins(8, 3, 8, 3)
+        priv_layout.setContentsMargins(8, 3, 4, 3)
         priv_layout.setSpacing(6)
         priv_icon = QLabel()
         priv_icon.setPixmap(icons.ui_pixmap("lock", icons.SKY, 13))
         self.private_input = QLineEdit()
-        self.private_input.setPlaceholderText("Private app name (e.g. konsole, kate, firefox)")
+        self.private_input.setPlaceholderText("Search or type target app (e.g. firefox, pid:1234)")
         self.private_input.setStyleSheet(
             "QLineEdit { background: transparent; border: none; color: #F3F4F7; font-size: 11.5px; padding: 2px 0; }"
         )
-        self.private_input.textChanged.connect(lambda _t: self._refresh_status_display())
+        self.private_input.textChanged.connect(self._on_private_text_changed)
+        self.private_input.installEventFilter(self)
+        self.private_chevron_btn = IconButton(
+            "chevron-down",
+            "Show installed apps",
+            size=22,
+            icon_size=13,
+            color=icons.INK2,
+            radius=6,
+        )
+        self.private_chevron_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.private_chevron_btn.clicked.connect(self._toggle_app_picker)
         priv_layout.addWidget(priv_icon)
         priv_layout.addWidget(self.private_input, 1)
+        priv_layout.addWidget(self.private_chevron_btn)
         self.private_row.setVisible(False)
         pop.addWidget(self.private_row)
 
@@ -1163,7 +1430,12 @@ class FreefallWindow(QWidget):
 
     def _set_mode(self, mode: str) -> None:
         self._mode = mode
-        self.private_row.setVisible(mode == "background")
+        is_bg = mode == "background"
+        self.private_row.setVisible(is_bg)
+        if is_bg:
+            self._ensure_apps_catalog(refresh_running=True)
+        else:
+            self._hide_app_picker()
         self._style_mode_buttons()
         self._refresh_status_display()
         self._refit()
@@ -1175,17 +1447,28 @@ class FreefallWindow(QWidget):
         self._refresh_status_display()
         self._refit()
 
+    def _active_stt(self) -> str:
+        return str(self._cfg.get("stt", config_store.DEFAULT_STT)).strip() or "off"
+
+    def _active_stt_language(self) -> str:
+        return str(self._cfg.get("stt_language", config_store.DEFAULT_STT_LANGUAGE)).strip()
+
     def _refresh_key_banner(self) -> None:
         if self._fake_mode:
             self.key_banner.setVisible(False)
             return
         provider = self._active_provider()
         ok, key_name = config_store.has_key_for_provider(provider)
-        if ok or not key_name:
-            self.key_banner.setVisible(False)
-        else:
+        if not ok and key_name:
             self.key_banner_label.setText(f"{key_name} is not set for {config_store.short_model_name(provider)}.")
             self.key_banner.setVisible(True)
+            return
+        stt_key = voice_stt.stt_needs_key(self._active_stt())
+        if stt_key and not config_store.secret_status(stt_key).is_set:
+            self.key_banner_label.setText(f"{stt_key} is not set for voice input.")
+            self.key_banner.setVisible(True)
+            return
+        self.key_banner.setVisible(False)
 
     def _refresh_status_display(self) -> None:
         word = config_store.STATE_DISPLAY_WORD.get(self._state, "Ready")
@@ -1234,6 +1517,8 @@ class FreefallWindow(QWidget):
     def set_expanded(self, expanded: bool, *, adjust_pos: bool = True) -> None:
         old_right = self.x() + self.width()
         self._expanded = bool(expanded)
+        if not self._expanded:
+            self._hide_app_picker()
         self.popover.setVisible(self._expanded)
         self.expand_btn.set_appearance("collapse" if self._expanded else "expand", color=icons.INK2)
         self.adjustSize()
@@ -1279,8 +1564,255 @@ class FreefallWindow(QWidget):
         self.confirm_ring.set_progress(remaining, self._confirm_total)
 
     def _on_escape_pressed(self) -> None:
+        if self._voice_recording or self._voice_transcribing:
+            self.stop_voice_input(cancel=True)
+            return
+        if self._app_picker.isVisible():
+            self._hide_app_picker()
+            return
         if self.confirm_banner.isVisible():
             self._reply_confirm(False)
+
+    # ---- Installed Apps Picker (Background Mode) ----
+    def _ensure_apps_catalog(self, *, refresh_running: bool = False) -> list[apps_catalog.AppEntry]:
+        now = time.monotonic()
+        if not self._apps_cache or (now - self._apps_cache_ts) >= APPS_CACHE_TTL_S:
+            self._apps_cache = apps_catalog.discover_installed_apps()
+            self._apps_cache_ts = now
+        elif refresh_running:
+            self._apps_cache = apps_catalog.refresh_running_flags(self._apps_cache)
+        return self._apps_cache
+
+    def _show_app_picker(self, *, refresh_running: bool = False) -> None:
+        if self._mode != "background" or not self.private_row.isVisible():
+            return
+        entries = self._ensure_apps_catalog(refresh_running=refresh_running)
+        filtered = apps_catalog.filter_apps(entries, self.private_input.text())
+        width = max(240, self.private_row.width())
+        self._app_picker.populate(filtered, width)
+        anchor = self.private_row.mapToGlobal(QPoint(0, self.private_row.height() + 4))
+        screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = max(geo.left() + 4, min(anchor.x(), geo.right() - self._app_picker.width() - 4))
+            y = anchor.y()
+            if y + self._app_picker.height() > geo.bottom() - 4:
+                above_y = self.private_row.mapToGlobal(QPoint(0, 0)).y() - self._app_picker.height() - 4
+                y = max(geo.top() + 4, above_y)
+            anchor = QPoint(x, y)
+        self._app_picker.move(anchor)
+        self._app_picker.show()
+        self._app_picker.raise_()
+
+    def _hide_app_picker(self) -> None:
+        if self._app_picker.isVisible():
+            self._app_picker.hide()
+
+    def _toggle_app_picker(self) -> None:
+        if self._app_picker.isVisible():
+            self._hide_app_picker()
+        else:
+            self.private_input.setFocus()
+            self._show_app_picker(refresh_running=True)
+
+    def _on_private_text_changed(self, _text: str) -> None:
+        self._refresh_status_display()
+        if self._mode == "background" and self.private_input.hasFocus():
+            self._show_app_picker(refresh_running=False)
+
+    def _on_app_picked(self, exec_token: str) -> None:
+        self.private_input.blockSignals(True)
+        self.private_input.setText(exec_token)
+        self.private_input.blockSignals(False)
+        self._refresh_status_display()
+        self._hide_app_picker()
+        self.private_input.setFocus()
+
+    def _on_private_focus_out(self) -> None:
+        try:
+            if not self.private_input.isVisible() or self.private_input.hasFocus():
+                return
+            if self._app_picker.isVisible() and self._app_picker.geometry().contains(QCursor.pos()):
+                return
+            self._hide_app_picker()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.private_input:
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress:
+                self._show_app_picker(refresh_running=True)
+            elif etype == QEvent.Type.FocusIn:
+                self._show_app_picker(refresh_running=True)
+            elif etype == QEvent.Type.FocusOut:
+                QTimer.singleShot(140, self._on_private_focus_out)
+            elif etype == QEvent.Type.KeyPress:
+                key = event.key()
+                if key == Qt.Key.Key_Down:
+                    if not self._app_picker.isVisible():
+                        self._show_app_picker(refresh_running=True)
+                    else:
+                        self._app_picker.move_selection(1)
+                    return True
+                if key == Qt.Key.Key_Up and self._app_picker.isVisible():
+                    self._app_picker.move_selection(-1)
+                    return True
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._app_picker.isVisible():
+                    picked = self._app_picker.selected_exec_token()
+                    if picked:
+                        self._on_app_picked(picked)
+                    else:
+                        self._hide_app_picker()
+                    return True
+                if key == Qt.Key.Key_Escape and self._app_picker.isVisible():
+                    self._hide_app_picker()
+                    return True
+        return super().eventFilter(obj, event)
+
+    # ---- Voice Input (STT) ----
+    def _set_mic_idle_appearance(self) -> None:
+        self.mic_btn.setEnabled(not self._voice_transcribing)
+        self.mic_btn.set_appearance(
+            "mic",
+            color=icons.INK2,
+            bg="transparent",
+            hover_bg="rgba(255, 255, 255, 24)",
+            pressed_bg="rgba(255, 255, 255, 36)",
+        )
+        self.mic_btn.setToolTip("Speak a task (Ctrl+Space or F8)")
+
+    def toggle_voice_input(self) -> None:
+        if self._voice_recording:
+            self.stop_voice_input(cancel=False)
+        else:
+            self.start_voice_input()
+
+    def start_voice_input(self) -> None:
+        if self._running or self._voice_transcribing or self._voice_recording:
+            return
+        stt_spec = self._active_stt()
+        try:
+            vendor, _ = voice_stt.parse_stt_spec(stt_spec)
+        except ValueError as exc:
+            self._show_answer(str(exc), title="Voice input", is_error=True)
+            return
+        if vendor == "off":
+            self._show_answer(
+                "Voice input is disabled in Settings (STT = off).",
+                title="Voice input",
+                is_error=True,
+            )
+            return
+        key_name = voice_stt.stt_needs_key(stt_spec)
+        if key_name and not config_store.secret_status(key_name).is_set:
+            self._refresh_key_banner()
+            self.set_expanded(True)
+            self.open_settings(focus_key=True)
+            return
+        try:
+            self._recorder.start()
+        except voice_stt.SttError as exc:
+            self._set_state("error", "Mic unavailable")
+            self._show_answer(str(exc), title="Voice input", is_error=True)
+            return
+        self._voice_gen += 1
+        self._voice_recording = True
+        if not self._expanded:
+            self.set_expanded(True)
+        self.mic_btn.set_appearance(
+            "stop",
+            color="#FFFFFF",
+            bg=icons.CUTAWAY,
+            hover_bg="#FF6B8A",
+            pressed_bg="#D93256",
+        )
+        self.mic_btn.setToolTip("Stop & transcribe (Esc to cancel)")
+        self._set_state("listening", "Listening… 0:00 · Esc cancels")
+        self._voice_timer.start()
+
+    def _on_voice_tick(self) -> None:
+        if not self._voice_recording:
+            self._voice_timer.stop()
+            return
+        elapsed = self._recorder.elapsed_seconds()
+        secs = int(elapsed)
+        mins, rem = divmod(secs, 60)
+        self._set_state("listening", f"Listening… {mins}:{rem:02d} · Esc cancels")
+        if elapsed >= voice_stt.MAX_RECORD_SECONDS:
+            self.stop_voice_input(cancel=False)
+
+    def stop_voice_input(self, *, cancel: bool = False) -> None:
+        self._voice_timer.stop()
+        if cancel:
+            self._voice_gen += 1
+            if self._voice_recording:
+                self._voice_recording = False
+                self._recorder.cancel()
+            self._voice_transcribing = False
+            self._set_mic_idle_appearance()
+            self._set_state("idle", "")
+            return
+        if not self._voice_recording:
+            return
+        self._voice_recording = False
+        wav_path = self._recorder.stop()
+        if wav_path is None:
+            self._set_mic_idle_appearance()
+            self._set_state("idle", "No speech captured")
+            return
+        gen = self._voice_gen
+        self._voice_transcribing = True
+        self.mic_btn.setEnabled(False)
+        self.mic_btn.set_appearance(
+            "mic",
+            color=icons.INK3,
+            bg="rgba(255, 255, 255, 14)",
+        )
+        self._set_state("thinking", "Transcribing…")
+        stt_spec = self._active_stt()
+        lang = self._active_stt_language()
+        env = config_store.build_child_env(
+            provider=self._active_provider(),
+            decider=self._active_decider(),
+            stt=stt_spec,
+            stt_language=lang,
+        )
+
+        def _worker() -> None:
+            text = ""
+            err = ""
+            try:
+                text = voice_stt.transcribe_file(wav_path, stt_spec, language=lang, env=env)
+            except (voice_stt.SttError, ValueError, OSError) as exc:
+                err = str(exc)
+            finally:
+                try:
+                    wav_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.transcript_ready.emit(gen, text, err)
+
+        threading.Thread(target=_worker, name="freefall-stt", daemon=True).start()
+
+    def _on_transcript_ready(self, gen: int, text: str, err: str) -> None:
+        if gen != self._voice_gen:
+            return
+        self._voice_transcribing = False
+        self._set_mic_idle_appearance()
+        if err:
+            self._set_state("error", "Voice error")
+            self._show_answer(err, title="Voice input", is_error=True)
+            return
+        cleaned = text.strip()
+        if not cleaned:
+            self._set_state("idle", "No speech detected")
+            self._show_answer("No speech detected.", title="Voice input", is_error=False)
+            return
+        self.prompt_input.setText(cleaned)
+        if self._mode == "background" and not self.private_input.text().strip():
+            self._set_state("idle", "Select target app")
+        self.submit_prompt()
 
     # ---- Dragging ----
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -1294,6 +1826,7 @@ class FreefallWindow(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._hide_app_picker()
             target = event.globalPosition().toPoint() - self._drag_offset
             self.move(target)
             event.accept()
@@ -1404,7 +1937,7 @@ class FreefallWindow(QWidget):
             self.submit_prompt()
 
     def submit_prompt(self) -> None:
-        if self._running:
+        if self._running or self._voice_transcribing:
             return
         text = self.prompt_input.text().strip()
         if not text:
@@ -1458,6 +1991,8 @@ class FreefallWindow(QWidget):
         child_env = config_store.build_child_env(
             provider=self._active_provider(),
             decider=self._active_decider(),
+            stt=self._active_stt(),
+            stt_language=self._active_stt_language(),
         )
 
         self._clear_timeline()
@@ -1492,6 +2027,8 @@ class FreefallWindow(QWidget):
         child_env = config_store.build_child_env(
             provider=self._active_provider(),
             decider=self._active_decider(),
+            stt=self._active_stt(),
+            stt_language=self._active_stt_language(),
         )
         self._clear_timeline()
         self.answer_card.setVisible(False)
@@ -1773,7 +2310,20 @@ class FreefallWindow(QWidget):
         self._refresh_status_display()
         self._refit()
 
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._hide_app_picker()
+        super().hideEvent(event)
+
     def shutdown_process(self) -> None:
+        self._voice_gen += 1
+        self._voice_timer.stop()
+        self._voice_transcribing = False
+        if self._voice_recording:
+            self._voice_recording = False
+            self._recorder.cancel()
+        else:
+            self._recorder.cleanup()
+        self._hide_app_picker()
         proc = self._process
         if proc is None:
             return
@@ -1810,6 +2360,8 @@ class TrayController:
         menu = QMenu()
         show_act = QAction("Show / Hide Freefall", menu)
         show_act.triggered.connect(self.toggle_visibility)
+        voice_act = QAction("Voice Prompt (Mic)", menu)
+        voice_act.triggered.connect(self._start_voice_prompt)
         stop_act = QAction("Stop current run", menu)
         stop_act.triggered.connect(window.stop_run)
         settings_act = QAction("Settings...", menu)
@@ -1820,6 +2372,7 @@ class TrayController:
         quit_act.triggered.connect(window.quit_app)
 
         menu.addAction(show_act)
+        menu.addAction(voice_act)
         menu.addAction(stop_act)
         menu.addSeparator()
         menu.addAction(settings_act)
@@ -1831,6 +2384,13 @@ class TrayController:
         self.tray.activated.connect(self._on_activated)
         window.state_changed.connect(self._on_state_changed)
         self.tray.show()
+
+    def _start_voice_prompt(self) -> None:
+        self.window.show()
+        self.window.raise_()
+        self.window.activateWindow()
+        self.window.set_expanded(True)
+        self.window.start_voice_input()
 
     def toggle_visibility(self) -> None:
         if self.window.isVisible():
@@ -1868,6 +2428,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Freefall")
+    app.setDesktopFileName("ai.freefall.app")
+    app.setWindowIcon(icons.app_icon(64))
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(_APP_STYLESHEET)
 

@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import stat
 import sys
 import tempfile
 import tomllib
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
     sys.path.insert(0, str(GUI_DIR))
 
+import apps_catalog  # noqa: E402
 import config_store  # noqa: E402
+import voice_stt  # noqa: E402
 
 
 class ConfigStoreTests(unittest.TestCase):
@@ -33,6 +39,37 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertEqual(cfg["provider"], config_store.DEFAULT_PROVIDER)
         self.assertEqual(cfg["decider"], config_store.DEFAULT_DECIDER)
         self.assertEqual(cfg["max_width"], 1920)
+        self.assertEqual(cfg["stt"], config_store.DEFAULT_STT)
+        self.assertEqual(cfg["stt_language"], "")
+
+    def test_write_config_stt_and_child_env(self) -> None:
+        config_store.write_config(
+            "openrouter:deepseek/deepseek-v4.1-flash-1214",
+            "local",
+            1280,
+            self.cfg_path,
+            stt="openrouter:nvidia/parakeet-tdt-0.6b-v3",
+            stt_language="es",
+        )
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertEqual(cfg["stt"], "openrouter:nvidia/parakeet-tdt-0.6b-v3")
+        self.assertEqual(cfg["stt_language"], "es")
+
+        env = config_store.build_child_env(
+            {"PATH": "/usr/bin"},
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+        )
+        self.assertEqual(env["FREEFALL_STT"], "openrouter:nvidia/parakeet-tdt-0.6b-v3")
+        self.assertEqual(env["FREEFALL_STT_LANGUAGE"], "es")
+
+        env_auto = config_store.build_child_env(
+            {"PATH": "/usr/bin", "FREEFALL_STT_LANGUAGE": "es"},
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+            stt_language="",
+        )
+        self.assertNotIn("FREEFALL_STT_LANGUAGE", env_auto)
 
     def test_write_config_preserves_comments_unknown_keys_and_sections(self) -> None:
         self.cfg_dir.mkdir(parents=True, mode=0o700)
@@ -238,6 +275,298 @@ class EventHelperTests(unittest.TestCase):
             config_store.short_model_name("openrouter:anthropic/claude-haiku-5.5"),
             "claude-haiku-5.5",
         )
+
+
+class OfficialIconTests(unittest.TestCase):
+    def test_packaging_svg_uses_official_brand_geometry(self) -> None:
+        svg_path = GUI_DIR.parent / "packaging" / "freefall.svg"
+        svg = svg_path.read_text(encoding="utf-8")
+        self.assertIn('viewBox="0 0 256 256"', svg)
+        self.assertIn("#1C233B", svg)
+        self.assertIn("#FF6233", svg)
+        self.assertIn("M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z", svg)
+        self.assertNotIn("#1d4ed8", svg.lower())
+
+
+class VoiceSttTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.wav = Path(self._tmp.name) / "sample.wav"
+        self.wav.write_bytes(b"RIFF" + b"\x00" * 1500)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_parse_stt_spec(self) -> None:
+        self.assertEqual(
+            voice_stt.parse_stt_spec("openrouter:openai/whisper-large-v3-turbo"),
+            ("openrouter", "openai/whisper-large-v3-turbo"),
+        )
+        self.assertEqual(voice_stt.parse_stt_spec("whisper-local"), ("whisper-local", "whisper-1"))
+        self.assertEqual(voice_stt.parse_stt_spec("whisper-local:small"), ("whisper-local", "small"))
+        self.assertEqual(voice_stt.parse_stt_spec("off"), ("off", ""))
+        self.assertEqual(voice_stt.parse_stt_spec(""), ("off", ""))
+        with self.assertRaises(ValueError):
+            voice_stt.parse_stt_spec("openrouter:")
+        with self.assertRaises(ValueError):
+            voice_stt.parse_stt_spec("unknown:model")
+
+    def test_is_loopback_url(self) -> None:
+        self.assertTrue(voice_stt.is_loopback_url("http://127.0.0.1:8178/v1"))
+        self.assertTrue(voice_stt.is_loopback_url("http://[::1]:8178/v1"))
+        self.assertTrue(voice_stt.is_loopback_url("https://127.0.0.2:8443/v1"))
+        self.assertFalse(voice_stt.is_loopback_url("http://localhost:8178/v1"))
+        self.assertFalse(voice_stt.is_loopback_url("http://192.168.1.10:8178/v1"))
+        self.assertFalse(voice_stt.is_loopback_url("http://user:pass@127.0.0.1:8178/v1"))
+        self.assertFalse(voice_stt.is_loopback_url("http://127.0.0.1:8178/v1?x=1"))
+        self.assertFalse(voice_stt.is_loopback_url("http://127.0.0.1:8178/v1#frag"))
+        self.assertFalse(voice_stt.is_loopback_url("http://[::ffff:127.0.0.1]:8178/v1"))
+        self.assertFalse(voice_stt.is_loopback_url("file:///etc/passwd"))
+
+    def test_redact_secret(self) -> None:
+        secret = "sk-or-v1-supersecret-9999"
+        msg = f"Failed auth Authorization: Bearer {secret} key={secret}"
+        redacted = voice_stt.redact_secret(msg, (secret,))
+        self.assertNotIn(secret, redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+    def test_transcribe_errors_tiny_and_off(self) -> None:
+        tiny = Path(self._tmp.name) / "tiny.wav"
+        tiny.write_bytes(b"RIFF123")
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_file(tiny, "openrouter:openai/whisper-large-v3-turbo", env={"OPENROUTER_API_KEY": "sk-test"})
+        with self.assertRaises(ValueError):
+            voice_stt.transcribe_file(self.wav, "off")
+
+    def test_transcribe_openrouter_payload_and_strip(self) -> None:
+        captured: dict[str, object] = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"text": "  Hola, abre el navegador. "}).encode("utf-8")
+
+        class _FakeOpener:
+            def open(self, req, timeout=30.0):
+                captured["url"] = req.full_url
+                captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+                captured["body"] = req.data
+                captured["timeout"] = timeout
+                return _FakeResp()
+
+        with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            text = voice_stt.transcribe_file(
+                self.wav,
+                "openrouter:openai/whisper-large-v3-turbo",
+                language="es",
+                env={"OPENROUTER_API_KEY": "sk-or-secret-test-key"},
+            )
+        self.assertEqual(text, "Hola, abre el navegador.")
+        self.assertEqual(captured["url"], "https://openrouter.ai/api/v1/audio/transcriptions")
+        headers = captured["headers"]
+        assert isinstance(headers, dict)
+        self.assertEqual(headers["authorization"], "Bearer sk-or-secret-test-key")
+        self.assertTrue(headers["content-type"].startswith("multipart/form-data; boundary="))
+        body = captured["body"]
+        assert isinstance(body, bytes)
+        self.assertIn(b'name="model"\r\n\r\nopenai/whisper-large-v3-turbo', body)
+        self.assertIn(b'name="language"\r\n\r\nes', body)
+        self.assertIn(b'name="response_format"\r\n\r\njson', body)
+        self.assertIn(b'name="file"; filename="audio.wav"', body)
+        self.assertIn(self.wav.read_bytes(), body)
+
+    def test_remote_base_url_validation(self) -> None:
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_file(
+                self.wav,
+                "openrouter:openai/whisper-large-v3-turbo",
+                env={
+                    "OPENROUTER_API_KEY": "sk-or-secret-key",
+                    "FREEFALL_OPENROUTER_BASE_URL": "http://example.com/v1",
+                },
+            )
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_file(
+                self.wav,
+                "openrouter:openai/whisper-large-v3-turbo",
+                env={
+                    "OPENROUTER_API_KEY": "sk-or-secret-key",
+                    "FREEFALL_OPENROUTER_BASE_URL": "https://user:pass" + "@openrouter.ai/api/v1",
+                },
+            )
+
+        class _OkResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"text": "ok"}).encode("utf-8")
+
+        class _OkOpener:
+            def open(self, req, timeout=30.0):
+                return _OkResp()
+
+        with mock.patch("urllib.request.build_opener", return_value=_OkOpener()):
+            out = voice_stt.transcribe_file(
+                self.wav,
+                "openrouter:openai/whisper-large-v3-turbo",
+                env={
+                    "OPENROUTER_API_KEY": "sk-or-secret-key",
+                    "FREEFALL_OPENROUTER_BASE_URL": "http://example.com/v1",
+                    "FREEFALL_ALLOW_CLEARTEXT_BASE_URL": "1",
+                },
+            )
+        self.assertEqual(out, "ok")
+
+    def test_transcribe_http_error_redacts_before_truncate(self) -> None:
+        secret = "sk-or-leak-straddle-1234567890"
+        prefix = "x" * 290
+        payload = json.dumps({"error": {"message": f"{prefix}{secret} trailing"}})
+
+        class _ErrOpener:
+            def open(self, req, timeout=30.0):
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    401,
+                    "Unauthorized",
+                    hdrs=None,
+                    fp=io.BytesIO(payload.encode("utf-8")),
+                )
+
+        with mock.patch("urllib.request.build_opener", return_value=_ErrOpener()):
+            with self.assertRaises(voice_stt.SttError) as ctx:
+                voice_stt.transcribe_file(
+                    self.wav,
+                    "openrouter:openai/whisper-large-v3-turbo",
+                    env={"OPENROUTER_API_KEY": secret},
+                )
+        msg = str(ctx.exception)
+        self.assertNotIn(secret, msg)
+        self.assertNotIn("sk-or-leak", msg)
+        self.assertIn("[REDACTED]", msg)
+
+    def test_transcribe_whisper_local_loopback_enforced(self) -> None:
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_file(
+                self.wav,
+                "whisper-local",
+                env={"FREEFALL_WHISPER_LOCAL_BASE_URL": "http://localhost:8178/v1"},
+            )
+
+        captured: dict[str, object] = {}
+
+        class _LocalResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"text": "  local ok "}).encode("utf-8")
+
+        class _LocalOpener:
+            def open(self, req, timeout=30.0):
+                captured["url"] = req.full_url
+                captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+                return _LocalResp()
+
+        with mock.patch("urllib.request.build_opener", return_value=_LocalOpener()) as build_mock:
+            out = voice_stt.transcribe_file(
+                self.wav,
+                "whisper-local",
+                env={"FREEFALL_WHISPER_LOCAL_BASE_URL": "http://127.0.0.1:8178/v1"},
+            )
+        self.assertEqual(out, "local ok")
+        self.assertEqual(captured["url"], "http://127.0.0.1:8178/v1/audio/transcriptions")
+        headers = captured["headers"]
+        assert isinstance(headers, dict)
+        self.assertNotIn("authorization", headers)
+        self.assertTrue(any(isinstance(h, voice_stt._NoRedirectHandler) for h in build_mock.call_args.args))
+
+
+class AppsCatalogTests(unittest.TestCase):
+    def test_extract_exec_token(self) -> None:
+        cases = {
+            "/usr/bin/firefox %u": "firefox",
+            '"/opt/My App/my-app" --flag %F': "my-app",
+            "env FOO=1 BAR=2 /usr/bin/kate -b %U": "kate",
+            "flatpak run --branch=stable --arch=x86_64 org.mozilla.firefox @@u %u @@": "firefox",
+            'sh -c "exec /usr/bin/konsole --workdir ~"': "konsole",
+            "nice -n 5 gedit": "gedit",
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(apps_catalog.extract_exec_token(line), expected)
+
+    def test_discover_and_filter_apps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            user_apps = home / ".local" / "share" / "applications"
+            flatpak_apps = home / ".local" / "share" / "flatpak" / "exports" / "share" / "applications"
+            sys_xdg = base / "xdg"
+            sys_apps = sys_xdg / "applications"
+            for d in (user_apps, flatpak_apps, sys_apps):
+                d.mkdir(parents=True)
+
+            # Higher-priority user override
+            (sys_apps / "kate.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=Kate System\nExec=/usr/bin/kate %U\nIcon=kate\n",
+                encoding="utf-8",
+            )
+            (user_apps / "kate.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=Kate User\nName[es]=Editor Kate\n"
+                "Exec=kate %U\nIcon=kate\nKeywords=text;editor;\n",
+                encoding="utf-8",
+            )
+            # Hidden / NoDisplay / Freefall excluded
+            (sys_apps / "hidden.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=Hidden\nExec=hidden\nHidden=true\n",
+                encoding="utf-8",
+            )
+            (sys_apps / "nodisp.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=NoDisp\nExec=nodisp\nNoDisplay=true\n",
+                encoding="utf-8",
+            )
+            (sys_apps / "ai.freefall.app.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=Freefall\nExec=freefall-linux\n",
+                encoding="utf-8",
+            )
+            # Flatpak app
+            (flatpak_apps / "org.mozilla.firefox.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=Firefox\nGenericName=Web Browser\n"
+                "Exec=flatpak run --branch=stable org.mozilla.firefox %u\nIcon=firefox\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"LC_ALL": "es_AR.UTF-8"}, clear=False):
+                apps = apps_catalog.discover_installed_apps(
+                    xdg_data_dirs=[sys_xdg],
+                    home=home,
+                    running_names={"firefox"},
+                )
+
+            ids = [a.desktop_id for a in apps]
+            self.assertEqual(ids, ["org.mozilla.firefox", "kate"])  # running first
+            self.assertTrue(apps[0].running)
+            self.assertEqual(apps[0].exec_token, "firefox")
+            self.assertEqual(apps[1].name, "Kate User")
+            self.assertEqual(apps[1].localized_name, "Editor Kate")
+            self.assertEqual(apps[1].display_name, "Editor Kate")
+
+            self.assertEqual(len(apps_catalog.filter_apps(apps, "")), 2)
+            self.assertEqual([a.desktop_id for a in apps_catalog.filter_apps(apps, "browser")], ["org.mozilla.firefox"])
+            self.assertEqual([a.desktop_id for a in apps_catalog.filter_apps(apps, "kate user")], ["kate"])
+            self.assertEqual(apps_catalog.filter_apps(apps, "nonexistent"), [])
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ from typing import Any, Mapping
 
 DEFAULT_PROVIDER = "openrouter:deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_DECIDER = "jev:openrouter:typesafe/jev-1.16"
+DEFAULT_STT = "openrouter:openai/whisper-large-v3-turbo"
+DEFAULT_STT_LANGUAGE = ""
 DEFAULT_MAX_WIDTH = 1920
 MAX_WIDTH_MIN = 320
 MAX_WIDTH_MAX = 7680
@@ -217,6 +219,8 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "provider": DEFAULT_PROVIDER,
         "decider": DEFAULT_DECIDER,
         "max_width": DEFAULT_MAX_WIDTH,
+        "stt": DEFAULT_STT,
+        "stt_language": DEFAULT_STT_LANGUAGE,
     }
     text = _read_regular_text(target, MAX_CONFIG_BYTES)
     if text is None:
@@ -228,6 +232,10 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["decider"] = data["decider"].strip()
     if "max_width" in data:
         result["max_width"] = clamp_max_width(data["max_width"])
+    if isinstance(data.get("stt"), str) and data["stt"].strip():
+        result["stt"] = data["stt"].strip()
+    if isinstance(data.get("stt_language"), str):
+        result["stt_language"] = data["stt_language"].strip()
     return result
 
 
@@ -236,14 +244,21 @@ def write_config(
     decider: str,
     max_width: int,
     path: Path | None = None,
+    *,
+    stt: str | None = None,
+    stt_language: str | None = None,
 ) -> Path:
-    """Update provider, decider, and max_width at top level, preserving comments and sections."""
+    """Update top-level config keys, preserving comments, unknown keys, and sections."""
     target = path if path is not None else default_config_path()
     updates = {
         "provider": _toml_string(provider.strip() or DEFAULT_PROVIDER),
         "decider": _toml_string(decider.strip() or DEFAULT_DECIDER),
         "max_width": str(clamp_max_width(max_width)),
     }
+    if stt is not None:
+        updates["stt"] = _toml_string(stt.strip() or "off")
+    if stt_language is not None:
+        updates["stt_language"] = _toml_string(stt_language.strip())
     existing = _read_regular_text(target, MAX_CONFIG_BYTES)
     if existing is None:
         lines = [
@@ -445,11 +460,14 @@ def build_child_env(
     secrets_path: Path | None = None,
     provider: str | None = None,
     decider: str | None = None,
+    stt: str | None = None,
+    stt_language: str | None = None,
 ) -> dict[str, str]:
     """Build environment for the Freefall child process.
 
     Merges secrets.env without overwriting explicit non-empty env vars, and
-    propagates FREEFALL_PROVIDER and FREEFALL_DECIDER in memory (never on argv).
+    propagates FREEFALL_PROVIDER, FREEFALL_DECIDER, FREEFALL_STT, and
+    FREEFALL_STT_LANGUAGE in memory (never on argv).
     """
     env = dict(os.environ if base_env is None else base_env)
     try:
@@ -466,6 +484,8 @@ def build_child_env(
             "provider": DEFAULT_PROVIDER,
             "decider": DEFAULT_DECIDER,
             "max_width": DEFAULT_MAX_WIDTH,
+            "stt": DEFAULT_STT,
+            "stt_language": DEFAULT_STT_LANGUAGE,
         }
     if provider is not None:
         env["FREEFALL_PROVIDER"] = provider
@@ -475,6 +495,18 @@ def build_child_env(
         env["FREEFALL_DECIDER"] = decider
     elif not env.get("FREEFALL_DECIDER", "").strip():
         env["FREEFALL_DECIDER"] = str(cfg["decider"])
+    eff_stt = stt if stt is not None else env.get("FREEFALL_STT") or str(cfg.get("stt") or "")
+    if eff_stt.strip():
+        env["FREEFALL_STT"] = eff_stt.strip()
+    if stt_language is not None:
+        if stt_language.strip():
+            env["FREEFALL_STT_LANGUAGE"] = stt_language.strip()
+        else:
+            env.pop("FREEFALL_STT_LANGUAGE", None)
+    else:
+        eff_lang = env.get("FREEFALL_STT_LANGUAGE") or str(cfg.get("stt_language") or "")
+        if eff_lang.strip():
+            env["FREEFALL_STT_LANGUAGE"] = eff_lang.strip()
     return env
 
 

@@ -1,4 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <rect width="256" height="256" rx="56" fill="#1d4ed8"/>
-  <path d="M128 52 L176 140 L140 132 L128 204 L116 132 L80 140 Z" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <clipPath id="squircleClip">
+      <rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35"/>
+    </clipPath>
+    <linearGradient id="bgGrad" x1="25" y1="25" x2="231" y2="231" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1C233B"/>
+      <stop offset="55%" stop-color="#12172A"/>
+      <stop offset="100%" stop-color="#0B0E1A"/>
+    </linearGradient>
+    <radialGradient id="glowGrad" cx="136.24" cy="140.36" r="119.48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6233" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#FF6233" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FF6233" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="dropGlow" cx="15" cy="17.5" r="13.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF4514" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#FF4514" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FF4514" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="dropGrad" x1="3" y1="3" x2="23" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9666"/>
+      <stop offset="52%" stop-color="#FF6233"/>
+      <stop offset="100%" stop-color="#DF4216"/>
+    </linearGradient>
+    <clipPath id="dropClip">
+      <path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Subtle outer elevation shadow base -->
+  <rect x="25" y="28" width="206" height="206" rx="46.35" ry="46.35" fill="#000000" fill-opacity="0.16"/>
+  <rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="#0E1222"/>
+
+  <!-- Clipped squircle contents -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="url(#bgGrad)"/>
+    <rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="url(#glowGrad)"/>
+
+    <!-- Official Freefall DropShape (28x28 space scaled to 0.72 * 206 = 148.32) -->
+    <g transform="translate(53.84 53.84) scale(5.297143)">
+      <!-- Soft warm shadow under the Drop -->
+      <circle cx="15" cy="17.5" r="13.5" fill="url(#dropGlow)"/>
+      <path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z" transform="translate(0 0.9)" fill="#FF4514" fill-opacity="0.22"/>
+
+      <!-- Canopy gradient fill + tilted specular highlight pill -->
+      <g clip-path="url(#dropClip)">
+        <path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z" fill="url(#dropGrad)"/>
+        <ellipse cx="13.6" cy="13.8" rx="4.2" ry="2.4" fill="#FFFFFF" fill-opacity="0.34" transform="rotate(-45 13.6 13.8)"/>
+      </g>
+
+      <!-- Subtle crisp edge around the Drop for legibility at small sizes -->
+      <path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.25" stroke-width="0.242" stroke-linejoin="round"/>
+    </g>
+
+    <!-- Crisp glass inner rim -->
+    <rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2.05"/>
+  </g>
 </svg>
