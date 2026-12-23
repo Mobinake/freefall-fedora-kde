@@ -90,6 +90,150 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Receives structured real-time session events (used by `--events-json`).
+pub type EventSink = Box<dyn FnMut(LiveEvent)>;
+
+/// Decides a brain `confirm.request` interactively (used by `--confirm-stdin`).
+/// Implementations must fail closed (`false`) on EOF, error, mismatch, or timeout.
+pub type ConfirmHandler = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+
+/// A real-time structured event emitted as JSONL when `--events-json` is active.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveEvent {
+    SessionCreated {
+        session: String,
+        brain: String,
+        provider: Option<String>,
+        decider: Option<String>,
+        stt: Option<String>,
+        verified: bool,
+    },
+    LabelUpdated {
+        label: String,
+        detail: Option<String>,
+    },
+    TaskUpdated {
+        task_id: Value,
+        state: String,
+        title: String,
+    },
+    CommandResult {
+        cmd_id: String,
+        ok: bool,
+        error: Option<String>,
+    },
+    Say {
+        text: String,
+    },
+    ConfirmRequest {
+        confirm_id: String,
+        cmd_id: Option<String>,
+        summary: String,
+        countdown_s: f64,
+    },
+    ConsentRequired {
+        recipients: Vec<String>,
+        mode: String,
+        private: Option<String>,
+    },
+    Error {
+        code: Option<String>,
+        message: String,
+    },
+    Stopped {
+        reason: String,
+    },
+    Done {
+        exit_code: i32,
+    },
+}
+
+impl LiveEvent {
+    /// Serialize as a single compact JSON line (no trailing newline).
+    pub fn to_json_line(&self) -> String {
+        let value = match self {
+            LiveEvent::SessionCreated {
+                session,
+                brain,
+                provider,
+                decider,
+                stt,
+                verified,
+            } => json!({
+                "event": "session.created",
+                "session": session,
+                "brain": brain,
+                "provider": provider,
+                "decider": decider,
+                "stt": stt,
+                "verified": verified,
+            }),
+            LiveEvent::LabelUpdated { label, detail } => json!({
+                "event": "label.updated",
+                "label": label,
+                "detail": detail,
+            }),
+            LiveEvent::TaskUpdated { task_id, state, title } => json!({
+                "event": "task.updated",
+                "task_id": task_id,
+                "state": state,
+                "title": title,
+            }),
+            LiveEvent::CommandResult { cmd_id, ok, error } => json!({
+                "event": "command.result",
+                "cmd_id": cmd_id,
+                "ok": ok,
+                "error": error,
+            }),
+            LiveEvent::Say { text } => json!({
+                "event": "say",
+                "text": text,
+            }),
+            LiveEvent::ConfirmRequest {
+                confirm_id,
+                cmd_id,
+                summary,
+                countdown_s,
+            } => json!({
+                "event": "confirm.request",
+                "confirm_id": confirm_id,
+                "cmd_id": cmd_id,
+                "summary": summary,
+                "countdown_s": countdown_s,
+            }),
+            LiveEvent::ConsentRequired {
+                recipients,
+                mode,
+                private,
+            } => json!({
+                "event": "consent.required",
+                "recipients": recipients,
+                "mode": mode,
+                "private": private,
+            }),
+            LiveEvent::Error { code, message } => {
+                let mut v = json!({
+                    "event": "error",
+                    "message": message,
+                });
+                if let Some(code) = code {
+                    v["code"] = json!(code);
+                }
+                v
+            }
+            LiveEvent::Stopped { reason } => json!({
+                "event": "stopped",
+                "reason": reason,
+            }),
+            LiveEvent::Done { exit_code } => json!({
+                "event": "done",
+                "exit_code": exit_code,
+            }),
+        };
+        serde_json::to_string(&value).expect("LiveEvent serializes")
+    }
+}
+
 /// A key name as the planner reads it: Return or Space, under any alias.
 fn submit_key(key: &str) -> Option<&'static str> {
     match key {
@@ -205,6 +349,10 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// Optional real-time structured event sink (`--events-json`).
+    events: Option<EventSink>,
+    /// Optional interactive confirmation handler (`--confirm-stdin`).
+    confirm_handler: Option<ConfirmHandler>,
 }
 
 impl<T: Transport> Client<T> {
@@ -236,6 +384,22 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            events: None,
+            confirm_handler: None,
+        }
+    }
+
+    pub fn set_event_sink(&mut self, sink: EventSink) {
+        self.events = Some(sink);
+    }
+
+    pub fn set_confirm_handler(&mut self, handler: ConfirmHandler) {
+        self.confirm_handler = Some(handler);
+    }
+
+    pub fn emit_event(&mut self, event: LiveEvent) {
+        if let Some(sink) = self.events.as_mut() {
+            sink(event);
         }
     }
 
@@ -480,17 +644,43 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                self.emit_event(LiveEvent::LabelUpdated {
+                    label: l.label.clone(),
+                    detail: l.detail.clone(),
+                });
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self
-                .log
-                .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message))),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                self.emit_event(LiveEvent::Say { text: s.text.clone() });
+            }
+            BrainEvent::Error(e) => {
+                let message = without_typed_text(&e.message);
+                self.log
+                    .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message)));
+                self.emit_event(LiveEvent::Error {
+                    code: Some(e.code.clone()),
+                    message,
+                });
+            }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let safe_summary = without_typed_text(&r.summary);
+                self.emit_event(LiveEvent::ConfirmRequest {
+                    confirm_id: r.confirm_id.clone(),
+                    cmd_id: r.cmd_id.clone(),
+                    summary: safe_summary,
+                    countdown_s: r.countdown_s,
+                });
+                let approved = if self.stopped {
+                    false
+                } else if let Some(handler) = self.confirm_handler.as_mut() {
+                    handler(r)
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -525,7 +715,12 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => self.emit_event(LiveEvent::TaskUpdated {
+                task_id: t.task_id.clone(),
+                state: t.state.clone(),
+                title: t.title.clone(),
+            }),
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -560,6 +755,13 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         let results = std::mem::take(&mut self.finished);
+        for r in &results {
+            self.emit_event(LiveEvent::CommandResult {
+                cmd_id: r.cmd_id.clone(),
+                ok: r.ok,
+                error: r.error.clone(),
+            });
+        }
         self.results.extend(results.iter().cloned());
         self.send(ev::COMMAND_RESULTS, &CommandResults { results })
     }
@@ -952,5 +1154,86 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    #[test]
+    fn live_events_serialize_as_single_escaped_json_lines() {
+        let ev = LiveEvent::Say {
+            text: "line 1\n\"quoted\" \\ á".into(),
+        };
+        let line = ev.to_json_line();
+        assert!(!line.contains('\n'), "must stay single-line JSONL: {line}");
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["event"], "say");
+        assert_eq!(parsed["text"], "line 1\n\"quoted\" \\ á");
+
+        let err_local = LiveEvent::Error {
+            code: None,
+            message: "boom".into(),
+        };
+        let parsed: Value = serde_json::from_str(&err_local.to_json_line()).unwrap();
+        assert_eq!(parsed, json!({"event": "error", "message": "boom"}));
+
+        let err_brain = LiveEvent::Error {
+            code: Some("missing_key".into()),
+            message: "no key".into(),
+        };
+        let parsed: Value = serde_json::from_str(&err_brain.to_json_line()).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"event": "error", "code": "missing_key", "message": "no key"})
+        );
+    }
+
+    #[test]
+    fn confirm_handler_replies_with_decision_and_emits_redacted_summary() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let events_log = events.clone();
+        c.set_event_sink(Box::new(move |ev| events_log.borrow_mut().push(ev)));
+        c.set_confirm_handler(Box::new(|req| req.confirm_id == "k_yes"));
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap(); // drain session.create
+
+        for (i, id) in [(2, "k_yes"), (3, "k_no")] {
+            let req = json!({
+                "confirm_id": id,
+                "cmd_id": format!("c_{i}"),
+                "summary": "type \"secret123\"",
+                "countdown_s": 5.0
+            });
+            brain
+                .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, i, &req))
+                .unwrap();
+            c.pump(Duration::from_secs(1)).unwrap();
+            let Some(Incoming::Text(reply)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+                panic!("expected confirm.reply");
+            };
+            let v: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(v["type"], ev::CONFIRM_REPLY);
+            assert_eq!(v["data"]["confirm_id"], id);
+            assert_eq!(v["data"]["approved"], id == "k_yes");
+        }
+        let logged = events.borrow();
+        assert_eq!(logged.len(), 2);
+        match &logged[0] {
+            LiveEvent::ConfirmRequest {
+                confirm_id, summary, ..
+            } => {
+                assert_eq!(confirm_id, "k_yes");
+                assert_eq!(summary, "type [typed 9 chars]");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

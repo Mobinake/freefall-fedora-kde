@@ -24,7 +24,9 @@ use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+pub use crate::session::{ConfirmHandler, EventSink, LiveEvent};
 use crate::transport::{Transport, WsTransport};
+use crate::typed::without_typed_text;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -192,6 +194,77 @@ impl RunHooks {
     }
 }
 
+/// Optional live UI hooks passed alongside [`RunHooks`] without breaking
+/// existing `RunHooks` struct literals in other clients and tests.
+#[derive(Default)]
+pub struct RunIo {
+    /// Receives real-time structured events (`--events-json`).
+    pub events: Option<EventSink>,
+    /// Handles brain `confirm.request` messages (`--confirm-stdin`).
+    pub confirm: Option<ConfirmHandler>,
+    /// Human-readable reason emitted in `stopped` when `c.stopped()` is true.
+    pub stop_reason: Option<Box<dyn Fn() -> &'static str>>,
+}
+
+/// A parsed interactive control command read from stdin (`--confirm-stdin`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StdinCommand {
+    Consent { approved: bool },
+    Confirm { confirm_id: String, approved: bool },
+    Stop,
+}
+
+/// Parse one JSONL control command from stdin. Fails closed with `Err` on
+/// invalid JSON, missing fields, wrong types, or unknown `op`.
+pub fn parse_stdin_command(line: &str) -> Result<StdinCommand, String> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| format!("invalid stdin json: {e}"))?;
+    let op = v.get("op").and_then(|o| o.as_str()).ok_or("missing op")?;
+    match op {
+        "consent" => {
+            let approved = v
+                .get("approved")
+                .and_then(|b| b.as_bool())
+                .ok_or("consent requires boolean approved")?;
+            Ok(StdinCommand::Consent { approved })
+        }
+        "confirm" => {
+            let confirm_id = v
+                .get("confirm_id")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or("confirm requires non-empty confirm_id")?
+                .to_string();
+            let approved = v
+                .get("approved")
+                .and_then(|b| b.as_bool())
+                .ok_or("confirm requires boolean approved")?;
+            Ok(StdinCommand::Confirm { confirm_id, approved })
+        }
+        "stop" => Ok(StdinCommand::Stop),
+        other => Err(format!("unknown op: {other}")),
+    }
+}
+
+fn consent_needed(recipients: &[String], yes: bool) -> bool {
+    if yes {
+        return false;
+    }
+    let Some(path) = consent::default_path() else {
+        return true;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        accepted: std::collections::BTreeSet<String>,
+    }
+    let Ok(stored) = serde_json::from_str::<Stored>(&text) else {
+        return true;
+    };
+    recipients.iter().any(|r| !stored.accepted.contains(r))
+}
+
 /// Connect, send one request, answer the brain until the task ends or time is up.
 /// A timeout or a task the brain stopped is an error; its lines are dropped
 /// (the binaries use [`run_with_output`], which prints them first).
@@ -212,7 +285,20 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_io(client_name, a, backends, hooks, RunIo::default(), output)
+}
+
+/// [`run_with_output`] with optional live event output and interactive
+/// confirmation/stop callbacks.
+pub fn run_with_io(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
+    io: RunIo,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -247,7 +333,21 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(events) = io.events {
+        c.set_event_sink(events);
+    }
+    if let Some(confirm) = io.confirm {
+        c.set_confirm_handler(confirm);
+    }
     let created = c.start(Duration::from_secs(5))?;
+    c.emit_event(LiveEvent::SessionCreated {
+        session: created.session.clone(),
+        brain: created.brain.clone(),
+        provider: created.provider.clone(),
+        decider: created.decider.clone(),
+        stt: created.stt.clone(),
+        verified,
+    });
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());
@@ -268,6 +368,13 @@ pub fn run_with_output(
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
+        if consent_needed(&recipients, a.yes) {
+            c.emit_event(LiveEvent::ConsentRequired {
+                recipients: recipients.clone(),
+                mode: a.mode.as_str().to_string(),
+                private: a.private.clone(),
+            });
+        }
         gate.check(&recipients, &mut output)?;
     }
     let sent = c.capture_once()?;
@@ -297,7 +404,11 @@ pub fn run_with_output(
         output(format!("say: {s}"));
     }
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        let reason = io.stop_reason.as_ref().map_or("Esc pressed twice", |f| f());
+        c.emit_event(LiveEvent::Stopped {
+            reason: reason.to_string(),
+        });
+        output(format!("stopped: {reason}"));
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -343,6 +454,7 @@ fn wait_for_task<T: Transport>(
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut last_error: Option<String> = None;
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -358,14 +470,27 @@ fn wait_for_task<T: Transport>(
         }
         match event {
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
+                "done" => {
+                    return match last_error {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
+                }
+                "stopped" => return Err(last_error.unwrap_or_else(|| "task stopped".into())),
                 _ => {}
             },
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
-            // out --seconds and saying "timed out".
-            Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
+            // out --seconds and saying "timed out". For other brain errors
+            // (e.g. provider HTTP 400/401/404 or task crash), remember the
+            // error so finishing the task still exits non-zero loudly.
+            Some(BrainEvent::Error(e)) => {
+                let message = without_typed_text(&e.message);
+                if REFUSED_REQUEST.contains(&e.code.as_str()) {
+                    return Err(message);
+                }
+                last_error = Some(format!("{}: {message}", e.code));
+            }
             _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
@@ -374,11 +499,15 @@ fn wait_for_task<T: Transport>(
             break;
         }
         if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.poll_user()?;
+            if c.stopped() {
+                return Ok(());
+            }
             c.capture_once()?;
             last_frame = elapsed();
         }
     }
-    Err(TASK_TIMEOUT.into())
+    Err(last_error.unwrap_or_else(|| TASK_TIMEOUT.into()))
 }
 
 #[cfg(test)]
@@ -793,5 +922,107 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn parse_stdin_command_handles_valid_and_rejects_invalid_lines() {
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"consent","approved":true}"#).unwrap(),
+            StdinCommand::Consent { approved: true }
+        );
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"consent","approved":false}"#).unwrap(),
+            StdinCommand::Consent { approved: false }
+        );
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"confirm","confirm_id":"k_1","approved":true}"#).unwrap(),
+            StdinCommand::Confirm {
+                confirm_id: "k_1".into(),
+                approved: true,
+            }
+        );
+        assert_eq!(parse_stdin_command(r#"{"op":"stop"}"#).unwrap(), StdinCommand::Stop);
+        for bad in [
+            "",
+            "{not json",
+            r#"{}"#,
+            r#"{"op":"unknown"}"#,
+            r#"{"op":"consent"}"#,
+            r#"{"op":"consent","approved":"yes"}"#,
+            r#"{"op":"confirm","confirm_id":"","approved":true}"#,
+            r#"{"op":"confirm","approved":true}"#,
+            r#"{"op":"confirm","confirm_id":"k_1"}"#,
+        ] {
+            assert!(parse_stdin_command(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn task_api_error_is_returned_loudly_even_when_task_ends_done() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(
+            ClientConfig::new("freefall-linux/0.2"),
+            transport,
+            fakes::backends(None).0,
+        );
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = events.clone();
+        c.set_event_sink(Box::new(move |ev| log.borrow_mut().push(ev)));
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let error = json!({"code": "task", "message": "HTTP 401 from OpenRouter"});
+        brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &error)).unwrap();
+        let task = json!({"task_id": 1, "state": "done", "title": "t"});
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 3, &task))
+            .unwrap();
+        let budget = Duration::from_secs(10);
+        let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
+        let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+        assert_eq!(outcome, Err("task: HTTP 401 from OpenRouter".into()));
+        let seen = events.borrow();
+        assert_eq!(
+            seen[0],
+            LiveEvent::Error {
+                code: Some("task".into()),
+                message: "HTTP 401 from OpenRouter".into(),
+            }
+        );
+        assert!(matches!(seen[1], LiveEvent::TaskUpdated { ref state, .. } if state == "done"));
+    }
+
+    #[test]
+    fn run_with_io_emits_session_created_and_live_events() {
+        let (url, brain) = stub_brain(anthropic_brain());
+        let a = parse_args(&s(&["--brain", &url, "--fake", "--text", "hi", "--seconds", "5"])).unwrap();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = events.clone();
+        let io = RunIo {
+            events: Some(Box::new(move |ev| log.borrow_mut().push(ev))),
+            ..RunIo::default()
+        };
+        run_with_io("test", &a, fakes::backends(None).0, RunHooks::fake(), io, |_| {}).unwrap();
+        brain.join().unwrap();
+        let seen = events.borrow();
+        assert!(matches!(
+            &seen[0],
+            LiveEvent::SessionCreated {
+                session,
+                provider: Some(provider),
+                verified: false,
+                ..
+            } if session == "s_1" && provider == "anthropic:claude-sonnet-5"
+        ));
+        assert!(seen.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::TaskUpdated { state, .. } if state == "done"
+        )));
     }
 }
