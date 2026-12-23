@@ -59,10 +59,24 @@ case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
   doctor) shift; exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' doctor "$@" ;;
+  gui)
+    shift
+    if ! /usr/bin/python3 -c 'import PySide6' 2>/dev/null; then
+      echo "error: Freefall's desktop GUI needs PySide6 (on Fedora: sudo dnf install python3-pyside6)" >&2
+      exit 1
+    fi
+    export FREEFALL_APPIMAGE="${APPIMAGE:-$HERE/AppRun}"
+    exec /usr/bin/python3 "$HERE/usr/share/freefall/gui/freefall_gui.py" "$@"
+    ;;
   # Only writes the stop file: no brain is started and no screen is opened
   # (the client binary still needs PipeWire's library to load).
   stop) shift; need_pipewire; exec "$CLIENT" stop "$@" ;;
 esac
+
+if [ "$#" -eq 0 ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && /usr/bin/python3 -c 'import PySide6' 2>/dev/null; then
+  export FREEFALL_APPIMAGE="${APPIMAGE:-$HERE/AppRun}"
+  exec /usr/bin/python3 "$HERE/usr/share/freefall/gui/freefall_gui.py"
+fi
 
 need_pipewire
 

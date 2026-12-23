@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Freefall
-Comment=Open-source computer-use agent: full screen by default, Private mode for one app
+Comment=Floating computer-use agent for Linux (Wayland & PipeWire)
 Exec=freefall-linux
 Icon=freefall
-Terminal=true
+Terminal=false
 Categories=Utility;

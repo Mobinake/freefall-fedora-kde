@@ -63,6 +63,14 @@ install -m 0755 "$CARGO_TARGET_DIR/release/freefall-linux" "$APPDIR/usr/bin/free
 install -m 0755 "$ROOT/clients/linux/packaging/AppRun" "$APPDIR/AppRun"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.desktop" "$APPDIR/ai.freefall.app.desktop"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/freefall.svg"
+mkdir -p "$APPDIR/usr/share/freefall/gui"
+for f in "$ROOT/clients/linux/gui/"*.py; do
+  [ -e "$f" ] || continue
+  case "$(basename "$f")" in
+    test_*.py) continue ;;
+  esac
+  install -m 0644 "$f" "$APPDIR/usr/share/freefall/gui/$(basename "$f")"
+done
 if [ -n "$FEATURES" ]; then
   # AppRun checks for the host's libpipewire before it starts the client
   # and prints the install command when it is missing.
