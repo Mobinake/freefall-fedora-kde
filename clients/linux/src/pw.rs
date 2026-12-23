@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use pipewire as pw;
@@ -46,6 +47,8 @@ const VIDEO_FLAG_MODIFIER: u32 = 1 << 2;
 
 pub struct PipeWireFrames {
     latest: Latest,
+    error: Arc<Mutex<Option<String>>>,
+    stopping: Arc<AtomicBool>,
     stop: pw::channel::Sender<()>,
 }
 
@@ -53,10 +56,15 @@ impl FrameSource for PipeWireFrames {
     fn latest(&self) -> Option<RawFrame> {
         self.latest.lock().ok()?.clone()
     }
+
+    fn error(&self) -> Option<String> {
+        self.error.lock().ok()?.clone()
+    }
 }
 
 impl Drop for PipeWireFrames {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         let _ = self.stop.send(());
     }
 }
@@ -212,9 +220,13 @@ impl PipeWireFrames {
         let portal_stream = portal_stream.clone();
         let fd: std::os::fd::OwnedFd = fd.into();
         let latest: Latest = Arc::new(Mutex::new(None));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stopping = Arc::new(AtomicBool::new(false));
         let (stop, stop_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel();
         let shared = latest.clone();
+        let stream_error = error.clone();
+        let thread_stopping = stopping.clone();
         std::thread::Builder::new()
             .name("freefall-pipewire".into())
             .spawn(move || {
@@ -269,18 +281,40 @@ impl PipeWireFrames {
                 };
                 let first_frame = ready_tx.clone();
                 let failed = ready_tx.clone();
+                let mut had_streaming = false;
                 let listener = stream
                     .add_local_listener_with_user_data(Negotiated {
                         format: None,
                         size: [0, 0],
                         linear: false,
                     })
-                    .state_changed(move |_, _, _, new| {
+                    .state_changed(move |_, _, _, new| match new {
+                        pw::stream::StreamState::Streaming => {
+                            had_streaming = true;
+                        }
                         // Format negotiation failing ("no more input formats",
                         // public #1495) ends here; no frame would ever come.
-                        if let pw::stream::StreamState::Error(e) = new {
-                            let _ = failed.send(Err(stream_failed(&e)));
+                        pw::stream::StreamState::Error(e) => {
+                            let msg = stream_failed(&e);
+                            if let Ok(mut slot) = stream_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(msg.clone());
+                            }
+                            let _ = failed.send(Err(msg));
                         }
+                        pw::stream::StreamState::Unconnected
+                            if had_streaming && !thread_stopping.load(Ordering::Acquire) =>
+                        {
+                            let msg = "pipewire: the capture stream disconnected; capture stopped".to_string();
+                            if let Ok(mut slot) = stream_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(msg.clone());
+                            }
+                            let _ = failed.send(Err(msg));
+                        }
+                        _ => {}
                     })
                     .param_changed(|_, n, id, param| {
                         let Some(param) = param else { return };
@@ -364,7 +398,12 @@ impl PipeWireFrames {
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
         // Construct before waiting so Drop also stops the loop on timeout.
-        let frames = PipeWireFrames { latest, stop };
+        let frames = PipeWireFrames {
+            latest,
+            error,
+            stopping,
+            stop,
+        };
         wait_for_first_frame(&ready_rx, FIRST_FRAME_TIMEOUT)?;
         Ok(frames)
     }
