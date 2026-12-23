@@ -3,85 +3,110 @@
 > **Community fork of [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall)** (MIT License).
 > For official releases and upstream docs, always refer to [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) and [`freefall.run`](https://freefall.run).
 
-This fork focuses on running and hardening Freefall's Rust Linux client (`freefall-linux`) on **Fedora Linux 45 (KDE Plasma Desktop Edition)** with Wayland, PipeWire, and `xdg-desktop-portal-kde`.
+This fork provides a working **Freefall** build (Rust Linux client `freefall-linux` + bundled Python brain via `AppImage`) tuned and hardened for **Fedora Linux 45 (KDE Plasma Desktop Edition)** with Wayland, PipeWire, and `xdg-desktop-portal-kde`.
 
 ## Tested Environment (Exact Components)
 
 - **OS:** Fedora Linux 45 (KDE Plasma Desktop Edition)
 - **Kernel / Architecture:** Linux `7.3.10-300.fc45.x86_64`, `x86_64`
+- **GPUs:** AMD Radeon RX 6600/6600 XT/6600M (Navi 23) + AMD Radeon 740M/760M/780M (Phoenix1)
 - **Session / Desktop:** Wayland (`plasma.desktop`), KDE Plasma (`plasma-workspace` `6.8.4-2.fc45`), KWin (`kwin` `6.8.4-3.fc45`)
 - **Portals:** `xdg-desktop-portal` `1.22.2-1.fc45`, `xdg-desktop-portal-kde` `6.8.4-2.fc45`, `xdg-desktop-portal-gtk` `1.15.3-6.fc45`
-  - `ScreenCast` v6, `RemoteDesktop` v2, `GlobalShortcuts` v2, `InputCapture` v2, `Clipboard` v1
+  - `ScreenCast` v6 (`AvailableSourceTypes=7`, `AvailableCursorModes=7`), `RemoteDesktop` v2 (`AvailableDeviceTypes=7`), `GlobalShortcuts` v2, `InputCapture` v2, `Clipboard` v1
 - **PipeWire / WirePlumber:** `pipewire` `1.6.12-1.fc45`, `pipewire-libs` `1.6.12-1.fc45`, `wireplumber` `0.5.19-1.fc45`
-- **Accessibility / D-Bus / Runtime:** `at-spi2-core` `2.62.2-1.fc45`, `dbus-daemon` `1.16.6-1.fc45`, `glibc` `2.44-3.fc45`, `fuse-libs` `2.9.9-26.fc45`, `fuse3-libs` `3.18.3-1.fc45`
+- **Accessibility / D-Bus / Runtime:** `at-spi2-core` `2.62.2-1.fc45`, `dbus-daemon` `1.16.6-1.fc45`, `glibc` `2.44-1.fc45`, `fuse3-libs` `3.18.3-1.fc45`
 - **MAC:** SELinux `Enforcing`
 
 ## What This Fork Fixes
 
 Based on upstream `main` (`9c4912d`):
 
-1. **Post-startup PipeWire stream loss (`pw.rs`, `portal_dbus.rs`):** Records `StreamState::Error` and unexpected `StreamState::Unconnected` after `Streaming` so `PortalCapture::grab()` stops returning frozen frames when a window closes, a monitor unplugs, or KWin restarts. Expected shutdown during `Drop` is ignored.
-2. **Stale negotiated format state (`pw.rs`):** Resets `format`, `size`, and `linear` in `param_changed` when a `Format` param is cleared (`None`) or fails to parse.
-3. **Clearer first-frame timeout diagnostics (`portal.rs`, `pw.rs`):** Records the last pre-first-frame drop reason (unsupported format, empty dimensions, missing data planes, non-linear DMA-BUF modifier, failed `read_dmabuf`, undersized buffer) and appends it to the 5 s timeout message.
-4. **Safer `SelectSources` fallback (`portal.rs`, `portal_dbus.rs`):** Avoids retrying `SelectSources` without `cursor_mode` after cancellation, timeouts, or portal disconnects.
-5. **Preserve valid `restore_token` files and avoid stale `.tmp` collisions (`restore.rs`, `portal_dbus.rs`):** Prefixes `OpenPipeWireRemote` errors and keeps saved tokens on unrelated failures (timeouts, disconnects, `OpenPipeWireRemote`, `"Private mode needs a window"`); adds a monotonic sequence and timestamp suffix to temp filenames.
-6. **Symlink hardening (`restore.rs`, `stopfile.rs`):** Shares `restore::private_dir` with `stopfile.rs` and rejects symlinks via `symlink_metadata` before `set_permissions(0o700)`; `stopfile::check` accepts and removes only regular files.
+### Linux Client (`freefall-linux`) & AppImage Packaging
+1. **Post-startup & startup PipeWire stream loss (`pw.rs`, `portal_dbus.rs`):** Records `StreamState::Error` and unexpected `StreamState::Unconnected` after `Connecting`/`Paused`/`Streaming` (ignoring intentional `Drop`), calls `mainloop.quit()` guarded by `should_quit` so synchronous failures during `stream.connect()` exit immediately, and attaches a PipeWire `core` error listener in `remote_nodes()`.
+2. **DMA-BUF `mapoffset` & bounds safety (`pw.rs`, `portal.rs`):** Aligns `mapoffset` to `_SC_PAGESIZE`, validates `spa_data.maxsize` relative to `mapoffset`, checks actual `fd` length with `lseek(SEEK_END)` before `mmap` to prevent `SIGBUS`, uses `checked_*` arithmetic for frame size/slice bounds, and drops frames flagged `ChunkFlags::CORRUPTED`.
+3. **`SPA_PARAM_Buffers` negotiation (`pw.rs`):** Advertises `SPA_DATA_MemPtr | SPA_DATA_MemFd | SPA_DATA_DmaBuf` alongside `EnumFormat` in `stream.connect()`.
+4. **Stale negotiated format & timeout diagnostics (`pw.rs`, `portal.rs`):** Resets `Negotiated` state when `Format` is cleared or unparseable, and appends the last pre-first-frame drop reason to the 5 s timeout message.
+5. **Portal cursor negotiation & registration (`portal.rs`, `portal_dbus.rs`):** Reads `ScreenCast.AvailableCursorModes` before `SelectSources`, restricts `retry_without_cursor` strictly to cursor/invalid/unsupported errors (never cancels, timeouts, disconnects, or generic `"unknown error"`), and calls `org.freedesktop.host.portal.Registry.Register` best-effort in `Portal::connect()`.
+6. **`GlobalShortcuts` `Session::Closed` handling (`portal_dbus.rs`):** Listens via `MessageIterator::for_match_rule` created before `BindShortcuts` so both `Session::Closed` and `Activated` emit `Signal::Stop`.
+7. **Restore tokens & symlink hardening (`restore.rs`, `stopfile.rs`, `portal_dbus.rs`):** Preserves valid `restore_token` files on unrelated errors, adds unique `.tmp` suffixes, shares `restore::private_dir` with `stopfile.rs` (`symlink_metadata` before `0o700`), and restricts `stopfile::check` to regular files.
+8. **AppImage UX & safety (`AppRun`, `freefall.desktop`, `build-appimage.sh`):** Guards `AppRun` stdin duplication against closed fd 0 under `set -eu`, adds `Freefall.AppImage doctor`, sets `Exec=freefall-linux`, and packages the desktop entry as `ai.freefall.app.desktop` matching `DEFAULT_APP_ID`.
 
-> The minimal, zero-overlap subset of fixes (items 1, 5, and 6) is also kept on branch [`fix/wayland-restore-stopfile-stream-loss`](https://github.com/Mobinake/freefall-fedora-kde/tree/fix/wayland-restore-stopfile-stream-loss) for contributing back to `walidboulanouar/freefall`.
+### Python Brain & CLI
+9. **`local_platform()` returns `"linux"` (`platforms.py`):** Stops defaulting Linux to macOS shortcuts, safety rules, and prompts.
+10. **Native Linux `freefall doctor` (`cli.py`):** Checks `WAYLAND_DISPLAY`/`DISPLAY`, `libpipewire-0.3.so.0`, `xdg-desktop-portal` + KDE backend, and AT-SPI/D-Bus without importing Quartz, calling `/usr/bin/defaults`, or printing `x-apple.systempreferences:` links.
+11. **Linux guards & shortcuts (`cli.py`, `brain/prompt.py`, `live/agent.py`, `providers/gemini_computer_use.py`, `point/wire.py`):** Uses `px` units and `ctrl+a` on Linux, rejects `freefall run --live` immediately before prompting (pointing to `freefall-linux` / AppImage), guards `bench live`, and reports `ss -tlnp` on Linux `EADDRINUSE`.
 
-## Related Upstream PRs Worth Tracking
+> The minimal, zero-overlap subset of fixes (items 1 partial + 7) is kept separately on branch [`fix/wayland-restore-stopfile-stream-loss`](https://github.com/Mobinake/freefall-fedora-kde/tree/fix/wayland-restore-stopfile-stream-loss) for upstream PR [`#2960`](https://github.com/walidboulanouar/freefall/pull/2960).
 
-This fork intentionally avoids duplicating work already open upstream:
+## Quick Start (Fedora 45 KDE Plasma)
 
-- [`#405`](https://github.com/walidboulanouar/freefall/pull/405) — `local_platform()` returning `"linux"` and Linux `freefall doctor` checks
-- [`#1857`](https://github.com/walidboulanouar/freefall/pull/1857), [`#2005`](https://github.com/walidboulanouar/freefall/pull/2005), [`#2277`](https://github.com/walidboulanouar/freefall/pull/2277) — DMA-BUF `maxsize` / `mapoffset` (e.g. niri on Fedora 45)
-- [`#1222`](https://github.com/walidboulanouar/freefall/pull/1222) — linking capture by `pipewire-serial`
-- [`#1705`](https://github.com/walidboulanouar/freefall/pull/1705) — `SPA_PARAM_Buffers` negotiation and startup disconnect handling
-- [`#1486`](https://github.com/walidboulanouar/freefall/pull/1486), [`#2062`](https://github.com/walidboulanouar/freefall/pull/2062), [`#2381`](https://github.com/walidboulanouar/freefall/pull/2381) — `SelectSources` cancellation and `AvailableCursorModes`
-- [`#1999`](https://github.com/walidboulanouar/freefall/pull/1999) — COSMIC framerate, `last_drop` tracking, and `param_changed` hardening
-- [`#1684`](https://github.com/walidboulanouar/freefall/pull/1684) — `GlobalShortcuts` `Session::Closed` lifecycle
-
-## Fedora 45 KDE Setup
-
-### Runtime packages
+### Runtime package
 
 ```bash
-sudo dnf install pipewire-libs xdg-desktop-portal-kde at-spi2-core fuse-libs
+sudo dnf install pipewire-libs xdg-desktop-portal-kde at-spi2-core
 ```
 
-### Build from source (native Fedora)
+(`fuse3-libs` ships with Fedora 45 Desktop and runs the static type2 AppImage runtime directly.)
 
-```bash
-sudo dnf install pipewire-devel clang pkg-config
-rustup toolchain install 1.98.1 --component clippy,rustfmt
-cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
-```
+### Build `Freefall-x86_64.AppImage` in Docker (no Rust or `-devel` packages needed on host)
 
-### Test offline in Docker (without installing Rust or `-devel` packages on the host)
+Mount the repo at `/freefall-src` (avoid `/work` or `/root`, which match literal substrings like `actions/workflows/ci.yml` in the strict path-leak check):
 
 ```bash
 docker run --rm --security-opt label=disable \
-  -v "$PWD":/work:ro \
-  -v freefall-cargo-cache:/usr/local/cargo/registry \
-  -v freefall-target-cache:/tmp/target \
-  -e CARGO_TARGET_DIR=/tmp/target \
+  -v "$PWD":/freefall-src \
+  -e HOME=/freefall-builder-home \
+  -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
   rust:1.98.1-slim sh -eu -c '
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends pkg-config libpipewire-0.3-dev clang libclang-dev >/dev/null
-    cargo test --locked --manifest-path /work/clients/Cargo.toml -p freefall-linux --features pipewire --lib
-    cargo test --locked --manifest-path /work/clients/Cargo.toml -p freefall-linux --features pipewire --test bare_launch
+    mkdir -p "$HOME"
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      pkg-config libpipewire-0.3-dev clang libclang-dev curl ca-certificates file >/dev/null
+    /freefall-src/clients/linux/packaging/build-appimage.sh
+    chown -R "$HOST_UID:$HOST_GID" /freefall-src/.scratch/appimage
   '
+```
+
+Output: `.scratch/appimage/Freefall-x86_64.AppImage` (~73 MB, zstd-compressed, bundled CPython `3.12.16` + `freefall-linux` with `--features pipewire`).
+
+### Run on Fedora 45
+
+```bash
+# Check Wayland, PipeWire, portal, AT-SPI, and configured models
+./.scratch/appimage/Freefall-x86_64.AppImage doctor
+
+# Offline dry-run smoke test (no API key, starts bundled brain + client with owner-token auth)
+FREEFALL_PROVIDER=fake:demo FREEFALL_DECIDER=local \
+  ./.scratch/appimage/Freefall-x86_64.AppImage --fake --mode dry-run --text "hello"
+
+# Real screen capture with a configured provider key (dry-run by default)
+export OPENROUTER_API_KEY=...
+./.scratch/appimage/Freefall-x86_64.AppImage --text "describe what is on screen"
+
+# Stop from any desktop (works without compositor shortcut permissions)
+./.scratch/appimage/Freefall-x86_64.AppImage stop
 ```
 
 ## Verification Status
 
-Offline checks run in `rust:1.98.1-slim` with `pkg-config`, `libpipewire-0.3-dev`, `clang`, and `libclang-dev`:
-
+### Automated checks
 - `cargo fmt --manifest-path clients/Cargo.toml --all -- --check` — passed
 - `cargo clippy --locked --manifest-path clients/Cargo.toml -p freefall-linux --all-targets -- -D warnings` — passed (0 warnings)
 - `cargo clippy --locked --manifest-path clients/Cargo.toml -p freefall-linux --all-targets --features pipewire -- -D warnings` — passed (0 warnings)
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --lib` — **90 passed, 0 failed**
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire --lib` — **93 passed, 0 failed**
+- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --lib` — **94 passed, 0 failed**
+- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire --lib` — **98 passed, 0 failed**
 - `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire --test bare_launch` — **1 passed, 0 failed**
+- `pytest` (bundled CPython 3.12.16, 9 targeted suites incl. `test_linux_doctor.py`, `test_platform.py`, `test_gemini_providers.py`, `test_firstrun.py`, `test_pointer.py`, `test_voice_local.py`) — **261 passed, 12 skipped, 0 failed**
 - `python3 scripts/ci/gate.py leaks` — passed (`leaks: ok`)
+- `sh -n clients/linux/packaging/AppRun && bash -n clients/linux/packaging/build-appimage.sh` — passed
 
-Interactive capture against a live `kwin_wayland` + `xdg-desktop-portal-kde` session has not been run yet.
+### Live Fedora 45 host checks (`Freefall-x86_64.AppImage`)
+- `ldd freefall-linux` resolves `/lib64/libpipewire-0.3.so.0` and `/lib64/libc.so.6` (`glibc 2.44`) cleanly
+- `Freefall-x86_64.AppImage doctor` — exit 0; Wayland (`wayland-1`), PipeWire, `xdg-desktop-portal` + KDE backend, and AT-SPI bus all `ok`
+- `Freefall-x86_64.AppImage --fake --mode dry-run --text "fedora smoke test"` — exit 0; owner-token HMAC handshake verified, 5/5 commands `ok=true`
+- Closed-stdin launch (`0<&-`) — exit 0; 5/5 commands `ok=true`
+- `Freefall-x86_64.AppImage stop` — exit 0
+
+### Not yet tested
+- Interactive live screen capture / DMA-BUF frame decoding against `kwin_wayland` + `xdg-desktop-portal-kde` (requires interactive portal permission prompt).
+- Live `GlobalShortcuts` `Session::Closed` revocation delivery on KDE System Settings.
+- Full upstream `make ci` (macOS Swift, Windows cross-clippy).
