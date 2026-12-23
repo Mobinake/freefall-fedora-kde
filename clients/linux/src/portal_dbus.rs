@@ -208,10 +208,10 @@ impl Portal {
             o
         };
         let token = self.token();
-        if self
-            .request(SC, "SelectSources", &token, &(&handle, sources(&token, true)))
-            .is_err()
-        {
+        if let Err(err) = self.request(SC, "SelectSources", &token, &(&handle, sources(&token, true))) {
+            if !portal::retry_without_cursor(&err) {
+                return Err(err);
+            }
             // Some backends do not offer an embedded cursor: ask without it.
             let token = self.token();
             self.request(SC, "SelectSources", &token, &(&handle, sources(&token, false)))?;
@@ -238,10 +238,10 @@ impl Portal {
                 "OpenPipeWireRemote",
                 &(&handle, Options::new()),
             )
-            .map_err(e)?
+            .map_err(|err| format!("OpenPipeWireRemote: {err}"))?
             .body()
             .deserialize()
-            .map_err(e)?;
+            .map_err(|err| format!("OpenPipeWireRemote: {err}"))?;
         Ok((stream, fd, new_token))
     }
 }
@@ -380,6 +380,10 @@ pub struct RawFrame {
 
 pub trait FrameSource {
     fn latest(&self) -> Option<RawFrame>;
+
+    fn error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Capture over a portal stream.
@@ -439,6 +443,9 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        if let Some(err) = self.frames.error() {
+            return Err(err);
+        }
         let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
         let bounds = self.bounds().ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;

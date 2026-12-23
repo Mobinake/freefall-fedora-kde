@@ -28,6 +28,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `persist_mode` 2: the portal remembers the choice until the user revokes
 /// it (1 is only while the app runs, 0 never).
@@ -143,9 +144,19 @@ impl Store {
         }
         private_dir(&self.dir).map_err(|err| format!("restore token folder {}: {err}", self.dir.display()))?;
         let path = self.path(key);
-        let tmp = self
-            .dir
-            .join(format!(".{}.{}.tmp", key.file_name(), std::process::id()));
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = self.dir.join(format!(
+            ".{}.{}.{}.{}.tmp",
+            key.file_name(),
+            std::process::id(),
+            seq,
+            nanos
+        ));
         let written = write_private(&tmp, token).and_then(|()| std::fs::rename(&tmp, &path));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -159,11 +170,18 @@ impl Store {
     }
 }
 
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink",
+            ));
+        }
         // A folder made before with looser rights is tightened.
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
@@ -224,9 +242,10 @@ pub fn options(remote: bool, step: Step, token: Option<&str>) -> Vec<(&'static s
 /// Start a portal session with the saved token, and keep the one `Start`
 /// returns. `attempt` runs the whole portal sequence with the token to send
 /// (None: the portal shows its dialog) and returns the session and the new
-/// token. A start that fails after sending a token forgets it and, unless
-/// the user cancelled, asks once more without it. A token that cannot be
-/// saved only means the portal asks next time.
+/// token. A start that fails after sending a token forgets it and asks once
+/// more without it when the error looks like a rejected token; user cancels
+/// forget it without retrying, and transient or unrelated errors keep it. A
+/// token that cannot be saved only means the portal asks next time.
 ///
 /// Returns the session and whether it started from the saved token.
 pub fn start_with<S>(
@@ -238,11 +257,17 @@ pub fn start_with<S>(
     let mut restored = saved.is_some();
     let result = match attempt(saved.as_deref()) {
         Err(err) if saved.is_some() => {
-            if let Some(s) = store {
-                s.forget(key);
+            if err.contains("cancelled") {
+                if let Some(s) = store {
+                    s.forget(key);
+                }
+                return Err(err);
             }
             if !retry_without_token(true, &err) {
                 return Err(err);
+            }
+            if let Some(s) = store {
+                s.forget(key);
             }
             restored = false;
             attempt(None)
@@ -261,10 +286,16 @@ pub fn start_with<S>(
 
 /// Whether a failed start that sent `token` should be tried once more
 /// without it: the portal may refuse a stale token outright instead of
-/// showing its dialog. A cancelled dialog is the user's answer and is never
-/// asked again in the same run.
+/// showing its dialog. Cancels, timeouts, disconnects, `OpenPipeWireRemote`
+/// errors, and wrong window-type picks are not stale-token failures.
 pub fn retry_without_token(sent_token: bool, error: &str) -> bool {
-    sent_token && !error.contains("cancelled")
+    sent_token
+        && !error.contains("cancelled")
+        && !error.contains("did not answer")
+        && !error.contains("timed out")
+        && !error.contains("the portal went away")
+        && !error.contains("OpenPipeWireRemote")
+        && !error.contains("Private mode needs a window")
 }
 
 #[cfg(test)]
@@ -541,5 +572,59 @@ mod tests {
             !retry_without_token(false, "the portal request failed"),
             "no token, nothing to drop"
         );
+    }
+
+    #[test]
+    fn save_succeeds_when_a_stale_pid_tmp_exists() {
+        let d = dir("stale-tmp");
+        let folder = d.join(DIR);
+        std::fs::create_dir_all(&folder).unwrap();
+        let store = Store::at(folder.clone());
+        let key = Key::new(false, None);
+        let stale = folder.join(format!(".{}.{}.tmp", key.file_name(), std::process::id()));
+        std::fs::write(&stale, "stale").unwrap();
+        store.save(&key, "first").unwrap();
+        store.save(&key, "second").unwrap();
+        assert_eq!(store.load(&key).as_deref(), Some("second"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_refuses_a_symlink_without_changing_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("private-dir-symlink");
+        let target = d.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = private_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{mode:o}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn transient_and_unrelated_errors_keep_the_saved_token_without_retrying() {
+        let d = dir("keep-token");
+        let store = Store::at(d.join(DIR));
+        let key = Key::new(false, Some("gedit"));
+        for err in [
+            "OpenPipeWireRemote: failed",
+            "the portal did not answer Start within 120 s",
+            "request timed out",
+            "the portal went away",
+            "Private mode needs a window, and a whole screen was picked",
+        ] {
+            assert!(!retry_without_token(true, err), "{err}");
+            store.save(&key, "keep").unwrap();
+            let (r, sent) = run(Some(&store), &key, &[Err(err)]);
+            assert_eq!(r.unwrap_err(), err);
+            assert_eq!(sent, vec![Some("keep".to_string())], "{err}");
+            assert_eq!(store.load(&key).as_deref(), Some("keep"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

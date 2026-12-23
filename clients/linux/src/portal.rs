@@ -159,15 +159,58 @@ pub fn stream_failed(error: &str) -> String {
     }
 }
 
+/// Whether a failed `SelectSources` with `CURSOR_EMBEDDED` should be tried
+/// again without a cursor mode. User cancels, timeouts, and a disconnected
+/// portal are final.
+pub fn retry_without_cursor(error: &str) -> bool {
+    !(error.contains("cancelled")
+        || error.contains("did not answer")
+        || error.contains("timed out")
+        || error.contains("the portal went away"))
+}
+
+/// Records why a frame was dropped before the first frame arrived.
+pub fn record_drop_reason(slot: &Mutex<Option<String>>, reason: &'static str) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(reason.to_string());
+    }
+}
+
+/// Formats the error returned when no first frame arrives before `timeout`.
+pub fn first_frame_timeout_error(timeout: Duration, last_drop: Option<&str>) -> String {
+    let base = format!(
+        "pipewire: timed out waiting for the first frame: no frame from the compositor in {} s",
+        timeout.as_secs()
+    );
+    match last_drop {
+        Some(reason) => format!("{base} (last frame dropped: {reason})"),
+        None => base,
+    }
+}
+
 /// Waits for `publish_frame`'s first signal, a setup error from the
 /// PipeWire thread, or `timeout`.
 pub fn wait_for_first_frame(ready: &mpsc::Receiver<Result<(), String>>, timeout: Duration) -> Result<(), String> {
     match ready.recv_timeout(timeout) {
         Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "pipewire: timed out waiting for the first frame: no frame from the compositor in {} s",
-            timeout.as_secs()
-        )),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(first_frame_timeout_error(timeout, None)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("pipewire thread ended".into()),
+    }
+}
+
+/// Waits for `publish_frame`'s first signal, a setup error from the
+/// PipeWire thread, or `timeout`, appending the last drop reason on timeout.
+pub fn wait_for_first_frame_with_reason(
+    ready: &mpsc::Receiver<Result<(), String>>,
+    timeout: Duration,
+    last_drop: &Mutex<Option<String>>,
+) -> Result<(), String> {
+    match ready.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let reason = last_drop.lock().ok().and_then(|guard| guard.clone());
+            Err(first_frame_timeout_error(timeout, reason.as_deref()))
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err("pipewire thread ended".into()),
     }
 }
@@ -333,6 +376,51 @@ mod tests {
         let err = wait_for_first_frame(&rx, Duration::from_millis(50)).unwrap_err();
         assert!(start.elapsed() >= Duration::from_millis(50));
         assert!(err.contains("no frame from the compositor"), "{err}");
+    }
+
+    #[test]
+    fn retry_without_cursor_stops_on_cancel_timeout_and_disconnect() {
+        assert!(retry_without_cursor("the portal request failed"));
+        assert!(retry_without_cursor("portal: unsupported cursor_mode"));
+        assert!(!retry_without_cursor("the user cancelled the portal dialog"));
+        assert!(!retry_without_cursor(
+            "the portal did not answer SelectSources within 120 s"
+        ));
+        assert!(!retry_without_cursor("request timed out"));
+        assert!(!retry_without_cursor("the portal went away"));
+    }
+
+    #[test]
+    fn wait_for_first_frame_with_reason_reports_last_drop_on_timeout() {
+        let (_tx, rx) = mpsc::channel::<Result<(), String>>();
+        let last_drop = Mutex::new(None);
+        let plain = wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).unwrap_err();
+        assert_eq!(plain, first_frame_timeout_error(Duration::ZERO, None));
+        assert!(!plain.contains("last frame dropped"), "{plain}");
+
+        record_drop_reason(&last_drop, "frame reported empty dimensions");
+        record_drop_reason(&last_drop, "DMA-BUF modifier is not linear (not CPU-readable)");
+        let err = wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).unwrap_err();
+        assert!(
+            err.ends_with(" (last frame dropped: DMA-BUF modifier is not linear (not CPU-readable))"),
+            "{err}"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        assert!(wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).is_ok());
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("pipewire: setup failed".into())).unwrap();
+        drop(tx);
+        assert_eq!(
+            wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).unwrap_err(),
+            "pipewire: setup failed"
+        );
+        assert_eq!(
+            wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).unwrap_err(),
+            "pipewire thread ended"
+        );
     }
 
     /// KDE Plasma on Wayland: a window stream's portal properties carry no

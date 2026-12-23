@@ -26,6 +26,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use crate::monitor::Signal;
+use crate::restore::private_dir;
 
 /// The file name under the Freefall data folder (`~/.freefall`).
 pub const FILE: &str = "stop";
@@ -65,21 +66,6 @@ pub fn request_stop(path: &Path) -> Result<(), String> {
             )),
         },
         Err(err) => Err(format!("{}: {err}", path.display())),
-    }
-}
-
-/// The Freefall data folder, made 0700 if new and tightened to 0700 if an
-/// older one was looser (as `restore` does).
-fn private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
     }
 }
 
@@ -130,7 +116,8 @@ pub fn install_signal() -> Result<(), String> {
 /// One look: a stop file there (removed, so the next run is not stopped by
 /// it) or a signal since the last look.
 pub fn check(path: &Path, signal: Option<&AtomicBool>) -> bool {
-    let file = std::fs::remove_file(path).is_ok();
+    let file = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+        && std::fs::remove_file(path).is_ok();
     let signalled = signal.is_some_and(|s| s.swap(false, Ordering::SeqCst));
     file || signalled
 }
@@ -305,5 +292,31 @@ mod tests {
         let (mut m, tx) = ChannelMonitor::new();
         drop(tx);
         assert!(!m.drain().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_the_stop_path_is_not_a_stop_and_is_not_removed() {
+        let d = dir("check-symlink");
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("target.txt");
+        std::fs::write(&target, "keep me").unwrap();
+        let path = d.join(FILE);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(!check(&path, None));
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_at_the_stop_path_is_not_a_stop() {
+        let d = dir("check-dir");
+        let path = d.join(FILE);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(!check(&path, None));
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

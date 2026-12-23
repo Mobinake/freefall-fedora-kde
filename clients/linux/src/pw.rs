@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use pipewire as pw;
@@ -24,7 +25,8 @@ use pw::spa::pod::Pod;
 
 use crate::pixels::PixelFormat;
 use crate::portal::{
-    FIRST_FRAME_TIMEOUT, Link, RemoteNode, Stream, link_target, publish_frame, stream_failed, wait_for_first_frame,
+    FIRST_FRAME_TIMEOUT, Link, RemoteNode, Stream, link_target, publish_frame, record_drop_reason, stream_failed,
+    wait_for_first_frame_with_reason,
 };
 use crate::portal_dbus::{FrameSource, RawFrame};
 
@@ -46,6 +48,8 @@ const VIDEO_FLAG_MODIFIER: u32 = 1 << 2;
 
 pub struct PipeWireFrames {
     latest: Latest,
+    error: Arc<Mutex<Option<String>>>,
+    stopping: Arc<AtomicBool>,
     stop: pw::channel::Sender<()>,
 }
 
@@ -53,10 +57,15 @@ impl FrameSource for PipeWireFrames {
     fn latest(&self) -> Option<RawFrame> {
         self.latest.lock().ok()?.clone()
     }
+
+    fn error(&self) -> Option<String> {
+        self.error.lock().ok()?.clone()
+    }
 }
 
 impl Drop for PipeWireFrames {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         let _ = self.stop.send(());
     }
 }
@@ -212,9 +221,15 @@ impl PipeWireFrames {
         let portal_stream = portal_stream.clone();
         let fd: std::os::fd::OwnedFd = fd.into();
         let latest: Latest = Arc::new(Mutex::new(None));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let last_drop: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (stop, stop_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel();
         let shared = latest.clone();
+        let stream_error = error.clone();
+        let thread_stopping = stopping.clone();
+        let drop_reason = last_drop.clone();
         std::thread::Builder::new()
             .name("freefall-pipewire".into())
             .spawn(move || {
@@ -269,44 +284,87 @@ impl PipeWireFrames {
                 };
                 let first_frame = ready_tx.clone();
                 let failed = ready_tx.clone();
+                let mut had_streaming = false;
                 let listener = stream
                     .add_local_listener_with_user_data(Negotiated {
                         format: None,
                         size: [0, 0],
                         linear: false,
                     })
-                    .state_changed(move |_, _, _, new| {
+                    .state_changed(move |_, _, _, new| match new {
+                        pw::stream::StreamState::Streaming => {
+                            had_streaming = true;
+                        }
                         // Format negotiation failing ("no more input formats",
                         // public #1495) ends here; no frame would ever come.
-                        if let pw::stream::StreamState::Error(e) = new {
-                            let _ = failed.send(Err(stream_failed(&e)));
+                        pw::stream::StreamState::Error(e) => {
+                            let msg = stream_failed(&e);
+                            if let Ok(mut slot) = stream_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(msg.clone());
+                            }
+                            let _ = failed.send(Err(msg));
                         }
+                        pw::stream::StreamState::Unconnected
+                            if had_streaming && !thread_stopping.load(Ordering::Acquire) =>
+                        {
+                            let msg = "pipewire: the capture stream disconnected; capture stopped".to_string();
+                            if let Ok(mut slot) = stream_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(msg.clone());
+                            }
+                            let _ = failed.send(Err(msg));
+                        }
+                        _ => {}
                     })
                     .param_changed(|_, n, id, param| {
-                        let Some(param) = param else { return };
                         if id != spa::param::ParamType::Format.as_raw() {
                             return;
                         }
+                        let Some(param) = param else {
+                            n.format = None;
+                            n.size = [0, 0];
+                            n.linear = false;
+                            return;
+                        };
                         let mut info = spa::param::video::VideoInfoRaw::default();
                         if info.parse(param).is_ok() {
                             n.format = layout(info.format());
                             n.size = [info.size().width, info.size().height];
                             n.linear = is_linear(info);
+                        } else {
+                            n.format = None;
+                            n.size = [0, 0];
+                            n.linear = false;
                         }
                     })
                     .process(move |stream, n| {
-                        let Some(format) = n.format else { return };
+                        let note_drop = |reason: &'static str| {
+                            if shared.lock().ok().is_some_and(|s| s.is_none()) {
+                                record_drop_reason(&drop_reason, reason);
+                            }
+                        };
+                        let Some(format) = n.format else {
+                            note_drop("no supported RGB video format negotiated");
+                            return;
+                        };
                         let Some(mut buffer) = stream.dequeue_buffer() else {
                             return;
                         };
                         let datas = buffer.datas_mut();
-                        let Some(d) = datas.first_mut() else { return };
+                        let Some(d) = datas.first_mut() else {
+                            note_drop("buffer carried no data planes");
+                            return;
+                        };
                         let (offset, size, stride) = {
                             let c = d.chunk();
                             (c.offset() as usize, c.size() as usize, c.stride())
                         };
                         let [w, h] = n.size;
                         if w == 0 || h == 0 {
+                            note_drop("frame reported empty dimensions");
                             return;
                         }
                         let stride = if stride > 0 { stride as usize } else { w as usize * 4 };
@@ -314,16 +372,22 @@ impl PipeWireFrames {
                         let data = if let Some(bytes) = d.data() {
                             let end = offset.saturating_add(size).min(bytes.len());
                             if end <= offset || end - offset < needed {
+                                note_drop("buffer smaller than negotiated frame size");
                                 return;
                             }
                             bytes[offset..end].to_vec()
                         } else if n.linear && d.type_() == spa::buffer::DataType::DmaBuf {
                             let max = d.as_raw().maxsize as usize;
                             let Some(bytes) = read_dmabuf(d.fd(), offset, needed, max) else {
+                                note_drop("could not map linear DMA-BUF frame");
                                 return;
                             };
                             bytes
+                        } else if d.type_() == spa::buffer::DataType::DmaBuf {
+                            note_drop("DMA-BUF modifier is not linear (not CPU-readable)");
+                            return;
                         } else {
+                            note_drop("unsupported buffer type");
                             return;
                         };
                         let frame = RawFrame {
@@ -364,8 +428,13 @@ impl PipeWireFrames {
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
         // Construct before waiting so Drop also stops the loop on timeout.
-        let frames = PipeWireFrames { latest, stop };
-        wait_for_first_frame(&ready_rx, FIRST_FRAME_TIMEOUT)?;
+        let frames = PipeWireFrames {
+            latest,
+            error,
+            stopping,
+            stop,
+        };
+        wait_for_first_frame_with_reason(&ready_rx, FIRST_FRAME_TIMEOUT, &last_drop)?;
         Ok(frames)
     }
 }
