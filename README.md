@@ -22,6 +22,8 @@
 
 Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
+> **Fedora KDE Plasma fork:** This repository (`Mobinake/freefall-fedora-kde`) is a community fork of [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) with Wayland/PipeWire/portal fixes targeted at **Fedora Linux 45 (KDE Plasma 6.8.4, Wayland, PipeWire 1.6.12)**. See [`FEDORA_KDE.md`](FEDORA_KDE.md) for exact component versions, fixes, build steps, and related upstream PRs. For official releases, always use [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall/releases).
+
 ## Install
 
 > **Security:** the only official downloads are the release assets at [https://github.com/walidboulanouar/freefall/releases](https://github.com/walidboulanouar/freefall/releases) and the one-line installer from [https://walidboulanouar.github.io/freefall](https://walidboulanouar.github.io/freefall/) (the `install.sh` command below) or [freefall.run](https://freefall.run). Check each download against the release's `SHA256SUMS` before you install it. Copies of this README elsewhere may point to other files: report a look-alike repo or site in [an issue](https://github.com/walidboulanouar/freefall/issues).
