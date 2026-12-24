@@ -19,6 +19,7 @@ pub mod ev {
     // client -> brain
     pub const SESSION_CREATE: &str = "session.create";
     pub const INPUT_TEXT_APPEND: &str = "input.text.append";
+    pub const INPUT_STEER: &str = "input.steer";
     pub const INPUT_AUDIO_END: &str = "input.audio.end";
     pub const COMMAND_RESULTS: &str = "computer.command.results";
     pub const INPUT_NACK: &str = "computer.input.nack";
@@ -49,6 +50,7 @@ pub mod ev {
     pub const INK_DRAW: &str = "ink.draw";
     pub const SAY: &str = "say";
     pub const TASK_UPDATED: &str = "task.updated";
+    pub const TASK_STEERED: &str = "task.steered";
     pub const CLOCK_REPORT: &str = "clock.report";
     pub const ERROR: &str = "error";
     pub const LIVE_STATE: &str = "live.state";
@@ -57,9 +59,10 @@ pub mod ev {
     pub const AX_QUERY: &str = "ax.query";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 19] = [
+pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::SESSION_CREATE,
     ev::INPUT_TEXT_APPEND,
+    ev::INPUT_STEER,
     ev::INPUT_AUDIO_END,
     ev::COMMAND_RESULTS,
     ev::INPUT_NACK,
@@ -78,7 +81,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 15] = [
+pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -88,6 +91,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::INK_DRAW,
     ev::SAY,
     ev::TASK_UPDATED,
+    ev::TASK_STEERED,
     ev::CLOCK_REPORT,
     ev::ERROR,
     ev::LIVE_STATE,
@@ -434,6 +438,13 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TaskSteered {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -445,6 +456,7 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    TaskSteered(TaskSteered),
     Other(String),
 }
 
@@ -473,6 +485,7 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::TASK_STEERED => BrainEvent::TaskSteered(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

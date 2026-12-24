@@ -22,6 +22,22 @@ pub const SOURCE_WINDOW: u32 = 2;
 /// RemoteDesktop device types.
 pub const DEVICE_KEYBOARD: u32 = 1;
 pub const DEVICE_POINTER: u32 = 2;
+
+/// Checks the `devices` bitmask returned by `RemoteDesktop.Start`.
+/// Returns `Some(reason)` when keyboard, pointer, or both are missing.
+pub fn missing_remote_devices(devices: Option<u32>) -> Option<String> {
+    let Some(granted) = devices else {
+        return Some("portal did not report granted keyboard and pointer devices".into());
+    };
+    let missing_kbd = (granted & DEVICE_KEYBOARD) == 0;
+    let missing_ptr = (granted & DEVICE_POINTER) == 0;
+    match (missing_kbd, missing_ptr) {
+        (false, false) => None,
+        (true, false) => Some("keyboard not granted".into()),
+        (false, true) => Some("pointer not granted".into()),
+        (true, true) => Some("keyboard and pointer not granted".into()),
+    }
+}
 /// ScreenCast cursor mode: hidden (not drawn into frames).
 pub const CURSOR_HIDDEN: u32 = 1;
 /// ScreenCast cursor mode: drawn into the frames (so the model sees it).
@@ -658,6 +674,32 @@ mod tests {
                 rect: [0.0, 0.0, 800.0, 600.0],
                 on_screen: true
             }]
+        );
+    }
+
+    #[test]
+    fn missing_remote_devices_checks_keyboard_and_pointer_bits() {
+        assert_eq!(missing_remote_devices(Some(DEVICE_KEYBOARD | DEVICE_POINTER)), None);
+        assert_eq!(missing_remote_devices(Some(DEVICE_KEYBOARD | DEVICE_POINTER | 4)), None);
+        let err_ptr = missing_remote_devices(Some(DEVICE_KEYBOARD)).unwrap();
+        assert!(
+            err_ptr.contains("pointer") && !err_ptr.contains("keyboard"),
+            "{err_ptr}"
+        );
+        let err_kbd = missing_remote_devices(Some(DEVICE_POINTER)).unwrap();
+        assert!(
+            err_kbd.contains("keyboard") && !err_kbd.contains("pointer"),
+            "{err_kbd}"
+        );
+        let err_zero = missing_remote_devices(Some(0)).unwrap();
+        assert!(
+            err_zero.contains("keyboard") && err_zero.contains("pointer"),
+            "{err_zero}"
+        );
+        let err_none = missing_remote_devices(None).unwrap();
+        assert!(
+            err_none.contains("keyboard") && err_none.contains("pointer"),
+            "{err_none}"
         );
     }
 }

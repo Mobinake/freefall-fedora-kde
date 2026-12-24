@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::Connection;
@@ -257,6 +257,14 @@ impl Portal {
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        if remote {
+            let devices = results.get("devices").and_then(|v| parse_u32(v));
+            if let Some(reason) = portal::missing_remote_devices(devices) {
+                return Err(format!(
+                    "remote desktop devices not granted: {reason}; enable Keyboard and Pointer in the KDE Remote Control dialog"
+                ));
+            }
+        }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
@@ -306,6 +314,14 @@ fn close_session(conn: &Connection, handle: &OwnedObjectPath) {
         "Close",
         &(),
     );
+}
+
+fn parse_u32(v: &Value) -> Option<u32> {
+    let v = if let Value::Value(inner) = v { &**inner } else { v };
+    match v {
+        Value::U32(n) => Some(*n),
+        _ => None,
+    }
 }
 
 fn parse_streams(v: &Value) -> Vec<Stream> {
@@ -523,11 +539,88 @@ impl Capture for PortalCapture {
 /// compositor's dialog).
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    held: Held,
 }
 
 impl RemoteInput {
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+        RemoteInput {
+            session,
+            held: Held::default(),
+        }
+    }
+
+    fn post_op(&self, op: Op) -> Result<(), String> {
+        let s = &self.session;
+        let handle = ObjectPath::from(&s.handle);
+        let origin = s.stream.position.unwrap_or([0, 0]);
+        match op {
+            Op::Motion { x, y } => s.notify(
+                "NotifyPointerMotionAbsolute",
+                &(
+                    &handle,
+                    Options::new(),
+                    s.stream.node,
+                    x - origin[0] as f64,
+                    y - origin[1] as f64,
+                ),
+            ),
+            Op::Button { button, press } => s.notify(
+                "NotifyPointerButton",
+                &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
+            ),
+            Op::Scroll { x_button, count } => {
+                let axis: u32 = if x_button >= 6 { 1 } else { 0 };
+                let steps = if x_button == 4 || x_button == 6 {
+                    -(count as i32)
+                } else {
+                    count as i32
+                };
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
+            }
+            Op::Key { keysym, press } => s.notify(
+                "NotifyKeyboardKeysym",
+                &(&handle, Options::new(), keysym as i32, press as u32),
+            ),
+            Op::Sleep { ms } => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(())
+            }
+        }
+    }
+
+    fn release_with(&mut self, events_for: fn(&Held) -> Vec<PlannedEvent>) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        let events = events_for(&self.held);
+        let ops = match input::ops(&events) {
+            Ok(ops) => ops,
+            Err(err) => {
+                self.held.clear();
+                return Err(err);
+            }
+        };
+        let mut first_err = None;
+        for op in ops {
+            if let Err(err) = self.post_op(op)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        self.held.clear();
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(names),
+        }
+    }
+}
+
+impl Drop for RemoteInput {
+    fn drop(&mut self) {
+        let _ = self.let_go();
     }
 }
 
@@ -545,42 +638,32 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
+        let planned_ops: Vec<(&PlannedEvent, Vec<Op>)> = events
+            .iter()
+            .map(|ev| input::ops(std::slice::from_ref(ev)).map(|ops| (ev, ops)))
+            .collect::<Result<_, _>>()?;
+        for (ev, ops) in planned_ops {
+            for op in ops {
+                if let Err(err) = self.post_op(op) {
+                    let _ = self.let_go();
+                    return Err(err);
                 }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
             }
+            self.held.apply(ev);
         }
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release_with(Held::release_events)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_with(Held::let_go_events)
     }
 }
 
@@ -688,5 +771,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(streams(props), vec![want]);
+    }
+
+    #[test]
+    fn parse_u32_handles_plain_and_nested_variants() {
+        assert_eq!(parse_u32(&Value::U32(3)), Some(3));
+        assert_eq!(parse_u32(&Value::Value(Box::new(Value::U32(1)))), Some(1));
+        assert_eq!(parse_u32(&Value::Str("3".into())), None);
     }
 }

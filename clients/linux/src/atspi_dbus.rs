@@ -37,8 +37,8 @@ pub struct DbusSource {
 impl DbusSource {
     /// Connect to the accessibility bus (its address comes from the session
     /// bus), turning toolkit accessibility on for apps that wait for it.
-    /// Called only for Private mode (an element table of the bound target);
-    /// full-screen sessions never connect, so they never switch it on.
+    /// Used in Private mode (an element table of the bound target) and
+    /// best-effort in full-screen Drive mode (focused password check only).
     pub fn connect() -> Result<DbusSource, String> {
         let session = Connection::session().map_err(e)?;
         // org.a11y.Status.IsEnabled = true: GTK4 and Qt only expose their
@@ -104,6 +104,18 @@ impl DbusSource {
             }
         }
         out
+    }
+
+    /// Check whether the currently focused accessible on the desktop is a
+    /// password field (reads roles and states only, never text values).
+    pub fn focused_is_password(&mut self) -> Result<bool, String> {
+        crate::ax::focused_is_password(self)
+    }
+
+    /// Return best-effort metadata for the currently focused accessible on the
+    /// desktop (never reads text values; password fields expose role and frame only).
+    pub fn focused_element(&mut self) -> Result<Option<freefall_client_core::protocol::AxElement>, String> {
+        crate::ax::focused_element(self)
     }
 }
 

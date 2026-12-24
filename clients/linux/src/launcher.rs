@@ -1,0 +1,947 @@
+//! Shell-free Linux launcher for desktop applications (`.desktop`) and HTTP(S) URLs.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use freefall_client_core::backend::Launcher;
+
+const MAX_DESKTOP_BYTES: u64 = 256 * 1024;
+const FREEFALL_ID: &str = "ai.freefall.app";
+
+const APP_ALIASES: &[(&str, &[&str])] = &[
+    ("telegram", &["org.telegram.desktop", "telegram desktop", "telegram"]),
+    ("chrome", &["google chrome", "google-chrome", "chromium"]),
+    ("google chrome", &["google chrome", "google-chrome", "chromium"]),
+    ("chromium", &["chromium", "chromium browser", "google chrome"]),
+    ("brave", &["brave browser", "brave-browser", "brave"]),
+    ("firefox", &["firefox", "org.mozilla.firefox", "mozilla firefox"]),
+    (
+        "terminal",
+        &[
+            "konsole",
+            "org.kde.konsole",
+            "gnome terminal",
+            "ptyxis",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "terminal",
+        ],
+    ),
+    ("konsole", &["konsole", "org.kde.konsole"]),
+    ("code", &["visual studio code", "code", "com.visualstudio.code", "codium"]),
+    (
+        "vs code",
+        &["visual studio code", "code", "com.visualstudio.code", "codium"],
+    ),
+    (
+        "vscode",
+        &["visual studio code", "code", "com.visualstudio.code", "codium"],
+    ),
+    (
+        "files",
+        &["dolphin", "org.kde.dolphin", "nautilus", "org.gnome.nautilus", "files"],
+    ),
+    ("dolphin", &["dolphin", "org.kde.dolphin"]),
+    ("figma", &["figma", "figma-linux", "io.github.figma_linux.figma_linux"]),
+    (
+        "settings",
+        &[
+            "system settings",
+            "preferencias del sistema",
+            "systemsettings",
+            "org.kde.systemsettings",
+            "settings",
+        ],
+    ),
+    (
+        "system settings",
+        &[
+            "system settings",
+            "preferencias del sistema",
+            "systemsettings",
+            "org.kde.systemsettings",
+        ],
+    ),
+];
+
+/// Metadata parsed from the `[Desktop Entry]` group of a `.desktop` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopEntry {
+    pub desktop_id: String,
+    pub name: String,
+    pub localized_name: String,
+    pub generic_name: String,
+    pub exec: String,
+    pub startup_wm_class: String,
+    pub keywords: String,
+}
+
+impl DesktopEntry {
+    pub fn display_name(&self) -> &str {
+        if self.localized_name.is_empty() {
+            &self.name
+        } else {
+            &self.localized_name
+        }
+    }
+}
+
+/// Resolved, shell-free execution plan for an `open` target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchPlan {
+    Url(String),
+    App {
+        display_name: String,
+        program: String,
+        args: Vec<String>,
+    },
+}
+
+fn has_control_or_whitespace(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn valid_host(host_port: &str, require_dot: bool) -> bool {
+    if host_port.is_empty() || host_port.contains('@') {
+        return false;
+    }
+    let host = if let Some((h, port)) = host_port.rsplit_once(':') {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        host_port
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return !require_dot;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if require_dot && labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return false;
+        }
+    }
+    if require_dot {
+        let tld = labels[labels.len() - 1];
+        if tld.len() < 2 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_explicit_scheme(s: &str) -> Option<(&str, &str)> {
+    let colon = s.find(':')?;
+    if colon == 0 {
+        return None;
+    }
+    if let Some(slash) = s.find('/')
+        && slash < colon
+    {
+        return None;
+    }
+    let scheme = &s[..colon];
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    Some((scheme, &s[colon + 1..]))
+}
+
+/// Validate an HTTP(S) URL or bare domain (normalized to `https://...`).
+/// Rejects control chars, whitespace, and non-http(s) schemes.
+pub fn validate_url(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("bad_command: empty URL".into());
+    }
+    if has_control_or_whitespace(trimmed) {
+        return Err("bad_command: URL must not contain whitespace or control characters".into());
+    }
+    if let Some((scheme, rest)) = has_explicit_scheme(trimmed) {
+        let lower = scheme.to_ascii_lowercase();
+        if lower != "http" && lower != "https" {
+            return Err(format!("bad_command: refused URL scheme {lower}:"));
+        }
+        let after_slashes = rest
+            .strip_prefix("//")
+            .ok_or_else(|| "bad_command: URL must use http:// or https://".to_string())?;
+        let authority_end = after_slashes
+            .find(|c| matches!(c, '/' | '?' | '#'))
+            .unwrap_or(after_slashes.len());
+        let authority = &after_slashes[..authority_end];
+        if !valid_host(authority, false) {
+            return Err("bad_command: invalid URL host".into());
+        }
+        return Ok(format!("{lower}://{after_slashes}"));
+    }
+    let authority_end = trimmed
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(trimmed.len());
+    let authority = &trimmed[..authority_end];
+    if !valid_host(authority, true) {
+        return Err("bad_command: not a valid HTTP(S) URL or domain".into());
+    }
+    Ok(format!("https://{trimmed}"))
+}
+
+fn locale_candidates() -> Vec<String> {
+    let raw = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default();
+    let base = raw
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || base == "C" || base == "POSIX" {
+        return Vec::new();
+    }
+    let mut out = vec![base.to_string()];
+    if let Some((lang, _)) = base.split_once('_')
+        && !lang.is_empty()
+    {
+        out.push(lang.to_string());
+    }
+    out
+}
+
+fn default_app_dirs() -> Vec<PathBuf> {
+    let mut raw = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        raw.push(home.join(".local/share/applications"));
+        raw.push(home.join(".local/share/flatpak/exports/share/applications"));
+    }
+    raw.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    raw.push(PathBuf::from("/usr/local/share/applications"));
+    raw.push(PathBuf::from("/usr/share/applications"));
+    if let Ok(xdg) = std::env::var("XDG_DATA_DIRS") {
+        for part in xdg.split(':') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw.push(Path::new(trimmed).join("applications"));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for dir in raw {
+        let key: PathBuf = dir
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        if seen.insert(key) {
+            deduped.push(dir);
+        }
+    }
+    deduped
+}
+
+fn parse_desktop_entry(path: &Path) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    let Ok(meta) = fs::metadata(path) else {
+        return values;
+    };
+    if !meta.is_file() || meta.len() > MAX_DESKTOP_BYTES {
+        return values;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return values;
+    };
+    let mut in_entry = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_entry {
+                break;
+            }
+            in_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let k = key.trim();
+        if !k.is_empty() && !values.contains_key(k) {
+            values.insert(k.to_string(), val.trim().to_string());
+        }
+    }
+    values
+}
+
+fn localized_value(entry: &BTreeMap<String, String>, key: &str, locales: &[String]) -> String {
+    for loc in locales {
+        let full = format!("{key}[{loc}]");
+        if let Some(val) = entry.get(&full) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn collect_desktop_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = read_dir.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_desktop_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("desktop") {
+            out.push(path);
+        }
+    }
+}
+
+/// Scan `.desktop` files across `app_dirs` mirroring `gui/apps_catalog.py`.
+pub fn discover_apps(app_dirs: &[PathBuf], locales: &[String]) -> Vec<DesktopEntry> {
+    let mut seen_ids = HashSet::new();
+    let mut results = Vec::new();
+    for app_dir in app_dirs {
+        if !app_dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_desktop_files(app_dir, &mut files);
+        for file in files {
+            let Ok(rel) = file.strip_prefix(app_dir) else {
+                continue;
+            };
+            let rel_str = rel
+                .components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .collect::<Vec<_>>()
+                .join("-");
+            let Some(desktop_id) = rel_str.strip_suffix(".desktop") else {
+                continue;
+            };
+            if desktop_id.is_empty() || !seen_ids.insert(desktop_id.to_string()) {
+                continue;
+            }
+            if desktop_id.eq_ignore_ascii_case(FREEFALL_ID) {
+                continue;
+            }
+            let data = parse_desktop_entry(&file);
+            if data.is_empty() {
+                continue;
+            }
+            if data.get("Type").map(String::as_str) != Some("Application") {
+                continue;
+            }
+            if data
+                .get("NoDisplay")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            {
+                continue;
+            }
+            if data.get("Hidden").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+                continue;
+            }
+            let name = data.get("Name").map(|s| s.trim()).unwrap_or("");
+            let exec = data.get("Exec").map(|s| s.trim()).unwrap_or("");
+            if name.is_empty() || exec.is_empty() {
+                continue;
+            }
+            let localized_name = localized_value(&data, "Name", locales);
+            let generic_name = {
+                let loc = localized_value(&data, "GenericName", locales);
+                if loc.is_empty() {
+                    data.get("GenericName").cloned().unwrap_or_default()
+                } else {
+                    loc
+                }
+            };
+            let startup_wm_class = data.get("StartupWMClass").cloned().unwrap_or_default();
+            let keywords = {
+                let loc = localized_value(&data, "Keywords", locales);
+                if loc.is_empty() {
+                    data.get("Keywords").cloned().unwrap_or_default()
+                } else {
+                    loc
+                }
+            }
+            .replace(';', " ");
+            results.push(DesktopEntry {
+                desktop_id: desktop_id.to_string(),
+                name: name.to_string(),
+                localized_name,
+                generic_name,
+                exec: exec.to_string(),
+                startup_wm_class,
+                keywords,
+            });
+        }
+    }
+    results.sort_by(|a, b| {
+        a.display_name()
+            .to_lowercase()
+            .cmp(&b.display_name().to_lowercase())
+            .then_with(|| a.desktop_id.cmp(&b.desktop_id))
+    });
+    results
+}
+
+fn fold_char(c: char) -> char {
+    match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+        'ñ' | 'Ñ' => 'n',
+        'ç' | 'Ç' => 'c',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn normalize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = true;
+    for c in s.chars() {
+        let f = fold_char(c);
+        if f.is_alphanumeric() {
+            out.push(f);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn exec_basename(exec_line: &str) -> String {
+    let tokens = tokenize_exec(exec_line);
+    let mut it = tokens.iter();
+    while let Some(tok) = it.next() {
+        if tok.contains('=') && tok.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            continue;
+        }
+        let base = Path::new(tok).file_name().and_then(|n| n.to_str()).unwrap_or(tok);
+        if base == "env" {
+            continue;
+        }
+        if base == "flatpak" && it.next().is_some_and(|sub| sub == "run") {
+            for arg in it.by_ref() {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                return arg.rsplit('.').next().unwrap_or(arg).to_string();
+            }
+            return String::new();
+        }
+        return base.to_string();
+    }
+    String::new()
+}
+
+fn score_entry(query_norm: &str, aliases: &[&str], entry: &DesktopEntry) -> i32 {
+    let name = normalize(&entry.name);
+    let loc_name = normalize(&entry.localized_name);
+    let generic = normalize(&entry.generic_name);
+    let id = normalize(&entry.desktop_id);
+    let raw_id = entry.desktop_id.to_ascii_lowercase();
+    let wm = normalize(&entry.startup_wm_class);
+    let exe = normalize(&exec_basename(&entry.exec));
+    let kw = normalize(&entry.keywords);
+
+    let mut score = 0;
+    if name == query_norm || (!loc_name.is_empty() && loc_name == query_norm) {
+        score = score.max(100);
+    } else if raw_id == query_norm || id == query_norm || exe == query_norm || wm == query_norm {
+        score = score.max(95);
+    }
+
+    for alias in aliases {
+        let alias_norm = normalize(alias);
+        if raw_id == *alias
+            || id == alias_norm
+            || name == alias_norm
+            || (!loc_name.is_empty() && loc_name == alias_norm)
+            || exe == alias_norm
+            || wm == alias_norm
+        {
+            score = score.max(92);
+        } else if (!name.is_empty() && name.starts_with(&alias_norm))
+            || (!generic.is_empty() && generic == alias_norm)
+            || kw.split_whitespace().any(|w| w == alias_norm)
+        {
+            score = score.max(82);
+        }
+    }
+
+    if score > 0 {
+        return score;
+    }
+    if generic == query_norm {
+        return 80;
+    }
+    if name.split_whitespace().any(|w| w == query_norm)
+        || loc_name.split_whitespace().any(|w| w == query_norm)
+        || id.split_whitespace().any(|w| w == query_norm)
+        || kw.split_whitespace().any(|w| w == query_norm)
+    {
+        return 70;
+    }
+    if name.starts_with(query_norm) || loc_name.starts_with(query_norm) || exe.starts_with(query_norm) {
+        return 60;
+    }
+    if name.contains(query_norm)
+        || loc_name.contains(query_norm)
+        || generic.contains(query_norm)
+        || kw.contains(query_norm)
+        || id.contains(query_norm)
+    {
+        return 45;
+    }
+    0
+}
+
+/// Find the highest-scoring installed app matching `query`.
+pub fn find_best_app<'a>(query: &str, apps: &'a [DesktopEntry]) -> Option<&'a DesktopEntry> {
+    let query_norm = normalize(query);
+    if query_norm.is_empty() {
+        return None;
+    }
+    let aliases: &[&str] = APP_ALIASES
+        .iter()
+        .find(|(k, _)| *k == query_norm)
+        .map(|(_, vals)| *vals)
+        .unwrap_or(&[]);
+    apps.iter()
+        .filter_map(|entry| {
+            let s = score_entry(&query_norm, aliases, entry);
+            (s > 0).then_some((s, entry))
+        })
+        .max_by(|(sa, a), (sb, b)| sa.cmp(sb).then_with(|| b.name.len().cmp(&a.name.len())))
+        .map(|(_, entry)| entry)
+}
+
+fn strip_field_codes(token: &str) -> Option<String> {
+    if token.len() == 2 && token.starts_with('%') {
+        let code = token.as_bytes()[1];
+        if matches!(
+            code,
+            b'u' | b'U' | b'f' | b'F' | b'i' | b'c' | b'k' | b'd' | b'D' | b'n' | b'N' | b'v' | b'm'
+        ) {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.peek().copied() {
+                Some('%') => {
+                    chars.next();
+                    out.push('%');
+                }
+                Some(code)
+                    if matches!(
+                        code,
+                        'u' | 'U' | 'f' | 'F' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm'
+                    ) =>
+                {
+                    chars.next();
+                }
+                _ => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Tokenize a `.desktop` `Exec=` line without invoking a shell, stripping
+/// desktop entry field codes (`%u`, `%U`, `%f`, `%F`, `%i`, `%c`, `%k`, etc.).
+pub fn tokenize_exec(exec_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = exec_line.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('"') => match c {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                other => current.push(other),
+            },
+            Some('\'') => match c {
+                '\'' => quote = None,
+                other => current.push(other),
+            },
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_token = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        if let Some(cleaned) = strip_field_codes(&current) {
+                            tokens.push(cleaned);
+                        }
+                        current.clear();
+                        in_token = false;
+                    }
+                }
+                other => {
+                    current.push(other);
+                    in_token = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+    if in_token && let Some(cleaned) = strip_field_codes(&current) {
+        tokens.push(cleaned);
+    }
+    tokens
+}
+
+/// Build a shell-free launch plan for a URL or desktop application query.
+pub fn launch_plan(target: &str, apps: &[DesktopEntry], has_gtk_launch: bool) -> Result<LaunchPlan, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("bad_command: open requires a target app or URL".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("bad_command: open target contains control characters".into());
+    }
+    if has_explicit_scheme(trimmed).is_some() {
+        return Ok(LaunchPlan::Url(validate_url(trimmed)?));
+    }
+    if let Some(entry) = find_best_app(trimmed, apps) {
+        let display_name = entry.display_name().to_string();
+        if has_gtk_launch {
+            return Ok(LaunchPlan::App {
+                display_name,
+                program: "gtk-launch".into(),
+                args: vec![entry.desktop_id.clone()],
+            });
+        }
+        let mut argv = tokenize_exec(&entry.exec);
+        if argv.is_empty() {
+            return Err(format!("bad_command: desktop entry {} has no executable", entry.desktop_id));
+        }
+        let program = argv.remove(0);
+        return Ok(LaunchPlan::App {
+            display_name,
+            program,
+            args: argv,
+        });
+    }
+    if let Ok(url) = validate_url(trimmed) {
+        return Ok(LaunchPlan::Url(url));
+    }
+    Err(format!("app_not_found: no installed app or valid URL matches {trimmed:?}"))
+}
+
+fn command_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file()
+    })
+}
+
+fn spawn_detached(program: &str, args: &[String]) -> Result<(), String> {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("open_failed: could not launch {program}: {e}"))
+}
+
+/// Real Linux launcher using `xdg-open` for URLs and `gtk-launch` (with
+/// shell-free `Exec=` fallback) for desktop applications.
+pub struct LinuxLauncher;
+
+impl Launcher for LinuxLauncher {
+    fn open(&self, target: &str) -> Result<String, String> {
+        let apps = discover_apps(&default_app_dirs(), &locale_candidates());
+        let has_gtk_launch = command_in_path("gtk-launch");
+        match launch_plan(target, &apps, has_gtk_launch)? {
+            LaunchPlan::Url(url) => {
+                spawn_detached("xdg-open", std::slice::from_ref(&url))?;
+                Ok(url)
+            }
+            LaunchPlan::App {
+                display_name,
+                program,
+                args,
+            } => {
+                spawn_detached(&program, &args)?;
+                Ok(display_name)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("freefall-launcher-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_desktop(root: &Path, rel: &str, body: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn url_validation_accepts_http_https_and_bare_domains_and_rejects_unsafe_schemes() {
+        assert_eq!(validate_url("https://renfe.es"), Ok("https://renfe.es".into()));
+        assert_eq!(
+            validate_url("HTTPS://mercadona.es/buscar?q=leche"),
+            Ok("https://mercadona.es/buscar?q=leche".into())
+        );
+        assert_eq!(
+            validate_url("http://localhost:8080/health"),
+            Ok("http://localhost:8080/health".into())
+        );
+        assert_eq!(validate_url("renfe.es"), Ok("https://renfe.es".into()));
+        assert_eq!(
+            validate_url("figma.com/files/recent"),
+            Ok("https://figma.com/files/recent".into())
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ssh://root@example.com",
+            "ftp://example.com/file",
+            "https://example.com\n--evil",
+            "https://example.com\r\nfoo",
+            "https://example.com/with space",
+            "https://",
+            "not a url",
+            "justoneword",
+        ] {
+            assert!(validate_url(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn discover_apps_filters_hidden_nodisplay_non_app_and_freefall() {
+        let dir = temp_dir("discover");
+        write_desktop(
+            &dir,
+            "org.telegram.desktop.desktop",
+            "[Desktop Entry]\nType=Application\nName=Telegram\nName[es]=Telegram\nGenericName=Messaging\nExec=telegram-desktop -- %u\nStartupWMClass=TelegramDesktop\nKeywords=chat;messenger;\n\n[Desktop Action Quit]\nName=Quit\nExec=telegram-desktop -quit\n",
+        );
+        write_desktop(
+            &dir,
+            "hidden.desktop",
+            "[Desktop Entry]\nType=Application\nName=Hidden App\nExec=hidden\nHidden=true\n",
+        );
+        write_desktop(
+            &dir,
+            "nodisplay.desktop",
+            "[Desktop Entry]\nType=Application\nName=Internal\nExec=internal\nNoDisplay=true\n",
+        );
+        write_desktop(
+            &dir,
+            "ai.freefall.app.desktop",
+            "[Desktop Entry]\nType=Application\nName=Freefall\nExec=freefall-linux\n",
+        );
+        write_desktop(
+            &dir,
+            "link.desktop",
+            "[Desktop Entry]\nType=Link\nName=Docs\nURL=https://example.com\n",
+        );
+        write_desktop(
+            &dir,
+            "kde/org.kde.dolphin.desktop",
+            "[Desktop Entry]\nType=Application\nName=Dolphin\nName[es]=Dolphin\nGenericName=File Manager\nGenericName[es]=Gestor de archivos\nExec=dolphin %u\n",
+        );
+
+        let apps = discover_apps(std::slice::from_ref(&dir), &["es_ES".into(), "es".into()]);
+        let ids: Vec<&str> = apps.iter().map(|a| a.desktop_id.as_str()).collect();
+        assert_eq!(ids, vec!["kde-org.kde.dolphin", "org.telegram.desktop"]);
+        let tg = apps.iter().find(|a| a.desktop_id == "org.telegram.desktop").unwrap();
+        assert_eq!(tg.exec, "telegram-desktop -- %u");
+        assert_eq!(tg.startup_wm_class, "TelegramDesktop");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_best_app_handles_exact_case_insensitive_and_alias_matches() {
+        let apps = vec![
+            DesktopEntry {
+                desktop_id: "org.telegram.desktop".into(),
+                name: "Telegram Desktop".into(),
+                localized_name: String::new(),
+                generic_name: "Messaging".into(),
+                exec: "flatpak run org.telegram.desktop -- %u".into(),
+                startup_wm_class: "TelegramDesktop".into(),
+                keywords: "chat".into(),
+            },
+            DesktopEntry {
+                desktop_id: "google-chrome".into(),
+                name: "Google Chrome".into(),
+                localized_name: String::new(),
+                generic_name: "Web Browser".into(),
+                exec: "/usr/bin/google-chrome-stable %U".into(),
+                startup_wm_class: "google-chrome".into(),
+                keywords: "browser".into(),
+            },
+            DesktopEntry {
+                desktop_id: "org.kde.konsole".into(),
+                name: "Konsole".into(),
+                localized_name: String::new(),
+                generic_name: "Terminal".into(),
+                exec: "konsole %f".into(),
+                startup_wm_class: "konsole".into(),
+                keywords: "shell;terminal".into(),
+            },
+            DesktopEntry {
+                desktop_id: "org.kde.dolphin".into(),
+                name: "Dolphin".into(),
+                localized_name: String::new(),
+                generic_name: "File Manager".into(),
+                exec: "dolphin %u".into(),
+                startup_wm_class: "dolphin".into(),
+                keywords: "files;archivos".into(),
+            },
+            DesktopEntry {
+                desktop_id: "code".into(),
+                name: "Visual Studio Code".into(),
+                localized_name: String::new(),
+                generic_name: "Text Editor".into(),
+                exec: "/usr/share/code/code %F".into(),
+                startup_wm_class: "Code".into(),
+                keywords: "vscode;editor".into(),
+            },
+        ];
+
+        assert_eq!(find_best_app("telegram", &apps).unwrap().desktop_id, "org.telegram.desktop");
+        assert_eq!(find_best_app("Telegram", &apps).unwrap().desktop_id, "org.telegram.desktop");
+        assert_eq!(find_best_app("Google Chrome", &apps).unwrap().desktop_id, "google-chrome");
+        assert_eq!(find_best_app("chrome", &apps).unwrap().desktop_id, "google-chrome");
+        assert_eq!(find_best_app("terminal", &apps).unwrap().desktop_id, "org.kde.konsole");
+        assert_eq!(find_best_app("files", &apps).unwrap().desktop_id, "org.kde.dolphin");
+        assert_eq!(find_best_app("vs code", &apps).unwrap().desktop_id, "code");
+        assert!(find_best_app("", &apps).is_none());
+        assert!(find_best_app("nonexistent-app-xyz", &apps).is_none());
+    }
+
+    #[test]
+    fn tokenize_exec_unquotes_and_strips_desktop_field_codes() {
+        assert_eq!(
+            tokenize_exec(r#""/opt/My App/bin" --flag=%U %u %f %F %i %c %k "arg with space" %%100"#),
+            vec!["/opt/My App/bin", "--flag=", "arg with space", "%100"]
+        );
+        assert_eq!(
+            tokenize_exec("telegram-desktop -- %U"),
+            vec!["telegram-desktop", "--"]
+        );
+        assert_eq!(
+            tokenize_exec(r#"env FOO=bar /usr/bin/app --mode='fast run' %f"#),
+            vec!["env", "FOO=bar", "/usr/bin/app", "--mode=fast run"]
+        );
+    }
+
+    #[test]
+    fn launch_plan_prefers_gtk_launch_then_exec_fallback_and_handles_urls() {
+        let apps = vec![DesktopEntry {
+            desktop_id: "org.telegram.desktop".into(),
+            name: "Telegram".into(),
+            localized_name: String::new(),
+            generic_name: "Messaging".into(),
+            exec: "/usr/bin/telegram-desktop %U".into(),
+            startup_wm_class: "TelegramDesktop".into(),
+            keywords: String::new(),
+        }];
+
+        assert_eq!(
+            launch_plan("Telegram", &apps, true),
+            Ok(LaunchPlan::App {
+                display_name: "Telegram".into(),
+                program: "gtk-launch".into(),
+                args: vec!["org.telegram.desktop".into()],
+            })
+        );
+        assert_eq!(
+            launch_plan("Telegram", &apps, false),
+            Ok(LaunchPlan::App {
+                display_name: "Telegram".into(),
+                program: "/usr/bin/telegram-desktop".into(),
+                args: vec![],
+            })
+        );
+        assert_eq!(
+            launch_plan("https://renfe.es", &apps, true),
+            Ok(LaunchPlan::Url("https://renfe.es".into()))
+        );
+        assert_eq!(
+            launch_plan("renfe.es", &apps, true),
+            Ok(LaunchPlan::Url("https://renfe.es".into()))
+        );
+        assert!(launch_plan("file:///etc/passwd", &apps, true).is_err());
+        assert!(launch_plan("javascript:alert(1)", &apps, true).is_err());
+        assert!(launch_plan("unknown app name", &apps, true).is_err());
+    }
+}

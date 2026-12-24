@@ -143,6 +143,22 @@ pub enum LiveEvent {
     Stopped {
         reason: String,
     },
+    LiveReady {
+        mode: String,
+    },
+    TaskQueued {
+        text: String,
+        depth: usize,
+    },
+    TaskSteered {
+        text: String,
+        title: String,
+    },
+    TurnDone {
+        ok: bool,
+        error: Option<String>,
+        actions: usize,
+    },
     Done {
         exit_code: i32,
     },
@@ -224,6 +240,26 @@ impl LiveEvent {
             LiveEvent::Stopped { reason } => json!({
                 "event": "stopped",
                 "reason": reason,
+            }),
+            LiveEvent::LiveReady { mode } => json!({
+                "event": "live.ready",
+                "mode": mode,
+            }),
+            LiveEvent::TaskQueued { text, depth } => json!({
+                "event": "task.queued",
+                "text": text,
+                "depth": depth,
+            }),
+            LiveEvent::TaskSteered { text, title } => json!({
+                "event": "task.steered",
+                "text": text,
+                "title": title,
+            }),
+            LiveEvent::TurnDone { ok, error, actions } => json!({
+                "event": "turn.done",
+                "ok": ok,
+                "error": error,
+                "actions": actions,
             }),
             LiveEvent::Done { exit_code } => json!({
                 "event": "done",
@@ -353,6 +389,12 @@ pub struct Client<T: Transport> {
     events: Option<EventSink>,
     /// Optional interactive confirmation handler (`--confirm-stdin`).
     confirm_handler: Option<ConfirmHandler>,
+    /// Fast FNV-1a hash of the last sent JPEG frame (for adaptive dedup).
+    last_frame_hash: Option<u64>,
+    /// When the last frame was sent over the wire.
+    last_frame_sent_at: Option<Instant>,
+    /// When the last task start, steer, or executed command occurred (burst cadence).
+    last_action_at: Option<Instant>,
 }
 
 impl<T: Transport> Client<T> {
@@ -386,6 +428,9 @@ impl<T: Transport> Client<T> {
             refusals: Vec::new(),
             events: None,
             confirm_handler: None,
+            last_frame_hash: None,
+            last_frame_sent_at: None,
+            last_action_at: None,
         }
     }
 
@@ -434,6 +479,8 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        } else if self.b.input.supports_open() {
+            capabilities.push("open".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -506,12 +553,78 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.last_action_at = Some(Instant::now());
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Send mid-flight steering feedback without cancelling the active task.
+    pub fn send_steer(&mut self, text: &str) -> Result<(), String> {
+        self.last_action_at = Some(Instant::now());
+        self.send(ev::INPUT_STEER, &json!({ "text": text, "spoken": true }))
+    }
+
+    /// Elapsed time since the last task start, steer, or executed command.
+    pub fn last_action_elapsed(&self) -> Option<Duration> {
+        self.last_action_at.map(|t| t.elapsed())
+    }
+
+    /// Capture and send a frame only if its encoded bytes differ from the last
+    /// sent frame or `max_unchanged_age` has elapsed.
+    pub fn capture_if_changed(&mut self, max_unchanged_age: Duration) -> Result<bool, String> {
+        self.capture_frame(Some(max_unchanged_age))
+    }
+
+    /// Clear per-turn action results and spoken output before starting a new
+    /// turn on a persistent `--stdin-tasks` session.
+    pub fn clear_turn_buffers(&mut self) {
+        self.results.clear();
+        self.said.clear();
+        self.last_action_at = Some(Instant::now());
+    }
+
+    /// Cancel the currently running brain task without ending the session.
+    /// Sends `computer.input.nack` with `scope: "cancel"` (any scope other than
+    /// `"escape"` cancels only the active job on the server), clears queued
+    /// commands, and releases held input while leaving `stopped` false.
+    pub fn cancel_current_task(&mut self) -> Result<(), String> {
+        let released = self.release_input();
+        self.wake = None;
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        let at = self.now();
+        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: cancelled by the user".into()),
+            observed: None,
+        }));
+        self.send(
+            ev::INPUT_NACK,
+            &json!({
+                "scope": "cancel",
+                "cmd_ids": cmd_ids,
+                "released": released,
+            }),
+        )?;
+        self.send_results()
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        self.capture_frame(None)
+    }
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    fn capture_frame(&mut self, dedup_max_age: Option<Duration>) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -542,6 +655,15 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        let hash = Self::fnv1a_64(&frame.jpeg);
+        if let Some(max_age) = dedup_max_age
+            && self.last_frame_hash == Some(hash)
+            && self.last_frame_sent_at.is_some_and(|t| t.elapsed() < max_age)
+        {
+            return Ok(false);
+        }
+        self.last_frame_hash = Some(hash);
+        self.last_frame_sent_at = Some(Instant::now());
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
@@ -693,14 +815,19 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
-                // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                // Only the bound target's elements in Private mode; in full-screen
+                // Drive mode expose only best-effort focused element metadata (no
+                // unrelated app trees).
+                let frame = self.frames.back().map(|(_, m)| *m);
+                let elements = match (self.binding(), frame) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                        privacy::element_table(&tree, target, m.frame).0
                     }
-                    _ => (Vec::new(), None),
+                    (None, _) => self.b.ax.focused_element().into_iter().collect(),
+                    _ => Vec::new(),
                 };
+                let frame = frame.map(|m| m.frame);
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
                     CaptureScope::FullScreen { .. } => None,
@@ -719,6 +846,10 @@ impl<T: Transport> Client<T> {
                 task_id: t.task_id.clone(),
                 state: t.state.clone(),
                 title: t.title.clone(),
+            }),
+            BrainEvent::TaskSteered(s) => self.emit_event(LiveEvent::TaskSteered {
+                text: s.text.clone(),
+                title: s.title.clone().unwrap_or_default(),
             }),
             BrainEvent::Other(_) => {}
         }
@@ -768,6 +899,7 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        self.last_action_at = Some(Instant::now());
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -876,15 +1008,15 @@ impl<T: Transport> Client<T> {
     /// last element line focused one, it has keyboard focus, or the last
     /// click landed in one. Reads roles, frames and focus only (no value).
     /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
-    /// to read it for counts as a password field. Without a target nothing
-    /// is read (no other app's tree): Background needs a target, and this
-    /// client refuses Drive, so it counts as one too.
+    /// to read it for counts as a password field. Without a target (full-screen
+    /// Drive mode) checks `Accessibility::focused_is_password` and fails
+    /// closed when it returns `None`.
     fn types_into_secure(&mut self) -> bool {
         if self.secure_focus {
             return true;
         }
         let Some(target) = self.binding() else {
-            return true;
+            return self.b.ax.focused_is_password().unwrap_or(true);
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
@@ -952,10 +1084,10 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// `open "name"`: no input events. A session with a target app refuses
+    /// leaving or launching outside Private scope. Dry-run plans it; full-screen
+    /// mode delegates to the backend launcher when supported.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -965,7 +1097,13 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        if matches!(self.cfg.scope, CaptureScope::Private { .. }) {
+            return Err("bad_command: this client cannot open apps or folders yet".into());
+        }
+        match self.b.input.open_target(name)? {
+            Some(opened) => Ok(json!({ "via": "open", "opened": opened })),
+            None => Err("bad_command: this client cannot open apps or folders yet".into()),
+        }
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -1183,6 +1321,83 @@ mod tests {
             parsed,
             json!({"event": "error", "code": "missing_key", "message": "no key"})
         );
+
+        let ready = LiveEvent::LiveReady { mode: "drive".into() };
+        assert_eq!(
+            serde_json::from_str::<Value>(&ready.to_json_line()).unwrap(),
+            json!({"event": "live.ready", "mode": "drive"})
+        );
+
+        let turn_done = LiveEvent::TurnDone {
+            ok: false,
+            error: Some("cancelled".into()),
+            actions: 3,
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&turn_done.to_json_line()).unwrap(),
+            json!({"event": "turn.done", "ok": false, "error": "cancelled", "actions": 3})
+        );
+    }
+
+    #[test]
+    fn cancel_current_task_sends_cancel_nack_without_stopping_session() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap(); // drain session.create
+
+        c.queue.push_back(WireCommand {
+            cmd_id: "c_1".into(),
+            line: "wait 5000".into(),
+            mode: Some(Mode::DryRun),
+            target: None,
+            frame_seq: None,
+            seq: None,
+            element: None,
+            confirmed: None,
+        });
+        c.wake = Some(Instant::now() + Duration::from_secs(5));
+        c.results.push(CommandResult {
+            cmd_id: "c_prev".into(),
+            ok: true,
+            at: 0.1,
+            error: None,
+            observed: None,
+        });
+        c.said.push("hi".into());
+
+        c.cancel_current_task().unwrap();
+        assert!(!c.stopped(), "cancel must keep the live session open");
+        assert!(c.queue.is_empty());
+        assert!(c.wake.is_none());
+
+        let Some(Incoming::Text(nack_raw)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected computer.input.nack");
+        };
+        let nack: Value = serde_json::from_str(&nack_raw).unwrap();
+        assert_eq!(nack["type"], ev::INPUT_NACK);
+        assert_eq!(nack["data"]["scope"], "cancel");
+        assert_eq!(nack["data"]["cmd_ids"], json!(["c_1"]));
+        assert_eq!(nack["data"]["released"], json!([]));
+
+        let Some(Incoming::Text(res_raw)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected computer.command.results");
+        };
+        let res: Value = serde_json::from_str(&res_raw).unwrap();
+        assert_eq!(res["type"], ev::COMMAND_RESULTS);
+        assert_eq!(res["data"]["results"][0]["cmd_id"], "c_1");
+        assert_eq!(res["data"]["results"][0]["ok"], false);
+
+        c.clear_turn_buffers();
+        assert!(c.results.is_empty());
+        assert!(c.said.is_empty());
     }
 
     #[test]
@@ -1235,5 +1450,379 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn fullscreen_drive_uses_focused_is_password_and_fails_closed_on_none() {
+        use crate::backend::{Accessibility, AxAction};
+        use crate::fakes;
+        use crate::privacy::AxNode;
+        use crate::protocol::AxElement;
+        use crate::transport::mem_pair;
+
+        struct FocusAx(Option<bool>);
+
+        impl Accessibility for FocusAx {
+            fn tree(
+                &mut self,
+                _target: TargetBinding,
+                _region: [f64; 4],
+                _frame: [u32; 2],
+            ) -> Result<Vec<AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _target: TargetBinding,
+                _element: &AxElement,
+                _action: &AxAction,
+            ) -> Result<&'static str, String> {
+                Err("no_target_app".into())
+            }
+            fn focused_is_password(&mut self) -> Option<bool> {
+                self.0
+            }
+        }
+
+        let make_client = |focus: Option<bool>| {
+            let (transport, _brain) = mem_pair();
+            let mut backends = fakes::backends(None).0;
+            backends.ax = Box::new(FocusAx(focus));
+            let mut cfg = ClientConfig::new("test");
+            cfg.mode = Mode::Drive;
+            cfg.drive_consent = true;
+            cfg.scope = CaptureScope::FullScreen { display: 1 };
+            let mut c = Client::new(cfg, transport, backends);
+            c.frames.push_back((
+                1,
+                Mapping {
+                    region: [0.0, 0.0, 100.0, 100.0],
+                    frame: [100, 100],
+                },
+            ));
+            c
+        };
+        let cmd = |id: &str, line: &str, confirmed: Option<bool>| WireCommand {
+            cmd_id: id.into(),
+            line: line.into(),
+            seq: Some(1),
+            frame_seq: Some(1),
+            mode: Some(Mode::Drive),
+            target: None,
+            confirmed,
+            element: None,
+        };
+
+        // Not a password field: typing and submitting return work without secure_field.
+        let mut c = make_client(Some(false));
+        assert!(c.run(&cmd("c1", r#"type "hello""#, None)).is_ok());
+        assert!(c.run(&cmd("c2", "press return", None)).is_ok());
+
+        // Password field focused: blocked until confirmed: true.
+        let mut c = make_client(Some(true));
+        assert_eq!(
+            c.run(&cmd("c3", r#"type "secret""#, None)).unwrap_err(),
+            privacy::SECURE_FIELD
+        );
+        assert!(c.run(&cmd("c4", r#"type "secret""#, Some(true))).is_ok());
+
+        // Accessibility unavailable (None): fails closed to secure_field.
+        let mut c = make_client(None);
+        assert_eq!(
+            c.run(&cmd("c5", r#"type "secret""#, None)).unwrap_err(),
+            privacy::SECURE_FIELD
+        );
+    }
+
+    #[test]
+    fn open_capability_and_command_respect_private_mode_and_dry_run() {
+        use crate::backend::Input;
+        use crate::fakes;
+        use crate::plan::PlannedEvent;
+        use crate::transport::mem_pair;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct OpenInput(Rc<RefCell<Vec<String>>>);
+        impl Input for OpenInput {
+            fn name(&self) -> &'static str {
+                "fake-open"
+            }
+            fn supports_open(&self) -> bool {
+                true
+            }
+            fn open_target(&mut self, target: &str) -> Result<Option<String>, String> {
+                self.0.borrow_mut().push(target.to_string());
+                Ok(Some(format!("opened:{target}")))
+            }
+            fn post(
+                &mut self,
+                _events: &[PlannedEvent],
+                _mode: Mode,
+                _target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                Ok("fake")
+            }
+        }
+
+        let make = |mode: Mode, scope: CaptureScope, log: Rc<RefCell<Vec<String>>>| {
+            let (transport, mut brain) = mem_pair();
+            let mut backends = fakes::backends(scope.binding()).0;
+            backends.input = Box::new(OpenInput(log));
+            let mut cfg = ClientConfig::new("freefall-linux/0.3");
+            cfg.mode = mode;
+            cfg.drive_consent = mode == Mode::Drive;
+            cfg.scope = scope;
+            let mut c = Client::new(cfg, transport, backends);
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            let Some(Incoming::Text(raw)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+                panic!("expected session.create");
+            };
+            let create: Value = serde_json::from_str(&raw).unwrap();
+            (c, create)
+        };
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let (mut c, create) = make(Mode::Drive, CaptureScope::FullScreen { display: 1 }, log.clone());
+        let caps = create["data"]["capabilities"].as_array().unwrap();
+        assert!(caps.iter().any(|v| v == "open"), "full-screen drive advertises open: {caps:?}");
+        let res = c
+            .run(&WireCommand {
+                cmd_id: "c1".into(),
+                line: r#"open "Telegram""#.into(),
+                seq: Some(1),
+                frame_seq: Some(1),
+                mode: Some(Mode::Drive),
+                target: None,
+                element: None,
+                confirmed: None,
+            })
+            .unwrap();
+        assert_eq!(res["opened"], json!("opened:Telegram"));
+        assert_eq!(log.borrow().as_slice(), &["Telegram".to_string()]);
+
+        // Dry-run plans open without calling launcher.
+        let log_dry = Rc::new(RefCell::new(Vec::new()));
+        let (mut c_dry, _) = make(Mode::DryRun, CaptureScope::FullScreen { display: 1 }, log_dry.clone());
+        let res_dry = c_dry
+            .run(&WireCommand {
+                cmd_id: "c2".into(),
+                line: r#"open "Telegram""#.into(),
+                seq: Some(1),
+                frame_seq: Some(1),
+                mode: Some(Mode::DryRun),
+                target: None,
+                element: None,
+                confirmed: None,
+            })
+            .unwrap();
+        assert_eq!(res_dry, json!({"via": "dry-run", "planned": ["open"]}));
+        assert!(log_dry.borrow().is_empty());
+
+        // Private mode never advertises open and refuses launching even matching target.
+        let target = TargetBinding { pid: 4242, start_time: 1 };
+        let log_priv = Rc::new(RefCell::new(Vec::new()));
+        let (mut c_priv, create_priv) = make(
+            Mode::Background,
+            CaptureScope::Private {
+                display: 1,
+                name: "FixtureApp".into(),
+                binding: target,
+            },
+            log_priv.clone(),
+        );
+        let priv_caps = create_priv["data"]["capabilities"].as_array().unwrap();
+        assert!(!priv_caps.iter().any(|v| v == "open"), "private mode must not advertise open: {priv_caps:?}");
+        assert!(
+            c_priv
+                .run(&WireCommand {
+                    cmd_id: "c3".into(),
+                    line: r#"open "FixtureApp""#.into(),
+                    seq: Some(1),
+                    frame_seq: Some(1),
+                    mode: Some(Mode::Background),
+                    target: None,
+                    element: None,
+                    confirmed: None,
+                })
+                .is_err()
+        );
+        assert!(log_priv.borrow().is_empty());
+    }
+
+    #[test]
+    fn send_steer_and_task_steered_event_work_without_stopping() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_log = events.clone();
+        c.set_event_sink(Box::new(move |ev| ev_log.borrow_mut().push(ev)));
+
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+
+        c.send_steer("salgo de Madrid").unwrap();
+        assert!(!c.stopped());
+        assert!(c.last_action_elapsed().is_some());
+        let Some(Incoming::Text(raw)) = brain.recv(Duration::from_millis(200)).unwrap() else {
+            panic!("expected input.steer frame");
+        };
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["type"], "input.steer");
+        assert_eq!(v["data"], json!({"text": "salgo de Madrid", "spoken": true}));
+
+        let steered = json!({
+            "type": "task.steered",
+            "id": "e_steer",
+            "session": "s_1",
+            "ts": 1.5,
+            "data": {"text": "salgo de Madrid", "title": "Madrid"}
+        });
+        brain.send_text(steered.to_string()).unwrap();
+        assert!(matches!(
+            c.pump(Duration::from_millis(200)).unwrap(),
+            Some(BrainEvent::TaskSteered(_))
+        ));
+        let logged = events.borrow();
+        assert_eq!(
+            logged.as_slice(),
+            &[LiveEvent::TaskSteered {
+                text: "salgo de Madrid".into(),
+                title: "Madrid".into(),
+            }]
+        );
+        let parsed: Value = serde_json::from_str(&logged[0].to_json_line()).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"event": "task.steered", "text": "salgo de Madrid", "title": "Madrid"})
+        );
+    }
+
+    #[test]
+    fn capture_if_changed_skips_identical_frames_within_heartbeat() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+
+        assert!(c.capture_once().unwrap());
+        let _ = brain.recv(Duration::from_millis(100)).unwrap(); // binary frame
+        let _ = brain.recv(Duration::from_millis(100)).unwrap(); // frame meta
+
+        assert!(
+            !c.capture_if_changed(Duration::from_millis(1500)).unwrap(),
+            "byte-identical frame inside heartbeat window must be skipped"
+        );
+        assert!(
+            c.capture_if_changed(Duration::ZERO).unwrap(),
+            "frame past heartbeat window must be sent even if unchanged"
+        );
+    }
+
+    #[test]
+    fn fullscreen_ax_query_returns_focused_element_from_backend() {
+        use crate::backend::{Accessibility, AxAction};
+        use crate::fakes;
+        use crate::privacy::AxNode;
+        use crate::transport::mem_pair;
+
+        struct FocusedAx(AxElement);
+        impl Accessibility for FocusedAx {
+            fn tree(
+                &mut self,
+                _target: TargetBinding,
+                _region: [f64; 4],
+                _frame: [u32; 2],
+            ) -> Result<Vec<AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _target: TargetBinding,
+                _element: &AxElement,
+                _action: &AxAction,
+            ) -> Result<&'static str, String> {
+                Err("no_target_app".into())
+            }
+            fn focused_element(&mut self) -> Option<AxElement> {
+                Some(self.0.clone())
+            }
+        }
+
+        let (transport, mut brain) = mem_pair();
+        let mut backends = fakes::backends(None).0;
+        let search_bar = AxElement {
+            role: "field".into(),
+            title: Some("Search or enter address".into()),
+            x: 10,
+            y: 10,
+            w: 400,
+            h: 32,
+            ..Default::default()
+        };
+        backends.ax = Box::new(FocusedAx(search_bar.clone()));
+        let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+        assert!(c.capture_once().unwrap());
+        let _ = brain.recv(Duration::from_millis(100)).unwrap();
+        let _ = brain.recv(Duration::from_millis(100)).unwrap();
+
+        brain
+            .send_text(encode(
+                ev::AX_QUERY,
+                Some("s_1"),
+                1.0,
+                2,
+                &json!({"query_id": "q_1"}),
+            ))
+            .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        let Some(Incoming::Text(raw)) = brain.recv(Duration::from_millis(200)).unwrap() else {
+            panic!("expected ax.result");
+        };
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["type"], ev::AX_RESULT);
+        assert_eq!(v["data"]["elements"][0]["role"], "field");
+        assert_eq!(v["data"]["elements"][0]["title"], "Search or enter address");
     }
 }

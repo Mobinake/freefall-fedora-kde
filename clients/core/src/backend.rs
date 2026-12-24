@@ -56,11 +56,40 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Full-screen Drive focus check: returns `Some(true)` if the focused
+    /// accessible is a password field, `Some(false)` if accessibility is
+    /// reachable and no password field is focused, or `None` if unavailable
+    /// (caller fails closed to secure).
+    fn focused_is_password(&mut self) -> Option<bool> {
+        None
+    }
+    /// Best-effort focused element metadata for full-screen Drive mode
+    /// (e.g. search/entry bars for safety gating). Password fields must
+    /// report `privacy::SECURE_ROLE` with no title or value.
+    fn focused_element(&mut self) -> Option<AxElement> {
+        None
+    }
+}
+
+/// Platform launcher for opening desktop applications or validated HTTP(S) URLs.
+pub trait Launcher: Send {
+    /// Open `target` (an app name or HTTP(S) URL) and return the human-readable
+    /// name or normalized URL that was launched.
+    fn open(&self, target: &str) -> Result<String, String>;
 }
 
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
+    /// Whether this client can handle `open "App"` / `open "https://..."`.
+    fn supports_open(&self) -> bool {
+        false
+    }
+    /// Open an app or URL target. Returns `Ok(None)` when the backend has no
+    /// launcher configured, `Ok(Some(opened))` on success.
+    fn open_target(&mut self, _target: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(

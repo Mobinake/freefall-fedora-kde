@@ -14,6 +14,9 @@
 //! captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation.
 
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
@@ -42,9 +45,19 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Explicitly allow Drive mode with the GUI consent/confirmation flow.
+    pub drive_consent: bool,
+    /// Keep one session open and accept `task` / `cancel` / `quit` commands on stdin.
+    pub stdin_tasks: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_with_options(args, false)
+}
+
+/// Parse shared CLI arguments, optionally allowing `--mode drive` when the
+/// caller provides an explicit interactive consent flow.
+pub fn parse_args_with_options(args: &[String], allow_drive_consent: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -54,6 +67,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         show_password_managers: false,
+        drive_consent: false,
+        stdin_tasks: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -71,15 +86,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    // Headless clients stay refused unless the caller explicitly unlocks drive
+    // consent alongside an interactive confirmation channel.
+    if a.mode == Mode::Drive && !allow_drive_consent {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
@@ -194,6 +203,35 @@ impl RunHooks {
     }
 }
 
+/// Maximum number of pending queued live tasks; older entries are dropped when exceeded.
+const MAX_QUEUED_TASKS: usize = 8;
+const MAX_QUEUED_EVENT_CHARS: usize = 120;
+
+const LIVE_FRAME_ACTING_INTERVAL: Duration = Duration::from_millis(250);
+const LIVE_FRAME_IDLE_INTERVAL: Duration = Duration::from_millis(500);
+const LIVE_BURST_WINDOW: Duration = Duration::from_secs(3);
+const LIVE_FRAME_HEARTBEAT: Duration = Duration::from_millis(1500);
+
+fn live_frame_interval(since_activity: Option<Duration>) -> Duration {
+    if since_activity.is_some_and(|d| d < LIVE_BURST_WINDOW) {
+        LIVE_FRAME_ACTING_INTERVAL
+    } else {
+        LIVE_FRAME_IDLE_INTERVAL
+    }
+}
+
+/// A signal delivered by a persistent `--stdin-tasks` control channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskSignal {
+    None,
+    Task(String),
+    TaskQueued(String),
+    Steer(String),
+    Cancel,
+    Quit,
+    Eof,
+}
+
 /// Optional live UI hooks passed alongside [`RunHooks`] without breaking
 /// existing `RunHooks` struct literals in other clients and tests.
 #[derive(Default)]
@@ -204,6 +242,8 @@ pub struct RunIo {
     pub confirm: Option<ConfirmHandler>,
     /// Human-readable reason emitted in `stopped` when `c.stopped()` is true.
     pub stop_reason: Option<Box<dyn Fn() -> &'static str>>,
+    /// Polls queued tasks, cancel, quit, or EOF in `--stdin-tasks` mode.
+    pub task_source: Option<Box<dyn FnMut() -> TaskSignal>>,
 }
 
 /// A parsed interactive control command read from stdin (`--confirm-stdin`).
@@ -211,6 +251,10 @@ pub struct RunIo {
 pub enum StdinCommand {
     Consent { approved: bool },
     Confirm { confirm_id: String, approved: bool },
+    Task { text: String, queue: bool },
+    Steer { text: String },
+    Cancel,
+    Quit,
     Stop,
 }
 
@@ -240,6 +284,30 @@ pub fn parse_stdin_command(line: &str) -> Result<StdinCommand, String> {
                 .ok_or("confirm requires boolean approved")?;
             Ok(StdinCommand::Confirm { confirm_id, approved })
         }
+        "task" => {
+            let text = v
+                .get("text")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("task requires non-empty text")?
+                .to_string();
+            let queue = match v.get("queue") {
+                None => false,
+                Some(b) => b.as_bool().ok_or("task queue must be a boolean")?,
+            };
+            Ok(StdinCommand::Task { text, queue })
+        }
+        "steer" => {
+            let text = v
+                .get("text")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("steer requires non-empty text")?
+                .to_string();
+            Ok(StdinCommand::Steer { text })
+        }
+        "cancel" => Ok(StdinCommand::Cancel),
+        "quit" => Ok(StdinCommand::Quit),
         "stop" => Ok(StdinCommand::Stop),
         other => Err(format!("unknown op: {other}")),
     }
@@ -297,20 +365,38 @@ pub fn run_with_io(
     client_name: &str,
     a: &Args,
     backends: Backends,
-    mut hooks: RunHooks,
+    hooks: RunHooks,
     io: RunIo,
-    mut output: impl FnMut(String),
+    output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
-    if a.text.is_some() && a.seconds == 0 {
+    if !a.stdin_tasks && a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    run_with_transport(client_name, a, t, backends, hooks, io, output)
+}
+
+fn run_with_transport<T: Transport>(
+    client_name: &str,
+    a: &Args,
+    t: T,
+    backends: Backends,
+    mut hooks: RunHooks,
+    mut io: RunIo,
+    mut output: impl FnMut(String),
+) -> Result<(), String> {
     let mut cfg = ClientConfig::new(client_name);
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    let want_drive_consent = a.drive_consent && a.mode == Mode::Drive;
+    // session.create carries drive_consent so the brain accepts mode=drive when
+    // this launcher owns it; the client-side safety gate stays closed during
+    // interactive consent and re-enables only after consent succeeds.
+    cfg.drive_consent = want_drive_consent;
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -330,14 +416,14 @@ pub fn run_with_io(
             name: name.clone(),
         };
     }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     if let Some(events) = io.events {
         c.set_event_sink(events);
     }
+    let confirm_wait_ms = Arc::new(AtomicU64::new(0));
     if let Some(confirm) = io.confirm {
-        c.set_confirm_handler(confirm);
+        c.set_confirm_handler(track_confirm_wait(confirm, confirm_wait_ms.clone()));
     }
     let created = c.start(Duration::from_secs(5))?;
     c.emit_event(LiveEvent::SessionCreated {
@@ -355,6 +441,44 @@ pub fn run_with_io(
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
     output(disclosure::line(&created, &disclosure::env_base_url));
+    if a.stdin_tasks
+        && let Some(mut task_source) = io.task_source.take()
+    {
+        if let Some(gate) = &mut hooks.consent {
+            c.cfg.drive_consent = false;
+            let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+            recipients.extend(disclosure::brain_recipient(&a.brain));
+            if consent_needed(&recipients, a.yes) {
+                c.emit_event(LiveEvent::ConsentRequired {
+                    recipients: recipients.clone(),
+                    mode: a.mode.as_str().to_string(),
+                    private: a.private.clone(),
+                });
+            }
+            gate.check(&recipients, &mut output)?;
+        }
+        c.cfg.drive_consent = want_drive_consent;
+        let sent = c.capture_once()?;
+        for line in log_lines("capture", c.log.drain(..)) {
+            output(line);
+        }
+        if !sent {
+            output("first capture sent no frame".into());
+        }
+        c.emit_event(LiveEvent::LiveReady {
+            mode: a.mode.as_str().to_string(),
+        });
+        let turn_budget = Duration::from_secs(if a.seconds == 0 { 120 } else { a.seconds });
+        let stop_reason = io.stop_reason.as_deref();
+        return run_live_loop(
+            &mut c,
+            turn_budget,
+            &mut task_source,
+            stop_reason,
+            &confirm_wait_ms,
+            &mut output,
+        );
+    }
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
@@ -365,6 +489,7 @@ pub fn run_with_io(
     };
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
+        c.cfg.drive_consent = false;
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
@@ -377,6 +502,7 @@ pub fn run_with_io(
         }
         gate.check(&recipients, &mut output)?;
     }
+    c.cfg.drive_consent = want_drive_consent;
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
@@ -388,9 +514,19 @@ pub fn run_with_io(
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
-    // Exit: let go of anything the agent still holds (the Drop does it too,
-    // for error paths; this one reports what was released).
+    let base_wait = confirm_wait_ms.load(Ordering::Relaxed);
+    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || {
+        active_elapsed(start, &confirm_wait_ms, base_wait)
+    });
+    emit_turn_tail(&mut c, io.stop_reason.as_deref(), &mut output);
+    outcome
+}
+
+fn emit_turn_tail<T: Transport>(
+    c: &mut Client<T>,
+    stop_reason: Option<&dyn Fn() -> &'static str>,
+    output: &mut impl FnMut(String),
+) -> Vec<String> {
     let released = c.release_input();
     for r in &c.results {
         output(format!(
@@ -404,7 +540,7 @@ pub fn run_with_io(
         output(format!("say: {s}"));
     }
     if c.stopped() {
-        let reason = io.stop_reason.as_ref().map_or("Esc pressed twice", |f| f());
+        let reason = stop_reason.map_or("Esc pressed twice", |f| f());
         c.emit_event(LiveEvent::Stopped {
             reason: reason.to_string(),
         });
@@ -422,7 +558,293 @@ pub fn run_with_io(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
-    outcome
+    released
+}
+
+enum NextLive {
+    Idle,
+    RunTask(String),
+    Stopped,
+    ExitOk,
+}
+
+/// Drain the cancelled task's trailing events (waiting up to 200ms for its
+/// terminal `TaskUpdated`) before dispatching a follow-up task so a real
+/// server's stop event cannot race the new turn.
+fn drain_after_cancel<T: Transport>(c: &mut Client<T>) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline {
+        c.poll_user()?;
+        if c.stopped() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let event = c.pump(remaining.min(Duration::from_millis(25)))?;
+        if c.stopped() {
+            break;
+        }
+        if matches!(
+            event,
+            Some(BrainEvent::TaskUpdated(t)) if matches!(t.state.as_str(), "stopped" | "done")
+        ) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn track_confirm_wait(mut handler: ConfirmHandler, wait_ms: Arc<AtomicU64>) -> ConfirmHandler {
+    Box::new(move |req| {
+        let started = Instant::now();
+        let approved = handler(req);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        wait_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
+        approved
+    })
+}
+
+fn active_elapsed(start: Instant, wait_ms: &AtomicU64, baseline_ms: u64) -> Duration {
+    let paused = wait_ms.load(Ordering::Relaxed).saturating_sub(baseline_ms);
+    start.elapsed().saturating_sub(Duration::from_millis(paused))
+}
+
+fn queued_event_preview(text: &str) -> String {
+    let cleaned = without_typed_text(text.trim());
+    if cleaned.chars().count() <= MAX_QUEUED_EVENT_CHARS {
+        cleaned
+    } else {
+        let mut out: String = cleaned.chars().take(MAX_QUEUED_EVENT_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Push a non-blank queued task onto the bounded FIFO queue, dropping the
+/// oldest entry if full so the latest spoken clauses are kept.
+fn enqueue_live_task(queued: &mut VecDeque<String>, next_text: String) -> Option<LiveEvent> {
+    if next_text.trim().is_empty() {
+        return None;
+    }
+    if queued.len() >= MAX_QUEUED_TASKS {
+        queued.pop_front();
+    }
+    let preview = queued_event_preview(&next_text);
+    queued.push_back(next_text);
+    Some(LiveEvent::TaskQueued {
+        text: preview,
+        depth: queued.len(),
+    })
+}
+
+fn run_live_loop<T: Transport>(
+    c: &mut Client<T>,
+    turn_budget: Duration,
+    task_source: &mut dyn FnMut() -> TaskSignal,
+    stop_reason: Option<&dyn Fn() -> &'static str>,
+    confirm_wait_ms: &AtomicU64,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let mut pending_task: Option<String> = None;
+    let mut queued: VecDeque<String> = VecDeque::new();
+    loop {
+        let text = if let Some(next) = pending_task.take().or_else(|| queued.pop_front()) {
+            next
+        } else {
+            c.poll_user()?;
+            if c.stopped() {
+                queued.clear();
+                let reason = stop_reason.map_or("Esc pressed twice", |f| f());
+                c.emit_event(LiveEvent::Stopped {
+                    reason: reason.to_string(),
+                });
+                output(format!("stopped: {reason}"));
+                let _ = c.release_input();
+                return Ok(());
+            }
+            match task_source() {
+                TaskSignal::Task(text) | TaskSignal::TaskQueued(text) | TaskSignal::Steer(text) => text,
+                TaskSignal::Quit | TaskSignal::Eof => {
+                    queued.clear();
+                    let released = c.release_input();
+                    if !released.is_empty() {
+                        output(format!("released: {}", released.join(", ")));
+                    }
+                    for line in log_lines("log", c.log.drain(..)) {
+                        output(line);
+                    }
+                    return Ok(());
+                }
+                TaskSignal::Cancel => {
+                    queued.clear();
+                    continue;
+                }
+                TaskSignal::None => {
+                    let _ = c.pump(Duration::from_millis(50))?;
+                    if c.stopped() {
+                        queued.clear();
+                        let reason = stop_reason.map_or("Esc pressed twice", |f| f());
+                        c.emit_event(LiveEvent::Stopped {
+                            reason: reason.to_string(),
+                        });
+                        output(format!("stopped: {reason}"));
+                        let _ = c.release_input();
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        c.clear_turn_buffers();
+        let sent = c.capture_once()?;
+        for line in log_lines("capture", c.log.drain(..)) {
+            output(line);
+        }
+        if !sent {
+            output("first capture sent no frame".into());
+        }
+        c.send_text(&text)?;
+        let start = Instant::now();
+        let base_wait = confirm_wait_ms.load(Ordering::Relaxed);
+        let (ok, error, next) = wait_for_live_task(c, turn_budget, task_source, &mut queued, || {
+            active_elapsed(start, confirm_wait_ms, base_wait)
+        })?;
+        let actions = c.results.len();
+        c.emit_event(LiveEvent::TurnDone { ok, error, actions });
+        emit_turn_tail(c, stop_reason, output);
+        if c.stopped() {
+            queued.clear();
+            return Ok(());
+        }
+        match next {
+            NextLive::Idle => {}
+            NextLive::RunTask(next_text) => {
+                drain_after_cancel(c)?;
+                if c.stopped() {
+                    queued.clear();
+                    let reason = stop_reason.map_or("Esc pressed twice", |f| f());
+                    c.emit_event(LiveEvent::Stopped {
+                        reason: reason.to_string(),
+                    });
+                    output(format!("stopped: {reason}"));
+                    let _ = c.release_input();
+                    return Ok(());
+                }
+                pending_task = Some(next_text);
+            }
+            NextLive::Stopped | NextLive::ExitOk => {
+                queued.clear();
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn wait_for_live_task<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    task_source: &mut dyn FnMut() -> TaskSignal,
+    queued: &mut VecDeque<String>,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(bool, Option<String>, NextLive), String> {
+    let mut last_frame = Duration::ZERO;
+    let mut last_error: Option<String> = None;
+    loop {
+        let remaining = budget.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok((
+                false,
+                Some(last_error.unwrap_or_else(|| TASK_TIMEOUT.into())),
+                NextLive::Idle,
+            ));
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok((false, Some("stopped".into()), NextLive::ExitOk));
+        }
+        match task_source() {
+            TaskSignal::None => {}
+            TaskSignal::Steer(steer_text) => {
+                // Mid-flight steering adapts the active task without cancelling or clearing queued clauses.
+                if !steer_text.trim().is_empty() {
+                    c.send_steer(&steer_text)?;
+                }
+            }
+            TaskSignal::TaskQueued(next_text) => {
+                if let Some(ev) = enqueue_live_task(queued, next_text) {
+                    c.emit_event(ev);
+                }
+            }
+            TaskSignal::Cancel => {
+                // Cancel clears pending clauses so stale work never runs afterward.
+                queued.clear();
+                c.cancel_current_task()?;
+                drain_after_cancel(c)?;
+                let next = if c.stopped() { NextLive::Stopped } else { NextLive::Idle };
+                return Ok((false, Some("cancelled".into()), next));
+            }
+            TaskSignal::Task(next_text) => {
+                // Explicit interrupting task supersedes queued clauses.
+                queued.clear();
+                c.cancel_current_task()?;
+                return Ok((false, Some("interrupted".into()), NextLive::RunTask(next_text)));
+            }
+            TaskSignal::Quit | TaskSignal::Eof => {
+                queued.clear();
+                c.cancel_current_task()?;
+                return Ok((false, Some("quit".into()), NextLive::ExitOk));
+            }
+        }
+        let event = c.pump(remaining.min(Duration::from_millis(50)))?;
+        if c.stopped() {
+            return Ok((false, Some("stopped".into()), NextLive::ExitOk));
+        }
+        match event {
+            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
+                "done" => {
+                    let ok = last_error.is_none();
+                    return Ok((ok, last_error, NextLive::Idle));
+                }
+                "stopped" => {
+                    return Ok((
+                        false,
+                        Some(last_error.unwrap_or_else(|| "task stopped".into())),
+                        NextLive::Idle,
+                    ));
+                }
+                _ => {}
+            },
+            Some(BrainEvent::Error(e)) => {
+                let message = without_typed_text(&e.message);
+                if REFUSED_REQUEST.contains(&e.code.as_str()) {
+                    return Ok((false, Some(message), NextLive::Idle));
+                }
+                last_error = Some(format!("{}: {message}", e.code));
+            }
+            _ => {}
+        }
+        let now = elapsed();
+        if now >= budget {
+            return Ok((
+                false,
+                Some(last_error.unwrap_or_else(|| TASK_TIMEOUT.into())),
+                NextLive::Idle,
+            ));
+        }
+        if now.saturating_sub(last_frame) >= live_frame_interval(c.last_action_elapsed()) {
+            c.poll_user()?;
+            if c.stopped() {
+                return Ok((false, Some("stopped".into()), NextLive::ExitOk));
+            }
+            c.capture_if_changed(LIVE_FRAME_HEARTBEAT)?;
+            last_frame = elapsed();
+        }
+    }
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -942,6 +1364,29 @@ mod tests {
             }
         );
         assert_eq!(parse_stdin_command(r#"{"op":"stop"}"#).unwrap(), StdinCommand::Stop);
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"task","text":"open terminal"}"#).unwrap(),
+            StdinCommand::Task {
+                text: "open terminal".into(),
+                queue: false,
+            }
+        );
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"task","text":"open terminal","queue":false}"#).unwrap(),
+            StdinCommand::Task {
+                text: "open terminal".into(),
+                queue: false,
+            }
+        );
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"task","text":"then search","queue":true}"#).unwrap(),
+            StdinCommand::Task {
+                text: "then search".into(),
+                queue: true,
+            }
+        );
+        assert_eq!(parse_stdin_command(r#"{"op":"cancel"}"#).unwrap(), StdinCommand::Cancel);
+        assert_eq!(parse_stdin_command(r#"{"op":"quit"}"#).unwrap(), StdinCommand::Quit);
         for bad in [
             "",
             "{not json",
@@ -952,9 +1397,243 @@ mod tests {
             r#"{"op":"confirm","confirm_id":"","approved":true}"#,
             r#"{"op":"confirm","approved":true}"#,
             r#"{"op":"confirm","confirm_id":"k_1"}"#,
+            r#"{"op":"task"}"#,
+            r#"{"op":"task","text":""}"#,
+            r#"{"op":"task","text":"   "}"#,
+            r#"{"op":"task","text":123}"#,
+            r#"{"op":"task","text":"ok","queue":"yes"}"#,
+            r#"{"op":"task","text":"ok","queue":1}"#,
+            r#"{"op":"task","text":"ok","queue":null}"#,
         ] {
             assert!(parse_stdin_command(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn parse_args_with_options_allows_drive_only_when_consent_is_enabled() {
+        assert_eq!(
+            parse_args(&s(&["--mode", "drive"])).unwrap_err(),
+            "drive mode needs the app's consent flow, which this headless client does not have"
+        );
+        let a = parse_args_with_options(&s(&["--mode", "drive"]), true).unwrap();
+        assert_eq!(a.mode, Mode::Drive);
+        assert!(!a.drive_consent, "caller sets drive_consent explicitly");
+        assert!(!a.stdin_tasks);
+    }
+
+    #[test]
+    fn stdin_tasks_runs_two_tasks_handles_cancel_barge_in_and_quit() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(2)) else {
+                panic!("no session.create");
+            };
+            assert!(create.contains(ev::SESSION_CREATE));
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &anthropic_brain()))
+                .unwrap();
+
+            let mut tasks_seen = Vec::new();
+            let mut cancels_seen = 0usize;
+            while let Ok(Some(msg)) = brain.recv(Duration::from_secs(2)) {
+                let text = match msg {
+                    Incoming::Text(t) => t,
+                    Incoming::Closed => break,
+                    Incoming::Binary(_) => continue,
+                };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                match v["type"].as_str().unwrap_or_default() {
+                    ev::INPUT_TEXT_APPEND => {
+                        let req = v["data"]["text"].as_str().unwrap().to_string();
+                        tasks_seen.push(req.clone());
+                        if req != "cancel me" && req != "interrupt me" {
+                            let id = tasks_seen.len();
+                            let task = json!({"task_id": id, "state": "done", "title": req});
+                            brain
+                                .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, id as u64 + 10, &task))
+                                .unwrap();
+                        }
+                    }
+                    ev::INPUT_NACK => {
+                        assert_eq!(v["data"]["scope"], "cancel");
+                        cancels_seen += 1;
+                        brain
+                            .send_text(encode(
+                                ev::LABEL_UPDATED,
+                                Some("s_1"),
+                                1.0,
+                                90 + cancels_seen as u64,
+                                &json!({"label": "Paused"}),
+                            ))
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            (tasks_seen, cancels_seen)
+        });
+
+        let mut a = parse_args(&s(&["--fake", "--seconds", "5"])).unwrap();
+        a.stdin_tasks = true;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_log = events.clone();
+        let step = Rc::new(RefCell::new(0usize));
+        let ev_step = step.clone();
+        let src_step = step.clone();
+        let mut phase = 0usize;
+        let io = RunIo {
+            events: Some(Box::new(move |ev| {
+                if matches!(ev, LiveEvent::TurnDone { .. }) {
+                    *ev_step.borrow_mut() += 1;
+                }
+                ev_log.borrow_mut().push(ev);
+            })),
+            task_source: Some(Box::new(move || {
+                let done = *src_step.borrow();
+                match (phase, done) {
+                    (0, 0) => {
+                        phase = 1;
+                        TaskSignal::Task("first".into())
+                    }
+                    (1, 1) => {
+                        phase = 2;
+                        TaskSignal::Task("second".into())
+                    }
+                    (2, 2) => {
+                        phase = 3;
+                        TaskSignal::Task("cancel me".into())
+                    }
+                    (3, 2) => {
+                        phase = 4;
+                        TaskSignal::Cancel
+                    }
+                    (4, 3) => {
+                        phase = 5;
+                        TaskSignal::Task("interrupt me".into())
+                    }
+                    (5, 3) => {
+                        phase = 6;
+                        TaskSignal::Task("after barge".into())
+                    }
+                    (6, 5) => {
+                        phase = 7;
+                        TaskSignal::Quit
+                    }
+                    _ => TaskSignal::None,
+                }
+            })),
+            ..RunIo::default()
+        };
+
+        run_with_transport(
+            "test",
+            &a,
+            transport,
+            fakes::backends(None).0,
+            RunHooks::fake(),
+            io,
+            |_| {},
+        )
+        .unwrap();
+        let (tasks_seen, cancels_seen) = brain_side.join().unwrap();
+        assert_eq!(
+            tasks_seen,
+            ["first", "second", "cancel me", "interrupt me", "after barge"]
+        );
+        assert_eq!(cancels_seen, 2);
+
+        let seen = events.borrow();
+        assert!(
+            seen.iter()
+                .any(|ev| matches!(ev, LiveEvent::LiveReady { mode } if mode == "dry-run"))
+        );
+        let turn_dones: Vec<_> = seen
+            .iter()
+            .filter_map(|ev| match ev {
+                LiveEvent::TurnDone { ok, error, .. } => Some((*ok, error.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            turn_dones,
+            [
+                (true, None),
+                (true, None),
+                (false, Some("cancelled".into())),
+                (false, Some("interrupted".into())),
+                (true, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn stdin_tasks_exits_cleanly_on_esc_twice() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::{Incoming, mem_pair};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(2)) else {
+                panic!("no session.create");
+            };
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &anthropic_brain()))
+                .unwrap();
+            while let Ok(Some(msg)) = brain.recv(Duration::from_millis(200)) {
+                if matches!(msg, Incoming::Closed) {
+                    break;
+                }
+            }
+        });
+
+        let mut a = parse_args(&s(&["--fake", "--seconds", "5"])).unwrap();
+        a.stdin_tasks = true;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_log = events.clone();
+        let polls = Rc::new(RefCell::new(0usize));
+        let hooks = RunHooks {
+            user_events: Box::new(move || {
+                let mut p = polls.borrow_mut();
+                *p += 1;
+                if *p == 2 {
+                    vec![
+                        UserEvent {
+                            kind: UserEventKind::KeyDown { escape: true },
+                            tag: 0,
+                            t: 0.1,
+                        },
+                        UserEvent {
+                            kind: UserEventKind::KeyDown { escape: true },
+                            tag: 0,
+                            t: 0.2,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }),
+            ..RunHooks::fake()
+        };
+        let io = RunIo {
+            events: Some(Box::new(move |ev| ev_log.borrow_mut().push(ev))),
+            task_source: Some(Box::new(|| TaskSignal::None)),
+            ..RunIo::default()
+        };
+
+        run_with_transport("test", &a, transport, fakes::backends(None).0, hooks, io, |_| {}).unwrap();
+        brain_side.join().unwrap();
+        let seen = events.borrow();
+        assert!(seen.iter().any(|ev| matches!(ev, LiveEvent::LiveReady { .. })));
+        assert!(seen.iter().any(|ev| matches!(ev, LiveEvent::Stopped { .. })));
     }
 
     #[test]
@@ -1024,5 +1703,600 @@ mod tests {
             ev,
             LiveEvent::TaskUpdated { state, .. } if state == "done"
         )));
+    }
+
+    #[test]
+    fn drain_after_cancel_absorbs_delayed_stopped_event_on_cancel_and_barge_in() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(2)) else {
+                panic!("no session.create");
+            };
+            assert!(create.contains(ev::SESSION_CREATE));
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &anthropic_brain()))
+                .unwrap();
+
+            let mut tasks_seen = Vec::new();
+            let mut cancels_seen = 0usize;
+            let mut seq = 10u64;
+            while let Ok(Some(msg)) = brain.recv(Duration::from_secs(2)) {
+                let text = match msg {
+                    Incoming::Text(t) => t,
+                    Incoming::Closed => break,
+                    Incoming::Binary(_) => continue,
+                };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                match v["type"].as_str().unwrap_or_default() {
+                    ev::INPUT_TEXT_APPEND => {
+                        let req = v["data"]["text"].as_str().unwrap().to_string();
+                        tasks_seen.push(req.clone());
+                        if req != "cancel me" && req != "interrupt me" {
+                            seq += 1;
+                            let id = tasks_seen.len();
+                            let task = json!({"task_id": id, "state": "done", "title": req});
+                            brain
+                                .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, seq, &task))
+                                .unwrap();
+                        }
+                    }
+                    ev::INPUT_NACK => {
+                        assert_eq!(v["data"]["scope"], "cancel");
+                        cancels_seen += 1;
+                        let task_id = tasks_seen.len();
+                        // Delay past the 25ms poll slice and send Label("Paused")
+                        // before TaskUpdated("stopped") so drain must keep polling
+                        // until the terminal TaskUpdated arrives.
+                        std::thread::sleep(Duration::from_millis(40));
+                        seq += 1;
+                        brain
+                            .send_text(encode(
+                                ev::LABEL_UPDATED,
+                                Some("s_1"),
+                                1.0,
+                                seq,
+                                &json!({"label": "Paused"}),
+                            ))
+                            .unwrap();
+                        std::thread::sleep(Duration::from_millis(5));
+                        seq += 1;
+                        brain
+                            .send_text(encode(
+                                ev::TASK_UPDATED,
+                                Some("s_1"),
+                                1.0,
+                                seq,
+                                &json!({"task_id": task_id, "state": "stopped", "title": "cancelled"}),
+                            ))
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            (tasks_seen, cancels_seen)
+        });
+
+        let mut a = parse_args(&s(&["--fake", "--seconds", "5"])).unwrap();
+        a.stdin_tasks = true;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_log = events.clone();
+        let step = Rc::new(RefCell::new(0usize));
+        let ev_step = step.clone();
+        let src_step = step.clone();
+        let mut phase = 0usize;
+        let io = RunIo {
+            events: Some(Box::new(move |ev| {
+                if matches!(ev, LiveEvent::TurnDone { .. }) {
+                    *ev_step.borrow_mut() += 1;
+                }
+                ev_log.borrow_mut().push(ev);
+            })),
+            task_source: Some(Box::new(move || {
+                let done = *src_step.borrow();
+                match (phase, done) {
+                    (0, 0) => {
+                        phase = 1;
+                        TaskSignal::Task("cancel me".into())
+                    }
+                    (1, 0) => {
+                        phase = 2;
+                        TaskSignal::Cancel
+                    }
+                    (2, 1) => {
+                        phase = 3;
+                        TaskSignal::Task("after cancel".into())
+                    }
+                    (3, 2) => {
+                        phase = 4;
+                        TaskSignal::Task("interrupt me".into())
+                    }
+                    (4, 2) => {
+                        phase = 5;
+                        TaskSignal::Task("after barge".into())
+                    }
+                    (5, 4) => {
+                        phase = 6;
+                        TaskSignal::Quit
+                    }
+                    _ => TaskSignal::None,
+                }
+            })),
+            ..RunIo::default()
+        };
+
+        run_with_transport(
+            "test",
+            &a,
+            transport,
+            fakes::backends(None).0,
+            RunHooks::fake(),
+            io,
+            |_| {},
+        )
+        .unwrap();
+        let (tasks_seen, cancels_seen) = brain_side.join().unwrap();
+        assert_eq!(tasks_seen, ["cancel me", "after cancel", "interrupt me", "after barge"]);
+        assert_eq!(cancels_seen, 2);
+
+        let seen = events.borrow();
+        let turn_dones: Vec<_> = seen
+            .iter()
+            .filter_map(|ev| match ev {
+                LiveEvent::TurnDone { ok, error, .. } => Some((*ok, error.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            turn_dones,
+            [
+                (false, Some("cancelled".into())),
+                (true, None),
+                (false, Some("interrupted".into())),
+                (true, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn confirm_wait_time_is_paused_and_does_not_trigger_timeout() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let confirm_wait_ms = Arc::new(AtomicU64::new(0));
+        c.set_confirm_handler(track_confirm_wait(
+            Box::new(|_req| {
+                std::thread::sleep(Duration::from_millis(180));
+                true
+            }),
+            confirm_wait_ms.clone(),
+        ));
+
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+
+        let worker = std::thread::spawn(move || {
+            let req = json!({
+                "confirm_id": "k_1",
+                "cmd_id": "c_1",
+                "summary": "type \"secret\"",
+                "countdown_s": 5.0
+            });
+            brain
+                .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 2, &req))
+                .unwrap();
+            let Some(Incoming::Text(_reply)) = brain.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("expected confirm.reply");
+            };
+            brain
+                .send_text(encode(
+                    ev::TASK_UPDATED,
+                    Some("s_1"),
+                    2.0,
+                    3,
+                    &json!({"task_id": 1, "state": "done", "title": "t"}),
+                ))
+                .unwrap();
+        });
+
+        let start = Instant::now();
+        let base_wait = confirm_wait_ms.load(Ordering::Relaxed);
+        let budget = Duration::from_millis(120);
+        let outcome = wait_for_task(&mut c, budget, || active_elapsed(start, &confirm_wait_ms, base_wait));
+        worker.join().unwrap();
+        assert_eq!(outcome, Ok(()));
+        assert!(confirm_wait_ms.load(Ordering::Relaxed) >= 150);
+
+        // Baseline subtraction isolates each turn's paused time.
+        let prev = confirm_wait_ms.load(Ordering::Relaxed);
+        let fresh_start = Instant::now();
+        assert!(active_elapsed(fresh_start, &confirm_wait_ms, prev) < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn stdin_tasks_queue_waits_for_active_turn_emits_event_and_clears_on_cancel_or_interrupt() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(2)) else {
+                panic!("no session.create");
+            };
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &anthropic_brain()))
+                .unwrap();
+
+            let mut tasks_seen = Vec::new();
+            let mut cancels_seen = 0usize;
+            let mut seq = 10u64;
+            while let Ok(Some(msg)) = brain.recv(Duration::from_secs(2)) {
+                let text = match msg {
+                    Incoming::Text(t) => t,
+                    Incoming::Closed => break,
+                    Incoming::Binary(_) => continue,
+                };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                match v["type"].as_str().unwrap_or_default() {
+                    ev::INPUT_TEXT_APPEND => {
+                        let req = v["data"]["text"].as_str().unwrap().to_string();
+                        tasks_seen.push(req.clone());
+                        let id = tasks_seen.len();
+                        if req == "slow first" {
+                            std::thread::sleep(Duration::from_millis(80));
+                            seq += 1;
+                            brain
+                                .send_text(encode(
+                                    ev::TASK_UPDATED,
+                                    Some("s_1"),
+                                    1.0,
+                                    seq,
+                                    &json!({"task_id": id, "state": "done", "title": req}),
+                                ))
+                                .unwrap();
+                        } else if req == "queued second" || req == "override winner" {
+                            seq += 1;
+                            brain
+                                .send_text(encode(
+                                    ev::TASK_UPDATED,
+                                    Some("s_1"),
+                                    1.0,
+                                    seq,
+                                    &json!({"task_id": id, "state": "done", "title": req}),
+                                ))
+                                .unwrap();
+                        }
+                    }
+                    ev::INPUT_NACK => {
+                        assert_eq!(v["data"]["scope"], "cancel");
+                        cancels_seen += 1;
+                    }
+                    _ => {}
+                }
+            }
+            (tasks_seen, cancels_seen)
+        });
+
+        let mut a = parse_args(&s(&["--fake", "--seconds", "5"])).unwrap();
+        a.stdin_tasks = true;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_log = events.clone();
+        let done_count = Rc::new(RefCell::new(0usize));
+        let ev_done = done_count.clone();
+        let src_done = done_count.clone();
+        let mut phase = 0usize;
+        let io = RunIo {
+            events: Some(Box::new(move |ev| {
+                if matches!(ev, LiveEvent::TurnDone { .. }) {
+                    *ev_done.borrow_mut() += 1;
+                }
+                ev_log.borrow_mut().push(ev);
+            })),
+            task_source: Some(Box::new(move || {
+                let done = *src_done.borrow();
+                match (phase, done) {
+                    (0, 0) => {
+                        phase = 1;
+                        TaskSignal::Task("slow first".into())
+                    }
+                    (1, 0) => {
+                        phase = 2;
+                        TaskSignal::TaskQueued("queued second".into())
+                    }
+                    (2, 2) => {
+                        phase = 3;
+                        TaskSignal::Task("hold for override".into())
+                    }
+                    (3, 2) => {
+                        phase = 4;
+                        TaskSignal::TaskQueued("stale queued 1".into())
+                    }
+                    (4, 2) => {
+                        phase = 5;
+                        TaskSignal::Task("override winner".into())
+                    }
+                    (5, 4) => {
+                        phase = 6;
+                        TaskSignal::Task("hold for cancel".into())
+                    }
+                    (6, 4) => {
+                        phase = 7;
+                        TaskSignal::TaskQueued("stale queued 2".into())
+                    }
+                    (7, 4) => {
+                        phase = 8;
+                        TaskSignal::Cancel
+                    }
+                    (8, 5) => {
+                        phase = 9;
+                        TaskSignal::Quit
+                    }
+                    _ => TaskSignal::None,
+                }
+            })),
+            ..RunIo::default()
+        };
+
+        run_with_transport(
+            "test",
+            &a,
+            transport,
+            fakes::backends(None).0,
+            RunHooks::fake(),
+            io,
+            |_| {},
+        )
+        .unwrap();
+        let (tasks_seen, cancels_seen) = brain_side.join().unwrap();
+        assert_eq!(
+            tasks_seen,
+            [
+                "slow first",
+                "queued second",
+                "hold for override",
+                "override winner",
+                "hold for cancel"
+            ]
+        );
+        assert_eq!(cancels_seen, 2);
+
+        let seen = events.borrow();
+        let queued_events: Vec<_> = seen
+            .iter()
+            .filter_map(|ev| match ev {
+                LiveEvent::TaskQueued { text, depth } => Some((text.clone(), *depth)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            queued_events,
+            [
+                ("queued second".into(), 1),
+                ("stale queued 1".into(), 1),
+                ("stale queued 2".into(), 1),
+            ]
+        );
+        assert!(seen.iter().any(|ev| {
+            let line = ev.to_json_line();
+            line.contains(r#""event":"task.queued""#) && line.contains(r#""depth":1"#)
+        }));
+        let turn_dones: Vec<_> = seen
+            .iter()
+            .filter_map(|ev| match ev {
+                LiveEvent::TurnDone { ok, error, .. } => Some((*ok, error.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            turn_dones,
+            [
+                (true, None),
+                (true, None),
+                (false, Some("interrupted".into())),
+                (true, None),
+                (false, Some("cancelled".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn queued_task_buffer_caps_at_max_dropping_oldest() {
+        let mut q = VecDeque::new();
+        for i in 1..=10 {
+            let ev = enqueue_live_task(&mut q, format!("clause {i}")).unwrap();
+            assert_eq!(
+                ev,
+                LiveEvent::TaskQueued {
+                    text: format!("clause {i}"),
+                    depth: i.min(MAX_QUEUED_TASKS),
+                }
+            );
+        }
+        assert_eq!(q.len(), MAX_QUEUED_TASKS);
+        assert_eq!(q.front().map(String::as_str), Some("clause 3"));
+        assert_eq!(q.back().map(String::as_str), Some("clause 10"));
+    }
+
+    #[test]
+    fn parse_stdin_command_handles_steer_and_rejects_blank() {
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"steer","text":"salgo de Madrid"}"#).unwrap(),
+            StdinCommand::Steer {
+                text: "salgo de Madrid".into(),
+            }
+        );
+        for bad in [
+            r#"{"op":"steer"}"#,
+            r#"{"op":"steer","text":""}"#,
+            r#"{"op":"steer","text":"   "}"#,
+            r#"{"op":"steer","text":123}"#,
+        ] {
+            assert!(parse_stdin_command(bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn live_frame_interval_uses_burst_and_idle_cadence() {
+        assert_eq!(live_frame_interval(Some(Duration::ZERO)), LIVE_FRAME_ACTING_INTERVAL);
+        assert_eq!(
+            live_frame_interval(Some(Duration::from_millis(2999))),
+            LIVE_FRAME_ACTING_INTERVAL
+        );
+        assert_eq!(
+            live_frame_interval(Some(Duration::from_millis(3000))),
+            LIVE_FRAME_IDLE_INTERVAL
+        );
+        assert_eq!(live_frame_interval(None), LIVE_FRAME_IDLE_INTERVAL);
+        assert_eq!(LIVE_FRAME_HEARTBEAT, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn stdin_tasks_steer_adapts_active_task_without_cancelling_and_starts_when_idle() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(2)) else {
+                panic!("no session.create");
+            };
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &anthropic_brain()))
+                .unwrap();
+
+            let mut tasks = Vec::new();
+            let mut steers = Vec::new();
+            let mut cancels = 0usize;
+            let mut seq = 20u64;
+            while let Ok(Some(msg)) = brain.recv(Duration::from_secs(2)) {
+                let text = match msg {
+                    Incoming::Text(t) => t,
+                    Incoming::Closed => break,
+                    Incoming::Binary(_) => continue,
+                };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                match v["type"].as_str().unwrap_or_default() {
+                    ev::INPUT_TEXT_APPEND => {
+                        let req = v["data"]["text"].as_str().unwrap().to_string();
+                        tasks.push(req.clone());
+                        if req == "from idle steer" || req == "queued after steer" {
+                            seq += 1;
+                            brain
+                                .send_text(encode(
+                                    ev::TASK_UPDATED,
+                                    Some("s_1"),
+                                    1.0,
+                                    seq,
+                                    &json!({"task_id": tasks.len(), "state": "done", "title": req}),
+                                ))
+                                .unwrap();
+                        }
+                    }
+                    "input.steer" => {
+                        let req = v["data"]["text"].as_str().unwrap().to_string();
+                        steers.push(req.clone());
+                        brain
+                            .send_text(
+                                json!({
+                                    "type": "task.steered",
+                                    "id": "e_s",
+                                    "session": "s_1",
+                                    "ts": 1.0,
+                                    "data": {"text": req, "title": "Madrid"}
+                                })
+                                .to_string(),
+                            )
+                            .unwrap();
+                        seq += 1;
+                        brain
+                            .send_text(encode(
+                                ev::TASK_UPDATED,
+                                Some("s_1"),
+                                1.0,
+                                seq,
+                                &json!({"task_id": 1, "state": "done", "title": "first"}),
+                            ))
+                            .unwrap();
+                    }
+                    ev::INPUT_NACK => {
+                        cancels += 1;
+                    }
+                    _ => {}
+                }
+            }
+            (tasks, steers, cancels)
+        });
+
+        let mut a = parse_args(&s(&["--fake", "--seconds", "5"])).unwrap();
+        a.stdin_tasks = true;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_log = events.clone();
+        let done_count = Rc::new(RefCell::new(0usize));
+        let ev_done = done_count.clone();
+        let src_done = done_count.clone();
+        let mut phase = 0usize;
+        let io = RunIo {
+            events: Some(Box::new(move |ev| {
+                if matches!(ev, LiveEvent::TurnDone { .. }) {
+                    *ev_done.borrow_mut() += 1;
+                }
+                ev_log.borrow_mut().push(ev);
+            })),
+            task_source: Some(Box::new(move || match phase {
+                0 => {
+                    phase = 1;
+                    TaskSignal::Task("search trains".into())
+                }
+                1 => {
+                    phase = 2;
+                    TaskSignal::TaskQueued("queued after steer".into())
+                }
+                2 => {
+                    phase = 3;
+                    TaskSignal::Steer("salgo de Madrid".into())
+                }
+                3 if *src_done.borrow() >= 2 => {
+                    phase = 4;
+                    TaskSignal::Steer("from idle steer".into())
+                }
+                4 if *src_done.borrow() >= 3 => {
+                    phase = 5;
+                    TaskSignal::Quit
+                }
+                _ => TaskSignal::None,
+            })),
+            ..RunIo::default()
+        };
+
+        let mut out = Vec::new();
+        run_with_transport("test", &a, transport, fakes::backends(None).0, RunHooks::fake(), io, |l| {
+            out.push(l)
+        })
+        .unwrap();
+        let (tasks, steers, cancels) = brain_side.join().unwrap();
+        assert_eq!(cancels, 0, "steer must never cancel active task");
+        assert_eq!(steers, vec!["salgo de Madrid"]);
+        assert_eq!(tasks, vec!["search trains", "queued after steer", "from idle steer"]);
+        assert!(events.borrow().iter().any(|ev| {
+            matches!(ev, LiveEvent::TaskSteered { text, title } if text == "salgo de Madrid" && title == "Madrid")
+        }));
     }
 }
