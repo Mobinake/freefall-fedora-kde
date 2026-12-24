@@ -87,7 +87,7 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertAlmostEqual(cfg.min_speech_rms, 0.012, places=4)
         self.assertEqual(cfg.onset_frames, 2)
         self.assertEqual(cfg.min_speech_frames, 7)
-        self.assertEqual(cfg.silence_frames, 13)
+        self.assertEqual(cfg.silence_frames, 24)
         self.assertEqual(cfg.warmup_frames, 14)
         self.assertEqual(cfg.dc_cooldown_frames, 4)
 
@@ -122,18 +122,18 @@ class VadStateMachineTests(unittest.TestCase):
             self.assertIsNone(ev.utterance_pcm)
             self.assertIsNone(ev.interim_pcm)
 
-        # 12 silent frames do not end yet (silence_frames=13).
-        for _ in range(12):
+        # 23 silent frames do not end yet (silence_frames=24, 720ms).
+        for _ in range(23):
             ev = vad.feed(silence)
             self.assertTrue(ev.speaking)
             self.assertIsNone(ev.utterance_pcm)
 
-        # 13th silent frame finalizes utterance: 10 pre-roll + 12 speech + 13 silence = 35 frames.
+        # 24th silent frame finalizes utterance: 10 pre-roll + 12 speech + 24 silence = 46 frames.
         ev = vad.feed(silence)
         self.assertFalse(ev.speaking)
         self.assertIsNotNone(ev.utterance_pcm)
         assert ev.utterance_pcm is not None
-        self.assertEqual(len(ev.utterance_pcm), 35 * live_voice.FRAME_BYTES)
+        self.assertEqual(len(ev.utterance_pcm), 46 * live_voice.FRAME_BYTES)
         self.assertEqual(ev.speech_ms, 12 * live_voice.FRAME_MS)
         self.assertAlmostEqual(ev.peak_rms, 2000 / 32768.0, places=3)
         self.assertEqual(ev.utterance_pcm[: live_voice.FRAME_BYTES], silence)
@@ -187,7 +187,7 @@ class VadStateMachineTests(unittest.TestCase):
 
         # Finalize utterance: must contain complete uninterrupted audio.
         final_ev = None
-        for _ in range(10):
+        for _ in range(25):
             ev = vad.feed(silence)
             if ev.utterance_pcm is not None:
                 final_ev = ev
@@ -195,7 +195,47 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertIsNotNone(final_ev)
         assert final_ev is not None and final_ev.utterance_pcm is not None
         self.assertIsNone(final_ev.interim_pcm)
-        self.assertEqual(len(final_ev.utterance_pcm), (5 + 16 + 9 + 4 + 13) * live_voice.FRAME_BYTES)
+        self.assertEqual(len(final_ev.utterance_pcm), (5 + 16 + 9 + 4 + 24) * live_voice.FRAME_BYTES)
+
+    def test_mid_phrase_450ms_pause_stays_in_single_utterance_and_720ms_finalizes(self) -> None:
+        vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0))
+        silence = _make_frame(80)
+        speech = _make_frame(2000)
+
+        for _ in range(5):
+            vad.feed(silence)
+        # First clause ("que abras"): 10 speech frames (300ms).
+        for _ in range(10):
+            ev = vad.feed(speech)
+            self.assertIsNone(ev.utterance_pcm)
+        self.assertTrue(vad.speaking)
+
+        # Brief 450ms pause (15 * 30ms) must NOT split the utterance.
+        for _ in range(15):
+            ev = vad.feed(silence)
+            self.assertTrue(ev.speaking)
+            self.assertIsNone(ev.utterance_pcm)
+
+        # Second clause ("Brave"): 10 speech frames (300ms).
+        for _ in range(10):
+            ev = vad.feed(speech)
+            self.assertTrue(ev.speaking)
+            self.assertIsNone(ev.utterance_pcm)
+
+        # 23 silent frames (690ms) still wait; 24th frame (720ms) finalizes once.
+        for _ in range(23):
+            ev = vad.feed(silence)
+            self.assertTrue(ev.speaking)
+            self.assertIsNone(ev.utterance_pcm)
+        final_ev = vad.feed(silence)
+        self.assertFalse(final_ev.speaking)
+        self.assertIsNotNone(final_ev.utterance_pcm)
+        assert final_ev.utterance_pcm is not None
+        self.assertEqual(final_ev.speech_ms, 20 * live_voice.FRAME_MS)
+        self.assertEqual(
+            len(final_ev.utterance_pcm),
+            (5 + 10 + 15 + 10 + 24) * live_voice.FRAME_BYTES,
+        )
 
     def test_interim_snapshot_on_continuous_speech_interval(self) -> None:
         vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0))
@@ -228,7 +268,7 @@ class VadStateMachineTests(unittest.TestCase):
             vad.feed(click)
         self.assertTrue(vad.speaking)
         emitted = None
-        for _ in range(20):
+        for _ in range(25):
             ev = vad.feed(silence)
             if ev.utterance_pcm is not None:
                 emitted = ev.utterance_pcm
@@ -603,17 +643,19 @@ class DiscoveryAndLiveMicTests(unittest.TestCase):
 
         speech = _make_frame(2200)
         silence = _make_frame(50)
-        raw_audio = silence * 4 + speech * 18 + silence * 15
+        script = (
+            "import array, sys; "
+            f"n={live_voice.FRAME_SAMPLES}; "
+            "mk=lambda a: array.array('h', [a if i%2==0 else -a for i in range(n)]).tobytes(); "
+            "sys.stdout.buffer.write(mk(50)*4 + mk(2200)*18 + mk(50)*26); "
+            "sys.stdout.buffer.flush()"
+        )
 
         stream = live_voice.LiveMicStream(
             on_interim=lambda wav, rms, ms: interims.append((wav, rms, ms)),
             on_utterance=lambda wav, rms, ms: (finals.append((wav, rms, ms)), finished.set()),
             vad_config=live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0),
-            capture_cmd=[
-                sys.executable,
-                "-c",
-                f"import sys; sys.stdout.buffer.write({raw_audio!r}); sys.stdout.buffer.flush()",
-            ],
+            capture_cmd=[sys.executable, "-c", script],
         )
         self.assertTrue(stream.start())
         self.assertTrue(finished.wait(timeout=3.0))

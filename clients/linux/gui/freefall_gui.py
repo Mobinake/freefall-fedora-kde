@@ -54,6 +54,7 @@ TASK_TIMEOUT_SECONDS = 180
 PTT_MIN_PEAK_RMS = 0.008
 PTT_MIN_DURATION_MS = 220
 SLOW_CONNECTION_MS = 4000
+LIVE_IDLE_TIMEOUT_MS = 15_000
 TASK_TITLE_MAX_LEN = 44
 
 _SECRET_ENV_NAMES: tuple[str, ...] = (
@@ -1801,6 +1802,12 @@ class FreefallWindow(QWidget):
         self._slow_conn_timer.setSingleShot(True)
         self._slow_conn_timer.setInterval(SLOW_CONNECTION_MS)
         self._slow_conn_timer.timeout.connect(self._on_slow_connection_timeout)
+        self._live_idle_deadline: float | None = None
+        self._live_idle_last_secs: int | None = None
+        self._live_idle_timer = QTimer(self)
+        self._live_idle_timer.setSingleShot(True)
+        self._live_idle_timer.setInterval(LIVE_IDLE_TIMEOUT_MS)
+        self._live_idle_timer.timeout.connect(self._on_live_idle_timeout)
         self._live_mic = live_voice.LiveMicStream(
             on_level=lambda level, speaking: self._live_level_sig.emit(level, speaking),
             on_speech_start=lambda: self._live_speech_start_sig.emit(),
@@ -3337,11 +3344,11 @@ class FreefallWindow(QWidget):
         elif phase in ("listening", "hearing", "transcribing", "speaking"):
             self.pill_input.setPlaceholderText("Talk or type")
             self.pill_input.setReadOnly(False)
-            self.pill_waveform.setVisible(phase in ("listening", "hearing", "speaking"))
+            self.pill_waveform.setVisible(True)
         elif phase == "acting":
             self.pill_input.setPlaceholderText("Steer or talk...")
             self.pill_input.setReadOnly(False)
-            self.pill_waveform.setVisible(False)
+            self.pill_waveform.setVisible(True)
         else:
             self.pill_input.setPlaceholderText("Mic muted — type a task")
             self.pill_input.setReadOnly(False)
@@ -3369,6 +3376,10 @@ class FreefallWindow(QWidget):
                 "speaking": "Speaking...",
                 "muted": "Mic muted",
             }.get(self._live_phase, "Listening")
+        if self._live_phase == "listening":
+            secs = self._live_idle_remaining_seconds()
+            if secs is not None:
+                text = f"{text} · {secs}s"
         dot_color = icons.HOLD if (self._live_phase == "muted" or self._slow_connection_active) else icons.SKYDIVE_BLUE_HI
         self.subchip_dot.setStyleSheet(f"background-color: {dot_color}; border-radius: 4px;")
         self.subchip_label.setText(text)
@@ -3396,6 +3407,54 @@ class FreefallWindow(QWidget):
         if self._live_phase in ("acting", "transcribing", "starting"):
             self._slow_connection_active = True
             self._refresh_subchip()
+
+    def _has_open_live_banner(self) -> bool:
+        confirm_open = hasattr(self, "confirm_banner") and not self.confirm_banner.isHidden()
+        consent_open = hasattr(self, "consent_banner") and not self.consent_banner.isHidden()
+        return confirm_open or consent_open
+
+    def _can_run_live_idle_timer(self) -> bool:
+        return (
+            self._live_active
+            and not self._live_preview
+            and self._live_backend_ready
+            and not self._live_muted
+            and not self._live_turn_active
+            and not self._live_tts_speaking
+            and self._live_phase == "listening"
+            and not self._has_open_live_banner()
+        )
+
+    def _stop_live_idle_timer(self) -> None:
+        self._live_idle_deadline = None
+        self._live_idle_last_secs = None
+        if hasattr(self, "_live_idle_timer"):
+            self._live_idle_timer.stop()
+
+    def _live_idle_remaining_seconds(self) -> int | None:
+        if self._live_idle_deadline is None or not self._can_run_live_idle_timer():
+            return None
+        return max(1, math.ceil(self._live_idle_deadline - time.monotonic()))
+
+    def _sync_live_idle_timer(self, *, reset: bool = False) -> None:
+        if not self._can_run_live_idle_timer():
+            self._stop_live_idle_timer()
+            return
+        if reset or not self._live_idle_timer.isActive() or self._live_idle_deadline is None:
+            self._live_idle_deadline = time.monotonic() + (LIVE_IDLE_TIMEOUT_MS / 1000.0)
+            self._live_idle_last_secs = math.ceil(LIVE_IDLE_TIMEOUT_MS / 1000.0)
+            self._live_idle_timer.start(LIVE_IDLE_TIMEOUT_MS)
+
+    def _on_live_idle_timeout(self) -> None:
+        if not self._can_run_live_idle_timer():
+            self._stop_live_idle_timer()
+            return
+        secs = LIVE_IDLE_TIMEOUT_MS // 1000
+        self._stop_live_idle_timer()
+        self._log.write("live", f"Auto-stopping Live session after {secs}s inactivity")
+        self._append_timeline("dot", icons.INK3, "live", f"Auto-stopped after {secs}s idle")
+        self.stop_live_mode()
+        self._set_state("idle", f"Live stopped ({secs}s idle)")
 
     def _submit_pill_input(self) -> None:
         text = self.pill_input.text().strip()
@@ -3455,6 +3514,11 @@ class FreefallWindow(QWidget):
             self.skydive_orb.set_phase(self._anim_phase)
         if hasattr(self, "pill_waveform"):
             self.pill_waveform.set_phase(self._anim_phase)
+        if self._live_idle_deadline is not None and self._can_run_live_idle_timer():
+            secs = self._live_idle_remaining_seconds()
+            if secs != self._live_idle_last_secs:
+                self._live_idle_last_secs = secs
+                self._refresh_subchip()
 
     def _on_confirm_tick(self) -> None:
         if self.confirm_banner.isHidden():
@@ -3472,6 +3536,8 @@ class FreefallWindow(QWidget):
             self._log.write("confirm", f"Timed out -> sent approved=false (confirm_id={cid or '-'})")
             self.confirm_banner.setVisible(False)
             self._append_timeline("x", icons.HOLD, "confirm", "Timed out — denied")
+            self._sync_live_idle_timer(reset=True)
+            self._refresh_subchip()
             self._refit()
             return
         self.confirm_ring.set_progress(remaining, self._confirm_total)
@@ -3921,10 +3987,17 @@ class FreefallWindow(QWidget):
         if self._live_muted:
             self.live_level_bar.setValue(0)
             self._live_phase = "muted"
+            self._stop_live_idle_timer()
         elif self._live_tts_speaking:
             self._live_phase = "speaking"
+            self._stop_live_idle_timer()
+        elif self._live_turn_active:
+            self._live_phase = "acting"
+            self._stop_live_idle_timer()
         else:
             self._live_phase = "listening"
+            self._live_subchip_text = "Listening"
+            self._sync_live_idle_timer(reset=True)
         self._log.write("live", f"Mic muted={self._live_muted}")
         self._refresh_live_bar()
 
@@ -4046,6 +4119,7 @@ class FreefallWindow(QWidget):
         self._live_subchip_text = "Starting voice..."
         self._user_expanded_during_live = False
         self._clear_slow_connection()
+        self._stop_live_idle_timer()
         self._live_phase = "starting"
         self._live_last_transcript = ""
         self._live_mic.set_muted(False)
@@ -4103,6 +4177,7 @@ class FreefallWindow(QWidget):
         self._live_subchip_text = ""
         self._user_expanded_during_live = False
         self._clear_slow_connection()
+        self._stop_live_idle_timer()
         self._live_mic.stop()
         self._speaker.interrupt()
         if was_active:
@@ -4146,6 +4221,7 @@ class FreefallWindow(QWidget):
         self._live_utterance_seq += 1
         self._action_extractor = live_voice.StreamingActionExtractor()
         self._speaker.stop()
+        self._stop_live_idle_timer()
         self._log.write("live", f"speech start (seq={self._live_utterance_seq})")
         if self._live_phase in ("listening", "speaking", "starting"):
             self._live_phase = "hearing"
@@ -4225,8 +4301,9 @@ class FreefallWindow(QWidget):
             self._speaker.stop()
             self._write_stdin_json({"op": "cancel"})
             self._live_last_transcript = "Cancelled current action — listening"
-            self._live_subchip_text = "Listening"
             self._live_phase = "muted" if self._live_muted else "listening"
+            self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
+            self._sync_live_idle_timer(reset=True)
             self._append_timeline("alert", icons.HOLD, "live", f'Voice cancel: "{cleaned}"')
             self._log.write("live", f"interim voice stop: {cleaned}")
             self._refresh_live_bar()
@@ -4243,6 +4320,7 @@ class FreefallWindow(QWidget):
     def _on_live_utterance(self, wav_bytes: bytes, peak_rms: float, speech_ms: int) -> None:
         if not self._live_active or self._live_muted:
             return
+        self._stop_live_idle_timer()
         stt_spec = self._active_stt()
         stt_key = voice_stt.stt_needs_key(stt_spec)
         if stt_spec == "off" or (self._fake_mode and stt_key and not config_store.secret_status(stt_key).is_set):
@@ -4302,6 +4380,10 @@ class FreefallWindow(QWidget):
             self._live_cancelled_seqs.discard(utt_seq)
             if is_current:
                 self._action_extractor.reset()
+                if self._live_phase == "transcribing":
+                    self._live_phase = "acting" if self._live_turn_active else ("muted" if self._live_muted else "listening")
+                    self._sync_live_idle_timer(reset=True)
+                    self._refresh_live_bar()
             return
 
         cleaned = (text or "").strip()
@@ -4311,6 +4393,7 @@ class FreefallWindow(QWidget):
                 self._action_extractor.reset()
             if self._live_phase != "acting":
                 self._live_phase = "muted" if self._live_muted else "listening"
+                self._sync_live_idle_timer(reset=True)
                 self._refresh_live_bar()
             return
 
@@ -4325,8 +4408,9 @@ class FreefallWindow(QWidget):
                 self._action_extractor.reset()
             self._write_stdin_json({"op": "cancel"})
             self._live_last_transcript = "Cancelled current action — listening"
-            self._live_subchip_text = "Listening"
             self._live_phase = "muted" if self._live_muted else "listening"
+            self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
+            self._sync_live_idle_timer(reset=True)
             self._append_timeline("alert", icons.HOLD, "live", f'Voice cancel: "{cleaned}"')
             self._log.write("live", f"Voice stop command: {cleaned}")
             self._refresh_live_bar()
@@ -4340,6 +4424,7 @@ class FreefallWindow(QWidget):
             self._log.write("live", "utterance already dispatched mid-speech")
             if self._live_phase == "transcribing":
                 self._live_phase = "muted" if self._live_muted else "listening"
+                self._sync_live_idle_timer(reset=True)
                 self._refresh_live_bar()
             return
 
@@ -4351,7 +4436,8 @@ class FreefallWindow(QWidget):
             return
         self._log.write("live", f"STT error: {err}")
         self._live_last_transcript = f"Voice error: {err}"
-        self._live_phase = "muted" if self._live_muted else "listening"
+        self._live_phase = "acting" if self._live_turn_active else ("muted" if self._live_muted else "listening")
+        self._sync_live_idle_timer(reset=True)
         self._refresh_live_bar()
 
     def _dispatch_live_task(
@@ -4365,6 +4451,7 @@ class FreefallWindow(QWidget):
         cleaned = (text or "").strip()
         if not cleaned or not self._live_active:
             return
+        self._stop_live_idle_timer()
         if source in ("voice", "live-stream") or not queue:
             self._speaker.stop()
         if not self._live_backend_ready:
@@ -4387,8 +4474,7 @@ class FreefallWindow(QWidget):
         else:
             self._turn_actions = 0
             self._turn_said = False
-            if _allow_steer:
-                self._live_turn_active = True
+            self._live_turn_active = True
             self._live_task_title = title
             self._live_subchip_text = title
             self._live_last_transcript = f'You: "{cleaned}"'
@@ -4397,12 +4483,6 @@ class FreefallWindow(QWidget):
             self._append_timeline("live", icons.LIVE, "you", cleaned)
             self._log.write("live", f"Task ({source}, queue={queue}): {cleaned}")
             self._write_stdin_json({"op": "task", "text": cleaned, "queue": bool(queue)})
-        if (
-            self._effective_run_mode() == "drive"
-            and self._expanded
-            and not self._user_expanded_during_live
-        ):
-            self.set_expanded(False)
         self._refresh_live_bar()
         self._set_state("live", self._live_task_title or "Acting live...")
 
@@ -4432,8 +4512,14 @@ class FreefallWindow(QWidget):
             return
         if speaking:
             self._live_phase = "speaking"
+            self._stop_live_idle_timer()
         elif self._live_phase == "speaking":
-            self._live_phase = "muted" if self._live_muted else "listening"
+            if self._live_turn_active:
+                self._live_phase = "acting"
+            else:
+                self._live_phase = "muted" if self._live_muted else "listening"
+                self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
+            self._sync_live_idle_timer(reset=not self._live_turn_active)
         self._refresh_live_bar()
 
     # ---- Dragging ----
@@ -4938,6 +5024,8 @@ class FreefallWindow(QWidget):
         )
         if not approved:
             self._set_state("paused", "Cancelled")
+        self._sync_live_idle_timer(reset=True)
+        self._refresh_subchip()
         self._refit()
 
     def _reply_confirm(self, approved: bool) -> None:
@@ -4974,8 +5062,12 @@ class FreefallWindow(QWidget):
                 self._write_stdin_json(payload)
 
             QTimer.singleShot(200, _send_deferred)
+            self._sync_live_idle_timer(reset=True)
+            self._refresh_subchip()
             return
         self._write_stdin_json(payload)
+        self._sync_live_idle_timer(reset=True)
+        self._refresh_subchip()
         self._refit()
 
     def _terminate_if_current(self, proc: QProcess) -> None:
@@ -5153,6 +5245,8 @@ class FreefallWindow(QWidget):
                 for p_text, p_source, p_queue in pending:
                     self._log.write("live", f"flushing buffered task ({p_source}): {p_text}")
                     self._dispatch_live_task(p_text, source=p_source, queue=p_queue, _allow_steer=False)
+                self._sync_live_idle_timer(reset=True)
+                self._refresh_live_bar()
             return
 
         if kind == "hotkey.voice":
@@ -5190,6 +5284,8 @@ class FreefallWindow(QWidget):
                 rec_text = str(recipients)
             self.consent_recipients_label.setText(rec_text or "Check recipients before continuing.")
             self.consent_banner.setVisible(True)
+            self._stop_live_idle_timer()
+            self._refresh_subchip()
             self._play_sound_cue("confirm")
             self._set_state("waiting", "Consent required")
             self._focus_banner_soon(self.consent_banner)
@@ -5218,6 +5314,8 @@ class FreefallWindow(QWidget):
             self.confirm_ring.set_progress(seconds, seconds)
             self.confirm_banner.setVisible(True)
             self._confirm_timer.start()
+            self._stop_live_idle_timer()
+            self._refresh_subchip()
             self._play_sound_cue("confirm")
             self._set_state("waiting", summary)
             self._focus_banner_soon(self.confirm_banner)
@@ -5244,14 +5342,27 @@ class FreefallWindow(QWidget):
         if kind == "command.result":
             self._turn_actions += 1
             cmd_id = str(ev.get("cmd_id") or ev.get("id") or "cmd")
+            verb = str(ev.get("verb") or "").strip()
+            line = str(ev.get("line") or "").strip()
+            observed = str(ev.get("observed") or "").strip()
             ok = bool(ev.get("ok", True))
             err = str(ev.get("error") or ev.get("detail") or "").strip()
-            self._mark_live_progress(f"{cmd_id}..." if ok else f"{cmd_id} failed", restart_timer=self._live_active)
+            label = verb or cmd_id
+            summary_parts = [p for p in (err, line, f"observed={observed}" if observed else "") if p]
+            if not summary_parts:
+                summary_parts.append("ok" if ok else "failed")
+            self._mark_live_progress(f"{label}..." if ok else f"{label} failed", restart_timer=self._live_active)
+            if verb or line or observed:
+                self._log.write(
+                    "command",
+                    f"{cmd_id} verb={verb or '-'} ok={ok} "
+                    f"line={line or '-'} observed={observed or '-'} error={err or '-'}",
+                )
             self._append_timeline(
                 "check" if ok else "x",
                 icons.LANDED if ok else icons.CUTAWAY,
-                cmd_id,
-                err if err else ("ok" if ok else "failed"),
+                label,
+                " | ".join(summary_parts),
             )
             return
 
@@ -5275,6 +5386,7 @@ class FreefallWindow(QWidget):
                 if not self._live_tts_speaking:
                     self._live_phase = "muted" if self._live_muted else "listening"
                     self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
+                self._sync_live_idle_timer(reset=not self._live_tts_speaking)
                 self._refresh_live_bar()
                 self._set_state("live", "Listening (Live)")
             return
@@ -5298,6 +5410,11 @@ class FreefallWindow(QWidget):
             self._live_turn_active = False
             self._live_task_title = ""
             self._clear_slow_connection()
+            if self._live_active and not self._live_tts_speaking:
+                self._live_phase = "muted" if self._live_muted else "listening"
+                self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
+                self._sync_live_idle_timer(reset=True)
+                self._refresh_live_bar()
             self._set_state("live" if self._live_active else "paused", msg)
             self._append_timeline("alert", icons.HOLD, "stopped", msg)
             return
@@ -5432,6 +5549,7 @@ class FreefallWindow(QWidget):
         self._live_active = False
         self._live_turn_active = False
         self._clear_slow_connection()
+        self._stop_live_idle_timer()
         self._live_mic.stop()
         if hasattr(self, "_global_hotkey"):
             self._global_hotkey.stop()

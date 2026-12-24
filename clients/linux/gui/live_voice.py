@@ -269,7 +269,7 @@ class VadConfig:
     noise_floor_max: float = 0.08
     pre_roll_frames: int = 10
     onset_frames: int = 2
-    silence_frames: int = 13
+    silence_frames: int = 24
     min_speech_frames: int = 7
     max_utterance_frames: int = 833
     interim_min_speech_frames: int = 15

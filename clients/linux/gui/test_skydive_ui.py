@@ -168,7 +168,7 @@ class SkydiveHelperAndWidgetTests(unittest.TestCase):
         self.assertEqual(x2, screen.left() + 8)
         self.assertEqual(y2, screen.top() + 8)
 
-    def test_pill_states_idle_starting_listening_acting_and_auto_collapse(self) -> None:
+    def test_pill_states_idle_starting_listening_acting_stay_persistent(self) -> None:
         gui = self._ensure_gui()
         win = gui.FreefallWindow(fake_default=True, start_expanded=True, warmup_tts=False)
         try:
@@ -183,6 +183,7 @@ class SkydiveHelperAndWidgetTests(unittest.TestCase):
             win._refresh_live_bar()
             win._refresh_status_display()
             self.assertFalse(win.pill_subchip.isHidden())
+            self.assertTrue(win.pill_waveform.isHidden())
             self.assertIn("Starting", win.pill_input.placeholderText())
 
             # Listening / talk-or-type state + waveform level update
@@ -193,10 +194,11 @@ class SkydiveHelperAndWidgetTests(unittest.TestCase):
             self.assertFalse(win.pill_input.isReadOnly())
             self.assertFalse(win.pill_waveform.isHidden())
             self.assertFalse(win.pill_live_stop_btn.isHidden())
+            self.assertIn("End Live", win.live_pill_btn.toolTip())
             win._on_live_level(0.18, True)
             self.assertGreater(win.pill_waveform.current_level(), 0.5)
 
-            # Acting state in Drive mode auto-collapses popover if user didn't expand during live.
+            # Acting state in Drive mode keeps user's expanded state and keeps waveform/orb/stop visibly ON.
             win._fake_mode = False
             win._set_mode("drive")
             win._live_backend_ready = True
@@ -205,10 +207,32 @@ class SkydiveHelperAndWidgetTests(unittest.TestCase):
             sent: list[dict] = []
             win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
             win._dispatch_live_task("Open Telegram and search Alex", source="voice", queue=False)
-            self.assertFalse(win._expanded)
+            self.assertTrue(win._expanded)
             self.assertFalse(win.skydive_orb.isHidden())
+            self.assertFalse(win.pill_waveform.isHidden())
+            self.assertFalse(win.pill_live_stop_btn.isHidden())
+            self.assertFalse(win.pill_subchip.isHidden())
+            self.assertIn("End Live", win.live_pill_btn.toolTip())
             self.assertEqual(win.pill_task_label.text(), "Open Telegram and search Alex")
             self.assertIn("Open Telegram", win.subchip_label.text())
+
+            # Muted hides waveform; transcribing keeps waveform visible.
+            win._live_phase = "transcribing"
+            win._refresh_live_bar()
+            self.assertFalse(win.pill_waveform.isHidden())
+            win._live_phase = "muted"
+            win._refresh_live_bar()
+            self.assertTrue(win.pill_waveform.isHidden())
+
+            # After turn.done, Live/Drive stays ON in listening phase with waveform visible.
+            win._live_phase = "acting"
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertTrue(win._live_active)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertFalse(win.pill_waveform.isHidden())
+            self.assertFalse(win.skydive_orb.isHidden())
+            self.assertFalse(win.pill_live_stop_btn.isHidden())
+            self.assertIn("End Live", win.live_pill_btn.toolTip())
         finally:
             win.close()
 
@@ -547,6 +571,229 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             win.toggle_live_mode = MagicMock()  # type: ignore[method-assign]
             win._dispatch_event({"event": "hotkey.voice"})
             win.toggle_live_mode.assert_called_once()
+        finally:
+            win.close()
+
+    def test_live_idle_timeout_starts_pauses_guards_and_auto_stops(self) -> None:
+        import time  # noqa: PLC0415
+        import freefall_gui  # noqa: PLC0415
+
+        self.assertEqual(freefall_gui.LIVE_IDLE_TIMEOUT_MS, 15_000)
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_mic.stop = MagicMock()  # type: ignore[method-assign]
+            win._log.write = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_gen = 1
+            win._running = True
+            win._process = MagicMock()
+
+            # live.ready with no pending tasks starts 15s idle timer & shows countdown in subchip.
+            win._dispatch_event({"event": "live.ready"})
+            self.assertTrue(win._live_idle_timer.isActive())
+            self.assertEqual(win.subchip_label.text(), "Listening · 15s")
+
+            # Anim tick updates subchip countdown when remaining seconds change.
+            win._live_idle_deadline = time.monotonic() + 11.2
+            win._on_anim_tick()
+            self.assertEqual(win.subchip_label.text(), "Listening · 12s")
+
+            # Speech start cancels idle timer immediately.
+            win._on_live_speech_start()
+            self.assertFalse(win._live_idle_timer.isActive())
+
+            # Hallucination discard returning to listening restarts idle timer.
+            seq = win._live_utterance_seq
+            win._on_live_stt_result(1, "", 0.01, 200, utt_seq=seq)
+            self.assertTrue(win._live_idle_timer.isActive())
+            self.assertEqual(win._live_phase, "listening")
+
+            # Utterance cancels timer immediately.
+            with (
+                patch("voice_stt.stt_needs_key", return_value=None),
+                patch("threading.Thread") as mock_thread,
+            ):
+                mock_thread.return_value.start = MagicMock()
+                win._on_live_utterance(b"RIFF0000", 0.09, 600)
+            self.assertFalse(win._live_idle_timer.isActive())
+
+            # Empty utterance tail returning from transcribing restarts timer.
+            win._live_phase = "transcribing"
+            win._on_live_stt_result(1, "   ", 0.05, 600, utt_seq=win._live_utterance_seq)
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # STT error returning to listening restarts timer.
+            win._live_idle_timer.stop()
+            win._on_live_stt_error(1, "temporary network error")
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Dispatch cancels timer immediately and marks turn active.
+            win._dispatch_live_task("Open Brave", source="voice", queue=False)
+            self.assertFalse(win._live_idle_timer.isActive())
+            self.assertTrue(win._live_turn_active)
+
+            # TTS ending mid-turn restores acting (NOT listening) and does NOT start timer.
+            win._on_live_tts_state(True)
+            self.assertEqual(win._live_phase, "speaking")
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_tts_state(False)
+            self.assertEqual(win._live_phase, "acting")
+            self.assertFalse(win._live_idle_timer.isActive())
+
+            # _on_live_idle_timeout refuses to fire while turn active.
+            win._on_live_idle_timeout()
+            self.assertTrue(win._live_active)
+
+            # turn.done while TTS is still speaking keeps timer stopped; TTS finish restarts it.
+            win._on_live_tts_state(True)
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertFalse(win._live_turn_active)
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_idle_timeout()
+            self.assertTrue(win._live_active)
+            win._on_live_tts_state(False)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Voice cancel ("para") stops only current turn and restarts idle timer.
+            win._dispatch_live_task("Open Files", source="voice", queue=False)
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_speech_start()
+            win._on_live_stt_result(1, "para", 0.09, 600, utt_seq=win._live_utterance_seq)
+            self.assertTrue(win._live_active)
+            self.assertFalse(win._live_turn_active)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+            self.assertEqual(sent[-1], {"op": "cancel"})
+
+            # confirm.request pauses timer and blocks timeout; dismiss restarts timer.
+            win._dispatch_event({"event": "confirm.request", "confirm_id": "cf_idle", "summary": "Send?"})
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_idle_timeout()
+            self.assertTrue(win._live_active)
+            win._reply_confirm(False)
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # consent.required pauses timer and blocks timeout; reply restarts timer.
+            win._dispatch_event({"event": "consent.required", "recipients": ["openrouter.ai"]})
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_idle_timeout()
+            self.assertTrue(win._live_active)
+            win._reply_consent(True)
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Mute pauses timer; unmute restarts timer when idle.
+            win.live_mute_btn.setChecked(True)
+            win._toggle_live_mute()
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_idle_timeout()
+            self.assertTrue(win._live_active)
+            win.live_mute_btn.setChecked(False)
+            win._toggle_live_mute()
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Unmute mid-turn keeps acting phase and timer stopped.
+            win._live_turn_active = True
+            win._live_phase = "acting"
+            win.live_mute_btn.setChecked(True)
+            win._toggle_live_mute()
+            win.live_mute_btn.setChecked(False)
+            win._toggle_live_mute()
+            self.assertEqual(win._live_phase, "acting")
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._live_turn_active = False
+            win._live_phase = "listening"
+            win._sync_live_idle_timer(reset=True)
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Genuine 15s idle timeout stops Live, sends quit, logs reason, appends timeline, sets detail.
+            win._log.write.reset_mock()
+            win._on_live_idle_timeout()
+            self.assertFalse(win._live_active)
+            self.assertFalse(win._live_idle_timer.isActive())
+            self.assertIn({"op": "quit"}, sent)
+            self.assertEqual(win._detail, "Live stopped (15s idle)")
+            self.assertTrue(
+                any(
+                    "Auto-stopping Live session after 15s inactivity" in str(c)
+                    for c in win._log.write.call_args_list
+                )
+            )
+            self.assertGreaterEqual(len(win._timeline_rows), 1)
+        finally:
+            win.close()
+
+    def test_live_ready_with_buffered_task_does_not_start_idle_timer(self) -> None:
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = False
+            win._live_pending_tasks = [("Open Brave", "voice", True)]
+            win._dispatch_event({"event": "live.ready"})
+            self.assertTrue(win._live_turn_active)
+            self.assertEqual(win._live_phase, "acting")
+            self.assertFalse(win._live_idle_timer.isActive())
+            self.assertEqual(sent[-1], {"op": "task", "text": "Open Brave", "queue": True})
+        finally:
+            win.close()
+
+    def test_manual_stop_cancels_live_idle_timer_immediately(self) -> None:
+        win = self._make_window()
+        try:
+            win._write_stdin_json = lambda _p: None  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_mic.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._dispatch_event({"event": "live.ready"})
+            self.assertTrue(win._live_idle_timer.isActive())
+            win.toggle_live_mode()
+            self.assertFalse(win._live_active)
+            self.assertFalse(win._live_idle_timer.isActive())
+        finally:
+            win.close()
+
+    def test_command_result_logs_verb_line_and_observed(self) -> None:
+        win = self._make_window()
+        try:
+            win._log.write = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._dispatch_event(
+                {
+                    "event": "command.result",
+                    "cmd_id": "c42",
+                    "verb": "click",
+                    "line": "Clicked Brave icon",
+                    "observed": "Brave window focused",
+                    "ok": True,
+                }
+            )
+            self.assertIn("click", win.subchip_label.text())
+            self.assertTrue(
+                any(
+                    "verb=click" in str(c) and "Brave window focused" in str(c)
+                    for c in win._log.write.call_args_list
+                )
+            )
+        finally:
+            win.close()
+
+    def test_reply_confirm_approved_in_drive_preserves_safety_collapse(self) -> None:
+        win = self._make_window(start_expanded=True)
+        try:
+            win._active_run_mode = "drive"
+            win._running = True
+            win._process = MagicMock()
+            win._pending_confirm_id = "cf_safe"
+            win.confirm_banner.setVisible(True)
+            win._reply_confirm(True)
+            self.assertFalse(win._expanded)
         finally:
             win.close()
 
