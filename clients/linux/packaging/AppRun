@@ -6,6 +6,7 @@
 #   Freefall.AppImage brain [flags]    run only the brain (loopback)
 #   Freefall.AppImage client [flags]   run only the client
 #   Freefall.AppImage doctor [flags]   run the bundled brain's doctor check
+#   Freefall.AppImage pii-model <cmd>  manage local PII redaction models
 #   Freefall.AppImage stop             stop the running client (works on every
 #                                      desktop; bind it to a key)
 #
@@ -59,6 +60,7 @@ case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
   doctor) shift; exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' doctor "$@" ;;
+  pii-model) shift; exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' pii-model "$@" ;;
   gui)
     shift
     if ! /usr/bin/python3 -c 'import PySide6' 2>/dev/null; then

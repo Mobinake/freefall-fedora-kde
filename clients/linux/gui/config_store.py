@@ -7,6 +7,7 @@ Never prints, logs, or returns raw API key values in error messages or summaries
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -21,6 +22,19 @@ DEFAULT_DECIDER = "jev:openrouter:typesafe/jev-1.16"
 DEFAULT_STT = "openrouter:openai/whisper-large-v3-turbo"
 DEFAULT_STT_LANGUAGE = ""
 DEFAULT_MAX_WIDTH = 1920
+DEFAULT_PII_REDACTION = "off"
+DEFAULT_PII_MODEL = "rfdetr:v11"
+DEFAULT_PII_THRESHOLD = 0.30
+DEFAULT_PII_PADDING = 0
+PII_MODEL_FOLDER = "pii-image-redactor"
+# Catalog entries match src/freefall/capture/pii_redactor.py (spec, label, filename, expected_size).
+PII_MODEL_CHOICES: tuple[tuple[str, str, str, int], ...] = (
+    ("rfdetr:v11", "Standard (~109 MB, fastest on CPU)", "rfdetr_v11.onnx", 113985527),
+    ("rfdetr:v38", "Compact (~57 MB)", "rfdetr_v38.onnx", 59870201),
+)
+_PII_MODEL_BY_SPEC: dict[str, tuple[str, str, int]] = {
+    spec: (label, filename, size) for spec, label, filename, size in PII_MODEL_CHOICES
+}
 MAX_WIDTH_MIN = 320
 MAX_WIDTH_MAX = 7680
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -212,6 +226,81 @@ def clamp_max_width(value: Any) -> int:
     return max(MAX_WIDTH_MIN, min(MAX_WIDTH_MAX, parsed))
 
 
+def normalize_pii_redaction(value: Any) -> str:
+    if isinstance(value, str) and value.strip().lower() == "on":
+        return "on"
+    return "off"
+
+
+def clamp_pii_threshold(value: Any) -> float:
+    if isinstance(value, bool):
+        return DEFAULT_PII_THRESHOLD
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_PII_THRESHOLD
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return DEFAULT_PII_THRESHOLD
+    return min(1.0, parsed)
+
+
+def clamp_pii_padding(value: Any) -> int:
+    if isinstance(value, bool):
+        return DEFAULT_PII_PADDING
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_PII_PADDING
+    return max(0, parsed)
+
+
+def default_models_dir() -> Path:
+    env_dir = os.environ.get("FREEFALL_MODELS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".freefall" / "models"
+
+
+def pii_model_installed(spec: str, models_dir: Path | None = None) -> bool:
+    """Return True if the specified catalog or local ONNX PII model file is ready."""
+    cleaned = (spec or "").strip()
+    if not cleaned:
+        return False
+    entry = _PII_MODEL_BY_SPEC.get(cleaned)
+    if entry is not None:
+        _, filename, expected_size = entry
+        root = models_dir if models_dir is not None else default_models_dir()
+        target = root / PII_MODEL_FOLDER / filename
+    else:
+        target = Path(cleaned).expanduser()
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if entry is not None:
+        return st.st_size == expected_size
+    return st.st_size > 0
+
+
+def parse_pii_model_status(stdout: str) -> tuple[bool, dict[str, str]]:
+    """Parse `freefall pii-model status` output into (needs_runtime, {spec: state})."""
+    needs_runtime = False
+    models: dict[str, str] = {}
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line == "needs-runtime":
+            needs_runtime = True
+            continue
+        parts = line.split()
+        if len(parts) == 2 and parts[1] in ("ready", "missing"):
+            models[parts[0]] = parts[1]
+    return needs_runtime, models
+
+
 def read_config(path: Path | None = None) -> dict[str, Any]:
     """Read simple top-level keys from config.toml with defaults."""
     target = path if path is not None else default_config_path()
@@ -221,6 +310,10 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "max_width": DEFAULT_MAX_WIDTH,
         "stt": DEFAULT_STT,
         "stt_language": DEFAULT_STT_LANGUAGE,
+        "pii_redaction": DEFAULT_PII_REDACTION,
+        "pii_redaction_model": DEFAULT_PII_MODEL,
+        "pii_redaction_threshold": DEFAULT_PII_THRESHOLD,
+        "pii_redaction_padding": DEFAULT_PII_PADDING,
     }
     text = _read_regular_text(target, MAX_CONFIG_BYTES)
     if text is None:
@@ -236,6 +329,14 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["stt"] = data["stt"].strip()
     if isinstance(data.get("stt_language"), str):
         result["stt_language"] = data["stt_language"].strip()
+    if "pii_redaction" in data:
+        result["pii_redaction"] = normalize_pii_redaction(data["pii_redaction"])
+    if isinstance(data.get("pii_redaction_model"), str) and data["pii_redaction_model"].strip():
+        result["pii_redaction_model"] = data["pii_redaction_model"].strip()
+    if "pii_redaction_threshold" in data:
+        result["pii_redaction_threshold"] = clamp_pii_threshold(data["pii_redaction_threshold"])
+    if "pii_redaction_padding" in data:
+        result["pii_redaction_padding"] = clamp_pii_padding(data["pii_redaction_padding"])
     return result
 
 
@@ -247,6 +348,10 @@ def write_config(
     *,
     stt: str | None = None,
     stt_language: str | None = None,
+    pii_redaction: str | None = None,
+    pii_redaction_model: str | None = None,
+    pii_redaction_threshold: float | None = None,
+    pii_redaction_padding: int | None = None,
 ) -> Path:
     """Update top-level config keys, preserving comments, unknown keys, and sections."""
     target = path if path is not None else default_config_path()
@@ -259,6 +364,14 @@ def write_config(
         updates["stt"] = _toml_string(stt.strip() or "off")
     if stt_language is not None:
         updates["stt_language"] = _toml_string(stt_language.strip())
+    if pii_redaction is not None:
+        updates["pii_redaction"] = _toml_string(normalize_pii_redaction(pii_redaction))
+    if pii_redaction_model is not None:
+        updates["pii_redaction_model"] = _toml_string(pii_redaction_model.strip() or DEFAULT_PII_MODEL)
+    if pii_redaction_threshold is not None:
+        updates["pii_redaction_threshold"] = f"{clamp_pii_threshold(pii_redaction_threshold):.2f}"
+    if pii_redaction_padding is not None:
+        updates["pii_redaction_padding"] = str(clamp_pii_padding(pii_redaction_padding))
     existing = _read_regular_text(target, MAX_CONFIG_BYTES)
     if existing is None:
         lines = [
@@ -462,12 +575,16 @@ def build_child_env(
     decider: str | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
+    pii_redaction: str | None = None,
+    pii_redaction_model: str | None = None,
+    pii_redaction_threshold: float | str | None = None,
+    pii_redaction_padding: int | str | None = None,
 ) -> dict[str, str]:
     """Build environment for the Freefall child process.
 
     Merges secrets.env without overwriting explicit non-empty env vars, and
-    propagates FREEFALL_PROVIDER, FREEFALL_DECIDER, FREEFALL_STT, and
-    FREEFALL_STT_LANGUAGE in memory (never on argv).
+    propagates FREEFALL_PROVIDER, FREEFALL_DECIDER, FREEFALL_STT,
+    FREEFALL_STT_LANGUAGE, and FREEFALL_PII_REDACTION* in memory (never on argv).
     """
     env = dict(os.environ if base_env is None else base_env)
     try:
@@ -486,6 +603,10 @@ def build_child_env(
             "max_width": DEFAULT_MAX_WIDTH,
             "stt": DEFAULT_STT,
             "stt_language": DEFAULT_STT_LANGUAGE,
+            "pii_redaction": DEFAULT_PII_REDACTION,
+            "pii_redaction_model": DEFAULT_PII_MODEL,
+            "pii_redaction_threshold": DEFAULT_PII_THRESHOLD,
+            "pii_redaction_padding": DEFAULT_PII_PADDING,
         }
     if provider is not None:
         env["FREEFALL_PROVIDER"] = provider
@@ -507,6 +628,22 @@ def build_child_env(
         eff_lang = env.get("FREEFALL_STT_LANGUAGE") or str(cfg.get("stt_language") or "")
         if eff_lang.strip():
             env["FREEFALL_STT_LANGUAGE"] = eff_lang.strip()
+    if pii_redaction is not None:
+        env["FREEFALL_PII_REDACTION"] = normalize_pii_redaction(pii_redaction)
+    elif not env.get("FREEFALL_PII_REDACTION", "").strip():
+        env["FREEFALL_PII_REDACTION"] = normalize_pii_redaction(cfg.get("pii_redaction"))
+    if pii_redaction_model is not None:
+        env["FREEFALL_PII_REDACTION_MODEL"] = pii_redaction_model.strip() or DEFAULT_PII_MODEL
+    elif not env.get("FREEFALL_PII_REDACTION_MODEL", "").strip():
+        env["FREEFALL_PII_REDACTION_MODEL"] = str(cfg.get("pii_redaction_model") or DEFAULT_PII_MODEL).strip()
+    if pii_redaction_threshold is not None:
+        env["FREEFALL_PII_REDACTION_THRESHOLD"] = f"{clamp_pii_threshold(pii_redaction_threshold):.2f}"
+    elif not env.get("FREEFALL_PII_REDACTION_THRESHOLD", "").strip():
+        env["FREEFALL_PII_REDACTION_THRESHOLD"] = f"{clamp_pii_threshold(cfg.get('pii_redaction_threshold')):.2f}"
+    if pii_redaction_padding is not None:
+        env["FREEFALL_PII_REDACTION_PADDING"] = str(clamp_pii_padding(pii_redaction_padding))
+    elif not env.get("FREEFALL_PII_REDACTION_PADDING", "").strip():
+        env["FREEFALL_PII_REDACTION_PADDING"] = str(clamp_pii_padding(cfg.get("pii_redaction_padding")))
     return env
 
 

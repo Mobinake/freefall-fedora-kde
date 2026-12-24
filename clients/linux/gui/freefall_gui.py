@@ -74,6 +74,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -597,8 +598,17 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Freefall Settings")
         self.setWindowIcon(icons.app_icon(64))
         self.setModal(True)
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(440)
         self._saved_config: dict[str, Any] | None = None
+        self._pii_padding = config_store.clamp_pii_padding(
+            cfg.get("pii_redaction_padding", config_store.DEFAULT_PII_PADDING)
+        )
+        self._pii_proc: QProcess | None = None
+        self._pii_stdout_buf = ""
+        self._pii_stderr_lines: list[str] = []
+        self._pii_last_error = ""
+        self._pii_action = ""
+        self._pii_closing = False
 
         self.setStyleSheet(
             """
@@ -618,7 +628,7 @@ class SettingsDialog(QDialog):
                 color: #FF5577;
                 font-size: 11px;
             }
-            QComboBox, QLineEdit, QSpinBox {
+            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
                 background-color: #15171C;
                 color: #F3F4F7;
                 border: 1px solid rgba(255, 255, 255, 34);
@@ -626,7 +636,7 @@ class SettingsDialog(QDialog):
                 padding: 7px 10px;
                 font-size: 12px;
             }
-            QComboBox:focus, QLineEdit:focus, QSpinBox:focus {
+            QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
                 border: 1px solid rgba(255, 114, 70, 180);
             }
             QComboBox QAbstractItemView {
@@ -783,6 +793,72 @@ class SettingsDialog(QDialog):
         width_row.addWidget(self.max_width_spin)
         root.addLayout(width_row)
 
+        # Local PII redaction
+        pii_divider = QFrame()
+        pii_divider.setFixedHeight(1)
+        pii_divider.setStyleSheet("background-color: rgba(255, 255, 255, 22); border: none;")
+        root.addWidget(pii_divider)
+
+        pii_lbl = QLabel("Local PII Redaction")
+        pii_lbl.setStyleSheet("font-weight: 600;")
+        root.addWidget(pii_lbl)
+
+        self.pii_checkbox = QCheckBox(
+            "Redact sensitive info (PII) locally before sending screenshots"
+        )
+        self.pii_checkbox.setStyleSheet("color: #F3F4F7; font-size: 12px; spacing: 6px;")
+        self.pii_checkbox.setChecked(
+            config_store.normalize_pii_redaction(cfg.get("pii_redaction")) == "on"
+        )
+        root.addWidget(self.pii_checkbox)
+
+        self.pii_model_box = QComboBox()
+        self.pii_model_box.setEditable(True)
+        for spec, label, _filename, _size in config_store.PII_MODEL_CHOICES:
+            self.pii_model_box.addItem(f"{spec} — {label}", spec)
+        cur_pii_model = str(cfg.get("pii_redaction_model", config_store.DEFAULT_PII_MODEL)).strip()
+        pii_idx = self.pii_model_box.findData(cur_pii_model)
+        if pii_idx >= 0:
+            self.pii_model_box.setCurrentIndex(pii_idx)
+        else:
+            self.pii_model_box.setCurrentText(cur_pii_model or config_store.DEFAULT_PII_MODEL)
+        self.pii_model_box.currentTextChanged.connect(lambda _text: self._refresh_pii_status())
+        root.addWidget(self.pii_model_box)
+
+        pii_ctrl_row = QHBoxLayout()
+        pii_ctrl_row.setSpacing(8)
+        thr_lbl = QLabel("Confidence")
+        thr_lbl.setObjectName("muted")
+        self.pii_threshold_spin = QDoubleSpinBox()
+        self.pii_threshold_spin.setRange(0.10, 0.90)
+        self.pii_threshold_spin.setSingleStep(0.05)
+        self.pii_threshold_spin.setDecimals(2)
+        self.pii_threshold_spin.setValue(
+            min(0.90, max(0.10, config_store.clamp_pii_threshold(cfg.get("pii_redaction_threshold"))))
+        )
+        self.pii_threshold_spin.setFixedWidth(84)
+        self.pii_status_label = QLabel("")
+        self.pii_status_label.setObjectName("muted")
+        self.pii_status_label.setWordWrap(True)
+        self.pii_model_btn = QPushButton("Download Model")
+        self.pii_model_btn.setObjectName("secondary")
+        self.pii_model_btn.clicked.connect(self._on_pii_model_action)
+        pii_ctrl_row.addWidget(thr_lbl)
+        pii_ctrl_row.addWidget(self.pii_threshold_spin)
+        pii_ctrl_row.addWidget(self.pii_status_label, 1)
+        pii_ctrl_row.addWidget(self.pii_model_btn)
+        root.addLayout(pii_ctrl_row)
+
+        self.pii_license_label = QLabel(
+            "Model: screenpipe/pii-image-redactor (CC BY-NC 4.0, non-commercial; "
+            "downloaded on demand, runs locally)."
+        )
+        self.pii_license_label.setObjectName("muted")
+        self.pii_license_label.setWordWrap(True)
+        root.addWidget(self.pii_license_label)
+
+        self._refresh_pii_status()
+
         self.error_label = QLabel("")
         self.error_label.setObjectName("errorLabel")
         self.error_label.setWordWrap(True)
@@ -810,12 +886,168 @@ class SettingsDialog(QDialog):
         if checked:
             self.key_input.clear()
 
+    def _selected_pii_model(self) -> str:
+        text = self.pii_model_box.currentText().strip()
+        idx = self.pii_model_box.findText(text)
+        if idx >= 0:
+            data = self.pii_model_box.itemData(idx)
+            if isinstance(data, str) and data.strip():
+                return data.strip()
+        return text or config_store.DEFAULT_PII_MODEL
+
+    @staticmethod
+    def _is_catalog_pii_model(spec: str) -> bool:
+        return any(spec == item_spec for item_spec, _, _, _ in config_store.PII_MODEL_CHOICES)
+
+    def _refresh_pii_status(self) -> None:
+        if self._pii_proc is not None:
+            return
+        spec = self._selected_pii_model()
+        is_catalog = self._is_catalog_pii_model(spec)
+        installed = config_store.pii_model_installed(spec)
+        if is_catalog:
+            self.pii_model_btn.setEnabled(True)
+            if installed:
+                self.pii_status_label.setText("Installed")
+                self.pii_model_btn.setText("Remove Model")
+            else:
+                self.pii_status_label.setText("Not downloaded")
+                self.pii_model_btn.setText("Download Model")
+        else:
+            self.pii_model_btn.setEnabled(False)
+            self.pii_model_btn.setText("Custom path")
+            self.pii_status_label.setText("Local file ready" if installed else "Local file missing")
+
+    def _on_pii_model_action(self) -> None:
+        if self._pii_proc is not None:
+            return
+        spec = self._selected_pii_model()
+        if not self._is_catalog_pii_model(spec):
+            self._refresh_pii_status()
+            return
+        backend = _find_freefall_backend()
+        if backend is None or not backend[2]:
+            self.pii_status_label.setText("AppImage required to manage models")
+            return
+        program = backend[0]
+        action = "remove" if config_store.pii_model_installed(spec) else "install"
+        self._pii_action = action
+        self._pii_stdout_buf = ""
+        self._pii_stderr_lines = []
+        self._pii_last_error = ""
+        self.pii_model_btn.setEnabled(False)
+        self.pii_model_box.setEnabled(False)
+        self.pii_status_label.setText("Downloading 0%" if action == "install" else "Removing...")
+
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        proc.readyReadStandardOutput.connect(self._on_pii_stdout_ready)
+        proc.readyReadStandardError.connect(self._on_pii_stderr_ready)
+        proc.errorOccurred.connect(self._on_pii_process_error)
+        proc.finished.connect(self._on_pii_process_finished)
+        self._pii_proc = proc
+        proc.start(program, ["pii-model", action, spec])
+
+    def _handle_pii_output_line(self, line: str) -> None:
+        s = line.strip()
+        if not s:
+            return
+        if s == "needs-runtime":
+            self.pii_status_label.setText("ONNX runtime missing — rebuild AppImage")
+        elif s.startswith("progress "):
+            raw = s[len("progress "):].strip()
+            try:
+                pct = max(0, min(100, int(round(float(raw) * 100))))
+                self.pii_status_label.setText(f"Downloading {pct}%")
+            except ValueError:
+                pass
+        elif s == "ready":
+            self.pii_status_label.setText("Installed")
+            self.pii_model_btn.setText("Remove Model")
+        elif s == "missing":
+            self.pii_status_label.setText("Not downloaded")
+            self.pii_model_btn.setText("Download Model")
+        elif s.startswith("error "):
+            self._pii_last_error = s[len("error "):].strip()
+            self.pii_status_label.setText(f"Error: {self._pii_last_error}")
+
+    def _on_pii_stdout_ready(self) -> None:
+        if self._pii_proc is None:
+            return
+        chunk = bytes(self._pii_proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self._pii_stdout_buf += chunk
+        while "\n" in self._pii_stdout_buf:
+            line, self._pii_stdout_buf = self._pii_stdout_buf.split("\n", 1)
+            self._handle_pii_output_line(line)
+
+    def _on_pii_stderr_ready(self) -> None:
+        if self._pii_proc is None:
+            return
+        chunk = bytes(self._pii_proc.readAllStandardError()).decode("utf-8", errors="replace")
+        for line in chunk.splitlines():
+            s = line.strip()
+            if s:
+                self._pii_stderr_lines.append(s)
+
+    def _on_pii_process_error(self, error: QProcess.ProcessError) -> None:
+        if self._pii_closing:
+            return
+        if error == QProcess.ProcessError.FailedToStart:
+            self._pii_last_error = "failed to launch pii-model command"
+            self.pii_status_label.setText(f"Error: {self._pii_last_error}")
+            self._cleanup_pii_proc()
+
+    def _on_pii_process_finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
+        if self._pii_stdout_buf.strip():
+            self._handle_pii_output_line(self._pii_stdout_buf)
+            self._pii_stdout_buf = ""
+        last_err = self._pii_last_error or (self._pii_stderr_lines[-1] if self._pii_stderr_lines else "")
+        self._cleanup_pii_proc()
+        if self._pii_closing:
+            return
+        if exit_code != 0:
+            msg = last_err or f"exit code {exit_code}"
+            self.pii_status_label.setText(f"Error: {msg}")
+        else:
+            self._refresh_pii_status()
+
+    def _cleanup_pii_proc(self) -> None:
+        proc = self._pii_proc
+        self._pii_proc = None
+        if proc is not None:
+            proc.deleteLater()
+        self.pii_model_box.setEnabled(True)
+        self.pii_model_btn.setEnabled(self._is_catalog_pii_model(self._selected_pii_model()))
+
+    def _stop_pii_process(self) -> None:
+        self._pii_closing = True
+        proc = self._pii_proc
+        if proc is None:
+            return
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.terminate()
+            if not proc.waitForFinished(300):
+                proc.kill()
+                proc.waitForFinished(200)
+        self._cleanup_pii_proc()
+
+    def done(self, result: int) -> None:
+        self._stop_pii_process()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_pii_process()
+        super().closeEvent(event)
+
     def _on_save(self) -> None:
         provider = self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER
         decider = self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER
         stt = self.stt_box.currentText().strip() or "off"
         stt_language = str(self.stt_lang_box.currentData() or "").strip()
         max_width = int(self.max_width_spin.value())
+        pii_redaction = "on" if self.pii_checkbox.isChecked() else "off"
+        pii_model = self._selected_pii_model()
+        pii_threshold = round(float(self.pii_threshold_spin.value()), 2)
         new_key = self.key_input.text().strip()
         try:
             config_store.write_config(
@@ -824,6 +1056,10 @@ class SettingsDialog(QDialog):
                 max_width,
                 stt=stt,
                 stt_language=stt_language,
+                pii_redaction=pii_redaction,
+                pii_redaction_model=pii_model,
+                pii_redaction_threshold=pii_threshold,
+                pii_redaction_padding=self._pii_padding,
             )
             if self.remove_key_cb.isChecked():
                 config_store.write_secrets({"OPENROUTER_API_KEY": None})
@@ -839,6 +1075,10 @@ class SettingsDialog(QDialog):
             "max_width": max_width,
             "stt": stt,
             "stt_language": stt_language,
+            "pii_redaction": pii_redaction,
+            "pii_redaction_model": pii_model,
+            "pii_redaction_threshold": pii_threshold,
+            "pii_redaction_padding": self._pii_padding,
         }
         self.accept()
 
@@ -930,6 +1170,10 @@ class FreefallWindow(QWidget):
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
+                "pii_redaction": config_store.DEFAULT_PII_REDACTION,
+                "pii_redaction_model": config_store.DEFAULT_PII_MODEL,
+                "pii_redaction_threshold": config_store.DEFAULT_PII_THRESHOLD,
+                "pii_redaction_padding": config_store.DEFAULT_PII_PADDING,
             }
 
     def _is_private(self) -> bool:
@@ -975,6 +1219,19 @@ class FreefallWindow(QWidget):
         text_col.addWidget(self.status_label)
         text_col.addWidget(self.subtitle_label)
         pill_row.addLayout(text_col, 1)
+
+        self.pii_pill_badge = QLabel()
+        self.pii_pill_badge.setFixedSize(20, 20)
+        self.pii_pill_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pii_pill_badge.setPixmap(icons.ui_pixmap("shield", icons.LANDED, 13))
+        self.pii_pill_badge.setToolTip("PII Shield ON — local screenshot redaction active")
+        self.pii_pill_badge.setStyleSheet(
+            "background-color: rgba(56, 201, 139, 36);"
+            "border: 1px solid rgba(56, 201, 139, 130);"
+            "border-radius: 10px;"
+        )
+        self.pii_pill_badge.setVisible(False)
+        pill_row.addWidget(self.pii_pill_badge)
 
         self.pill_stop_btn = IconButton(
             "stop",
@@ -1328,6 +1585,24 @@ class FreefallWindow(QWidget):
         self.doctor_btn.clicked.connect(self.run_doctor)
         footer.addWidget(self.doctor_btn)
 
+        self.pii_popover_badge = QLabel("PII Shield")
+        self.pii_popover_badge.setToolTip(
+            "PII Shield ON — screenshots are redacted locally before leaving your device."
+        )
+        self.pii_popover_badge.setStyleSheet(
+            "QLabel {"
+            "  background-color: rgba(56, 201, 139, 36);"
+            "  color: #38C98B;"
+            "  border: 1px solid rgba(56, 201, 139, 130);"
+            "  border-radius: 7px;"
+            "  padding: 3px 6px;"
+            "  font-size: 9.5px;"
+            "  font-weight: 600;"
+            "}"
+        )
+        self.pii_popover_badge.setVisible(False)
+        footer.addWidget(self.pii_popover_badge)
+
         self.model_chip = QPushButton("")
         self.model_chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.model_chip.setToolTip("Click to change model & API key")
@@ -1453,6 +1728,18 @@ class FreefallWindow(QWidget):
     def _active_stt_language(self) -> str:
         return str(self._cfg.get("stt_language", config_store.DEFAULT_STT_LANGUAGE)).strip()
 
+    def _active_pii_redaction(self) -> str:
+        return config_store.normalize_pii_redaction(self._cfg.get("pii_redaction"))
+
+    def _active_pii_model(self) -> str:
+        return str(self._cfg.get("pii_redaction_model", config_store.DEFAULT_PII_MODEL)).strip() or config_store.DEFAULT_PII_MODEL
+
+    def _active_pii_threshold(self) -> float:
+        return config_store.clamp_pii_threshold(self._cfg.get("pii_redaction_threshold"))
+
+    def _active_pii_padding(self) -> int:
+        return config_store.clamp_pii_padding(self._cfg.get("pii_redaction_padding"))
+
     def _refresh_key_banner(self) -> None:
         if self._fake_mode:
             self.key_banner.setVisible(False)
@@ -1480,6 +1767,9 @@ class FreefallWindow(QWidget):
         metrics = self.subtitle_label.fontMetrics()
         self.subtitle_label.setText(metrics.elidedText(subtitle, Qt.TextElideMode.ElideRight, 150))
         self.drop_badge.set_state(self._state, private=private)
+        pii_on = self._active_pii_redaction() == "on"
+        self.pii_pill_badge.setVisible(pii_on)
+        self.pii_popover_badge.setVisible(pii_on)
 
         self.pill_stop_btn.setVisible(self._running)
         if self._running:
@@ -1993,6 +2283,10 @@ class FreefallWindow(QWidget):
             decider=self._active_decider(),
             stt=self._active_stt(),
             stt_language=self._active_stt_language(),
+            pii_redaction=self._active_pii_redaction(),
+            pii_redaction_model=self._active_pii_model(),
+            pii_redaction_threshold=self._active_pii_threshold(),
+            pii_redaction_padding=self._active_pii_padding(),
         )
 
         self._clear_timeline()
@@ -2029,6 +2323,10 @@ class FreefallWindow(QWidget):
             decider=self._active_decider(),
             stt=self._active_stt(),
             stt_language=self._active_stt_language(),
+            pii_redaction=self._active_pii_redaction(),
+            pii_redaction_model=self._active_pii_model(),
+            pii_redaction_threshold=self._active_pii_threshold(),
+            pii_redaction_padding=self._active_pii_padding(),
         )
         self._clear_timeline()
         self.answer_card.setVisible(False)
