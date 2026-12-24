@@ -37,7 +37,7 @@ class TtsHelpersTests(unittest.TestCase):
     def test_clean_host_env_strips_appimage_python_vars(self) -> None:
         dirty = {
             "PATH": "/usr/bin",
-            "HOME": "/home/user",
+            "HOME": "/tmp/test-home",
             "PYTHONHOME": "/tmp/appimage",
             "PYTHONPATH": "/tmp/appimage/lib",
             "LD_LIBRARY_PATH": "/tmp/appimage/usr/lib",
@@ -45,7 +45,7 @@ class TtsHelpersTests(unittest.TestCase):
         }
         cleaned = tts_engine._clean_host_env(dirty)
         self.assertEqual(cleaned["PATH"], "/usr/bin")
-        self.assertEqual(cleaned["HOME"], "/home/user")
+        self.assertEqual(cleaned["HOME"], "/tmp/test-home")
         for key in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "PYTHONNOUSERSITE"):
             self.assertNotIn(key, cleaned)
 
