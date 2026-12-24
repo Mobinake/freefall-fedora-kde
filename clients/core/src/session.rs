@@ -87,6 +87,20 @@ fn another_freefall(error: String) -> String {
     }
 }
 
+/// Classify an `open` target as URL vs app for `observed` protocol fields.
+fn is_open_url(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+fn open_observed(requested: &str, opened: String) -> Value {
+    if is_open_url(requested) || is_open_url(&opened) {
+        json!({ "via": "open", "open": "url", "opened": opened })
+    } else {
+        json!({ "via": "open", "open": "app", "opened_app": &opened, "opened": opened })
+    }
+}
+
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
@@ -1101,7 +1115,7 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: this client cannot open apps or folders yet".into());
         }
         match self.b.input.open_target(name)? {
-            Some(opened) => Ok(json!({ "via": "open", "opened": opened })),
+            Some(opened) => Ok(open_observed(name, opened)),
             None => Err("bad_command: this client cannot open apps or folders yet".into()),
         }
     }
@@ -1535,6 +1549,43 @@ mod tests {
     }
 
     #[test]
+    fn open_observed_classifies_apps_and_urls() {
+        assert_eq!(
+            open_observed("Brave", "Brave Web Browser".into()),
+            json!({
+                "via": "open",
+                "open": "app",
+                "opened_app": "Brave Web Browser",
+                "opened": "Brave Web Browser"
+            })
+        );
+        assert_eq!(
+            open_observed("https://example.com", "https://example.com".into()),
+            json!({
+                "via": "open",
+                "open": "url",
+                "opened": "https://example.com"
+            })
+        );
+        assert_eq!(
+            open_observed("renfe.es", "https://renfe.es".into()),
+            json!({
+                "via": "open",
+                "open": "url",
+                "opened": "https://renfe.es"
+            })
+        );
+        assert_eq!(
+            open_observed("mailto:user@example.com", "mailto:user@example.com".into()),
+            json!({
+                "via": "open",
+                "open": "url",
+                "opened": "mailto:user@example.com"
+            })
+        );
+    }
+
+    #[test]
     fn open_capability_and_command_respect_private_mode_and_dry_run() {
         use crate::backend::Input;
         use crate::fakes;
@@ -1605,8 +1656,38 @@ mod tests {
                 confirmed: None,
             })
             .unwrap();
-        assert_eq!(res["opened"], json!("opened:Telegram"));
+        assert_eq!(
+            res,
+            json!({
+                "via": "open",
+                "open": "app",
+                "opened_app": "opened:Telegram",
+                "opened": "opened:Telegram"
+            })
+        );
         assert_eq!(log.borrow().as_slice(), &["Telegram".to_string()]);
+
+        let res_url = c
+            .run(&WireCommand {
+                cmd_id: "c1b".into(),
+                line: r#"open "https://example.com""#.into(),
+                seq: Some(1),
+                frame_seq: Some(1),
+                mode: Some(Mode::Drive),
+                target: None,
+                element: None,
+                confirmed: None,
+            })
+            .unwrap();
+        assert_eq!(
+            res_url,
+            json!({
+                "via": "open",
+                "open": "url",
+                "opened": "opened:https://example.com"
+            })
+        );
+        assert!(res_url.get("opened_app").is_none());
 
         // Dry-run plans open without calling launcher.
         let log_dry = Rc::new(RefCell::new(Vec::new()));

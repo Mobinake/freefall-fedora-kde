@@ -123,6 +123,18 @@ BACKGROUND_OPENED = (
     "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
     "again to bring it forward; carry on with the task, or write done if opening it was the task."
 )
+# Told after `open` succeeded in Drive mode so a slow launch is not re-dispatched.
+DRIVE_OPENED = (
+    "{line} ran (launch dispatched). The app or URL may take a moment to appear or come to the front. "
+    "Do not call open again for the same target; wait briefly or continue once it is visible, or write "
+    "done if opening it was the task."
+)
+OPEN_GUARD_TURNS = 2
+
+
+def _norm_open_target(text: str) -> str:
+    """Normalize an `open` target for duplicate-launch detection."""
+    return " ".join(text.strip().casefold().split())
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -756,6 +768,11 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._last_open_target: str | None = None
+        self._last_open_turn: int | None = None
+        self._turn_opened: set[str] = set()
+        self._open_blocked: list[str] = []
+        self._open_blocked_turns = 0
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -795,12 +812,32 @@ class Brain:
         self._steer_event: asyncio.Event = asyncio.Event()
         self._effective_max_turns: int = self.cfg.max_turns
 
+    def _reset_open_guard(self) -> None:
+        self._last_open_target = None
+        self._last_open_turn = None
+        self._turn_opened.clear()
+        self._open_blocked_turns = 0
+
+    def _is_duplicate_open(self, cmd: Command) -> bool:
+        if cmd.verb != "open":
+            return False
+        norm = _norm_open_target(cmd.args["text"])
+        if norm in self._turn_opened:
+            return True
+        return (
+            self._last_open_target == norm
+            and self._last_open_turn is not None
+            and self._turn_no - self._last_open_turn <= OPEN_GUARD_TURNS
+            and self._app_check() is None
+        )
+
     def steer(self, text: str) -> str:
         """Accept a live user steering update mid-task without cancelling.
         Returns a short title (<= 64 chars) suitable for UI display."""
         clean = " ".join(str(text).split())
         if not clean:
             return ""
+        self._reset_open_guard()
         self._steer_updates.append(clean)
         self.transcript.append(clean)
         if self._effective_max_turns - self._turn_no <= STEER_TURN_THRESHOLD:
@@ -1671,6 +1708,27 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
+        if cmd.verb == "open" and not self.cfg.dry_run and self._is_duplicate_open(cmd):
+            self._turn_actions.append(cmd.as_written)
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "duplicate open"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["repeat_skipped"] = True
+            timing.extra["open_skipped"] = True
+            self._open_blocked.append(cmd.as_written)
+            self.confirmed.append(f"{cmd.as_written} (skipped: already launched)")
+            self.feedback.append(
+                f"{cmd.as_written} was skipped because it was already launched in turn {self._last_open_turn}. "
+                "Do not call open again for the same target; write done if opening it was the task, or take "
+                "a different action."
+            )
+            self.print(f"  SKIPPED {cmd.raw}: duplicate open")
+            self._log("open_skipped", line=cmd.raw, turn=self._turn_no, last_open_turn=self._last_open_turn)
+            self._finish_timing(timing)
+            return
         if (cmd.verb in MUTATING or cmd.verb in draw.ALL_DRAW_VERBS) and self._repeats(cmd):
             self._not_run(cmd)
             if cmd.verb in draw.ALL_DRAW_VERBS:
@@ -1900,6 +1958,11 @@ class Brain:
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
+            norm = _norm_open_target(cmd.args["text"])
+            self._last_open_target = norm
+            self._last_open_turn = self._turn_no
+            self._turn_opened.add(norm)
+            self._open_blocked_turns = 0
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
                 self._opened = None
@@ -1911,6 +1974,11 @@ class Brain:
                 # model opened the app again and again ("switch to safari"
                 # repeated for 23 s, public benchmark).
                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
+            elif not self.cfg.dry_run and not self.cfg.background:
+                self.feedback.append(DRIVE_OPENED.format(line=cmd.as_written))
+        elif cmd.verb in MUTATING and res.error is None:
+            # A non-open mutating action moved past the launch step; allow reopening later.
+            self._reset_open_guard()
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -2655,9 +2723,26 @@ class Brain:
         # own change). One done the verifier refused, then the same click
         # again without done, is a wizard's Next: progress, as on main.
         done = self._done_summary is not None
+        if self._open_blocked and len(self._open_blocked) == len(acts):
+            self._open_blocked_turns += 1
+            self._prev_actions = list(acts)
+            self._prev_done = done
+            if self._open_blocked_turns >= 2:
+                result.status = "stuck"
+                result.error = ("skipped repeated open: " + "; ".join(self._open_blocked))[:300]
+                result.stuck_reason = (
+                    "the same app or URL was already launched and open was retried without acting or finishing."
+                )
+                self._log("open_repeat_stuck", turn=self._turn_no, lines=list(self._open_blocked))
+                return True
+            return False
+        self._open_blocked_turns = 0
         drawn_only = all(a.split(" ", 1)[0] in draw.DRAW_VERBS | set(draw.DRAW_ALIASES) for a in acts)
+        open_only = all(a.split(" ", 1)[0] == "open" for a in acts)
         self._retyped = self._repeats_typing()
-        if acts == self._prev_actions and (not moved or (self._prev_done and done) or drawn_only or self._retyped):
+        if acts == self._prev_actions and (
+            not moved or (self._prev_done and done) or drawn_only or open_only or self._retyped
+        ):
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
@@ -3069,6 +3154,7 @@ class Brain:
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
         self._effective_max_turns = max(self._effective_max_turns, self.cfg.max_turns)
+        self._reset_open_guard()
         result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
@@ -3110,7 +3196,8 @@ class Brain:
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
-            self._turn_actions, self._repeat_blocked = [], []
+            self._turn_actions, self._repeat_blocked, self._open_blocked = [], [], []
+            self._turn_opened.clear()
             self._turn_typed = self._turn_submits = False
             self._turn_no = turn
             # Lines planned in an earlier turn that never ran (a stop, a

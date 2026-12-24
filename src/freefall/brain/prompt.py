@@ -138,6 +138,7 @@ OPEN_COMMAND_LINE = (
 )
 _LINUX_LAUNCHER_LINE = """- Press win (the Super key) to open the app search, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps."""
 _LINUX_OPEN_LINES = """- To open an app or a URL, write open "Name" or open "https://..." (open "Telegram", open "Brave", open "https://renfe.es"). Prefer open over pressing win to search apps.
+- After open succeeds, do not call open again for the same app or URL just launched; wait briefly for its window to appear or write done if opening it was the task.
 - Prefer keyboard shortcuts inside an app: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, ctrl+w closes a tab, ctrl+c/ctrl+v copy and paste, ctrl+z undoes, alt+tab switches apps. Batch confident short actions in one turn to move fast."""
 LINUX_OPEN_COMMAND_LINE = (
     'open "https://example.com"  (open a URL directly in the default browser)\n'
