@@ -378,6 +378,8 @@ class Session:
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
         self.planning = None  # the Brain of the running task, for draw.event feedback
+        self._active_brain = None  # active Brain instance while self.job is running (for input.steer)
+        self.transcript: list[str] = []  # live user transcript/steering history for this session
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
         self.guard_refresh = None
         self.guard_stopped = False
@@ -795,6 +797,11 @@ class Session:
                 early, self.early = self.early, None
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
+            case "input.steer":
+                spoken = d.get("spoken", False)
+                if not isinstance(spoken, bool):
+                    raise ValueError("invalid spoken flag")
+                await self.steer(d["text"], spoken=spoken)
             case "input.text.append":
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):
@@ -802,12 +809,17 @@ class Session:
                 spoken = d.get("spoken", False)
                 if not isinstance(spoken, bool) or (spoken and replay):
                     raise ValueError("invalid spoken flag")
+                steer = d.get("steer", False)
+                if not isinstance(steer, bool) or (steer and replay):
+                    raise ValueError("invalid steer flag")
                 required = d.get("routine_only", False)
                 if not isinstance(required, bool) or (
-                    required and (replay or spoken or not routines.match(self.routines, d["text"], exact=True))
+                    required and (replay or spoken or steer or not routines.match(self.routines, d["text"], exact=True))
                 ):
                     raise ValueError("unknown routine")
-                if spoken:
+                if steer:
+                    await self.steer(d["text"], spoken=spoken)
+                elif spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
@@ -1000,6 +1012,13 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sync_held(sink.held, self.state.get("held", []))
         guide = self.mode == "guide"
+        live_drive = self.mode == "drive" and not self.local and (self.live is not None or "open" in self.capabilities)
+        max_turns = cfg.turns_for(self.mode)
+        if cfg.max_turns == 0 and live_drive:
+            max_turns = max(max_turns, 24)
+        max_seconds = cfg.max_seconds
+        if max_seconds > 0 and live_drive:
+            max_seconds = max(max_seconds, 300.0)
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -1017,8 +1036,8 @@ class Session:
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
-                max_turns=cfg.turns_for(self.mode),
-                max_seconds=cfg.max_seconds,
+                max_turns=max_turns,
+                max_seconds=max_seconds,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
@@ -1027,6 +1046,7 @@ class Session:
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
+                can_open="open" in self.capabilities and not self.local,
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Drawing is a client feature: only a client that says it
@@ -1080,6 +1100,35 @@ class Session:
         _ = self.history  # expire first
         self._history.append((self.clock.now(), self.mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
         del self._history[:-TASK_HISTORY]
+
+    async def steer(self, text: str, *, spoken: bool = False):
+        """Steer the active task mid-flight without cancelling it, stop on stop
+        words, or seamlessly start a new task when idle."""
+        if not isinstance(text, str):
+            raise ValueError("invalid steer text")
+        cleaned = clean_transcript(text) if spoken else text.strip()
+        if not cleaned:
+            return None
+        if is_stop(cleaned):
+            await self.stop()
+            return None
+        if self.job is not None and not self.job.done():
+            if self._active_brain is not None:
+                title = self._active_brain.steer(cleaned)
+                self.transcript.append(cleaned)
+                await self.emit("task.steered", text=cleaned, title=title)
+                return {"text": cleaned, "title": title}
+            # why: an instant command or final plan() teardown has no active Brain;
+            # let it finish briefly instead of failing with "busy, stop the active task first".
+            pending = self.job
+            with suppress(BaseException):
+                async with asyncio.timeout(2.0):
+                    await asyncio.shield(pending)
+        if self.guard_tripped():
+            return None
+        if spoken:
+            return await self.heard(cleaned)
+        return await self.start(cleaned, user=True)
 
     def turn_busy(self):
         """True while a planner task or a Live `act` owns the single turn."""
@@ -1151,6 +1200,9 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
+        # why: expose active Brain synchronously before task starts so immediate
+        # input.steer arriving right after task.updated(active) never hits a busy race.
+        self._active_brain = b
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
@@ -1237,9 +1289,11 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            plan_timeout = getattr(getattr(b, "cfg", None), "max_seconds", self.cfg.max_seconds)
+            async with asyncio.timeout(plan_timeout):
                 await self.fresh(allow_held=True)
                 self.planning = b
+                self._active_brain = b
                 try:
                     if routine is None:
                         result = await b.run(t.title)
@@ -1251,6 +1305,7 @@ class Session:
                             hint = routines.handoff(b, routine)
                             replayed, b = b, self.brain(planning=True)
                             self.planning = b
+                            self._active_brain = b
                             # What the routine sent still counts: the planner
                             # asks before sending again (public #95).
                             b.carry_sends(replayed)
@@ -1259,6 +1314,7 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+                    self._active_brain = None
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -1306,6 +1362,11 @@ class Session:
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
+        finally:
+            if self._active_brain is b:
+                self._active_brain = None
+            if self.planning is b:
+                self.planning = None
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)

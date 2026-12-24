@@ -261,6 +261,8 @@ class BrainConfig:
     draw_visible: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
+    # Client explicitly advertised capability `open` (e.g. Linux native launcher).
+    can_open: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -390,6 +392,19 @@ SEND_TASK = re.compile(
     r"senden|schick|schicke|schreib|schreibe|antworte|nachricht)\b",
     re.IGNORECASE,
 )
+# Pure open/launch/switch requests naming a chat or mail app with no message/send action.
+OPEN_ONLY_CHAT_TASK = re.compile(
+    r"^\s*(?:please\s+|por\s+favor\s+)?(?:open|launch|start|switch\s+to|focus|bring\s+up|"
+    r"abr[ieí]|abrir|abre|ábreme|abreme|lanz[ae]|inici[ae]|cambiar?\s+a|"
+    r"ouvre|ouvrir|öffne|öffnen)\s+(?:the\s+|el\s+|la\s+|app\s+|aplicaci[oó]n\s+)?"
+    r"(?:telegram|whatsapp|slack|imessage|discord|signal|teams|mail|outlook|thunderbird)"
+    r"(?:\s+desktop|\s+app)?\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+MAX_STEER_TURNS = 40
+STEER_TURN_STEP = 6
+STEER_TURN_THRESHOLD = 4
+STEER_TITLE_MAX = 64
 SEND_TARGET = re.compile(r"\b(send|submit|post|reply|envoyer|enviar|senden|invia)\b", re.IGNORECASE)
 SEARCH_FIELD = re.compile(r"search|find|filter|look ?up|recherche|buscar|suche", re.IGNORECASE)
 # A field for writing a message: Return there may send it, in any app.
@@ -456,6 +471,48 @@ QUESTION_TASK = re.compile(
     r"(?:what|what's|whats|which|who|whose|where|why|how|when|is|are|does|do|did|explain|describe|tell me|identify)\b",
     re.IGNORECASE,
 )
+_BENIGN_CONV_MODIFIER = (
+    r"(?:por\s+favor|please|brevemente|briefly|en\s+español|in\s+spanish|in\s+english|"
+    r"con\s+voz|en\s+voz\s+alta|sin\s+hacer\s+(?:clic|click|nada)(?:\s+en\s+nada)?|"
+    r"without\s+clicking(?:\s+anything)?)"
+)
+_PURE_GREETING_TASK = re.compile(
+    r"^(?:hola|buenas|buen(?:os)?\s+d[ií]as|buenas\s+(?:tardes|noches)|hey|hi|hello)"
+    r"(?:[\s,]+freefall)?[!?.¿¡\s]*$",
+    re.IGNORECASE,
+)
+_PURE_CONVERSATIONAL_REQUEST = re.compile(
+    r"^(?:[¿¡\s]*(?:hola|hey|hi|hello|por\s+favor|please|freefall)[\s,¿¡]*)*[¿¡\s]*"
+    r"(?:h[aá]blame|habla\s+conmigo|salud[aá]me|sal[uú]dame|resp[oó]ndeme|"
+    r"cont[eé]stame|talk\s+to\s+me|speak\s+to\s+me|reply\s+to\s+me|answer\s+me|"
+    r"greet\s+me|say\s+(?:hi|hello)(?:\s+to\s+me)?|c[oó]mo\s+est[aá]s|how\s+are\s+you|"
+    r"qu[eé]\s+tal)"
+    rf"(?:[\s,]+{_BENIGN_CONV_MODIFIER})*[!?.¿¡\s]*$",
+    re.IGNORECASE,
+)
+_PURE_OBSERVATION_QUESTION = re.compile(
+    r"^(?:[¿¡\s]*(?:hola|hey|hi|hello|dime|dec[ií]me|tell\s+me|freefall)[\s,¿¡]*)*[¿¡\s]*"
+    r"(?:qu[eé]\s+(?:ves|hay|aparece|est[aá]s\s+viendo)(?:\s+en\s+(?:la|mi)\s+pantalla)?|"
+    r"what(?:'s|\s+is|\s+do\s+you\s+see)\s+on\s+(?:my|the)\s+screen|"
+    r"qu[eé]\s+hora\s+es|what\s+time\s+is\s+it|qui[eé]n\s+eres|who\s+are\s+you|"
+    r"qu[eé]\s+puedes\s+hacer|what\s+can\s+you\s+do)"
+    rf"(?:[\s,]+{_BENIGN_CONV_MODIFIER})*[!?.¿¡\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_conversational_task(task: str) -> bool:
+    """True only when the full task matches a strictly anchored pure conversational allowlist."""
+    normalized = re.sub(r"\s+", " ", (task or "").strip())
+    if not normalized:
+        return False
+    return bool(
+        _PURE_GREETING_TASK.fullmatch(normalized)
+        or _PURE_CONVERSATIONAL_REQUEST.fullmatch(normalized)
+        or _PURE_OBSERVATION_QUESTION.fullmatch(normalized)
+    )
+
+
 RETURN_KEYS = frozenset({"return", "enter"})
 
 
@@ -733,6 +790,27 @@ class Brain:
         self._draw_refused = False  # a done after only drawings was refused in this run
         self._ran_action = False  # an action (click, type, press, ...) ran in this run
         self._drew = False  # a drawing (box, circle, ...) ran in this run
+        # Live mid-flight user steering updates (S2).
+        self._steer_updates: list[str] = []
+        self._steer_event: asyncio.Event = asyncio.Event()
+        self._effective_max_turns: int = self.cfg.max_turns
+
+    def steer(self, text: str) -> str:
+        """Accept a live user steering update mid-task without cancelling.
+        Returns a short title (<= 64 chars) suitable for UI display."""
+        clean = " ".join(str(text).split())
+        if not clean:
+            return ""
+        self._steer_updates.append(clean)
+        self.transcript.append(clean)
+        if self._effective_max_turns - self._turn_no <= STEER_TURN_THRESHOLD:
+            self._effective_max_turns = min(MAX_STEER_TURNS, self._effective_max_turns + STEER_TURN_STEP)
+        self._steer_event.set()
+        self._log("steer", turn=self._turn_no, text=clean)
+        if len(clean) <= STEER_TITLE_MAX:
+            return clean
+        cut = clean[: STEER_TITLE_MAX - 1].rsplit(" ", 1)[0]
+        return (cut if len(cut) >= STEER_TITLE_MAX // 2 else clean[: STEER_TITLE_MAX - 1]) + "…"
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -942,7 +1020,7 @@ class Brain:
                     self._finish_timing(timing)
                     return
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+                can_open = self.cfg.can_open or (self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos")
                 how = (
                     'To launch or switch to an app write open "App Name".'
                     if can_open
@@ -2076,13 +2154,18 @@ class Brain:
                 f"Use image {len(frames)} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
+        steer_updates = list(self._steer_updates)
+        consumed_steers = len(steer_updates)
+        # Clear before the model call so any steer arriving mid-turn wakes waits immediately.
+        if consumed_steers == len(self._steer_updates):
+            self._steer_event.clear()
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
             task=self.task,
             frame=frame,
             turn=turn,
-            max_turns=self.cfg.max_turns,
+            max_turns=self._effective_max_turns,
             held=self.executor.held.describe(),
             confirmed=self.confirmed,
             feedback=self.feedback,
@@ -2097,6 +2180,7 @@ class Brain:
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+            steer_updates=steer_updates,
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
@@ -2114,6 +2198,7 @@ class Brain:
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
+            can_open=self.cfg.can_open,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
@@ -2359,11 +2444,16 @@ class Brain:
 
     def _chat_context(self) -> bool:
         """Return or a Send button here may send a message: the app is a chat
-        or mail app, or the task is about sending one."""
+        or mail app, or the task (or a live steer update) is about sending one."""
         apps = (self.notes_app(), self.frontmost_app(), self._opened)
         if any(isinstance(a, str) and CHAT_APPS.search(a) for a in apps):
             return True
-        return bool(SEND_TASK.search(getattr(self, "task", "") or ""))
+        if any(SEND_TASK.search(u) and not OPEN_ONLY_CHAT_TASK.match(u) for u in self._steer_updates):
+            return True
+        task = getattr(self, "task", "") or ""
+        if OPEN_ONLY_CHAT_TASK.match(task):
+            return False
+        return bool(SEND_TASK.search(task))
 
     def _return_send(self, cmd: Command, focused: list[dict]) -> tuple[str, list[dict]] | None:
         """For Return (or Enter, held or pressed, with or without modifiers,
@@ -2522,6 +2612,17 @@ class Brain:
             return False
         return not (self._spoke and QUESTION_TASK.search(task))
 
+    def _is_spoken_only_reply(self) -> bool:
+        """True when a conversational/question task completed solely with say/answer (+ optional done)."""
+        if not self._spoke or self._ran_action or self._drew or self._last_mutating_cmd is not None:
+            return False
+        if not (
+            self._turn_verbs <= {"say", "answer", "note", "task", "done"}
+            and ("say" in self._turn_verbs or "answer" in self._turn_verbs)
+        ):
+            return False
+        return _is_conversational_task(getattr(self, "task", "") or "")
+
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
@@ -2586,7 +2687,18 @@ class Brain:
         checked_seq = 0
         base = self.ring.newest()  # what the planner was shown
         while True:
-            await asyncio.sleep(0.1)
+            if self._steer_event.is_set():
+                self.print("live steer received: stopping current turn to re-plan")
+                self.interrupt("steer")
+                return
+            try:
+                async with asyncio.timeout(0.1):
+                    await self._steer_event.wait()
+                self.print("live steer received: stopping current turn to re-plan")
+                self.interrupt("steer")
+                return
+            except TimeoutError:
+                pass
             f = self.ring.newest()
             if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
                 continue
@@ -2680,9 +2792,31 @@ class Brain:
         when each frame was captured, that frame counts (ring.shows_after)."""
         no_change = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
-            changed = await self.ring.wait_change_after(
-                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+            if self._steer_event.is_set():
+                self._last_mutating_cmd = None
+                return False
+            wait_task = asyncio.create_task(
+                self.ring.wait_change_after(
+                    self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+                )
             )
+            steer_task = asyncio.create_task(self._steer_event.wait())
+            try:
+                done, pending = await asyncio.wait({wait_task, steer_task}, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if steer_task in done and self._steer_event.is_set():
+                    self._last_mutating_cmd = None
+                    return False
+                changed = wait_task.result() if wait_task in done else None
+            except BaseException:
+                for t in (wait_task, steer_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(wait_task, steer_task, return_exceptions=True)
+                raise
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
@@ -2934,11 +3068,12 @@ class Brain:
             )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
+        self._effective_max_turns = max(self._effective_max_turns, self.cfg.max_turns)
         result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
-        while turn < self.cfg.max_turns:
+        while turn < self._effective_max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
@@ -3092,7 +3227,7 @@ class Brain:
                 )
                 if self._after_repeat(changes0, result):
                     break
-                if turn < self.cfg.max_turns:
+                if turn < self._effective_max_turns:
                     self._done_summary = None
                     continue
                 result.status, result.summary = "unverified", summary
@@ -3112,7 +3247,7 @@ class Brain:
                     "progress: a field that keeps its text may now hold it twice. Check the field and fix it, "
                     "or say what is blocking you. Do not type the same text again."
                 )
-                if turn < self.cfg.max_turns:
+                if turn < self._effective_max_turns:
                     self._done_summary = None
                     continue
                 result.status, result.summary = "unverified", summary
@@ -3120,6 +3255,10 @@ class Brain:
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
+                if self._is_spoken_only_reply():
+                    self._log("done_check", ok=True, reason="spoken reply")
+                    result.status, result.summary = "done", summary
+                    break
                 acted = self._last_mutating_cmd is not None
                 if (self.cfg.verify_done or acted) and await self._settle():
                     # The done turn's own action changed nothing on screen
@@ -3133,7 +3272,7 @@ class Brain:
                     )
                     if self._after_repeat(changes0, result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if turn < self._effective_max_turns:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
@@ -3156,7 +3295,7 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and turn < self._effective_max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."

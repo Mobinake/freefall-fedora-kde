@@ -5,6 +5,7 @@ public enum EventType {
     // client -> brain
     public static let sessionCreate = "session.create"
     public static let inputTextAppend = "input.text.append"
+    public static let inputSteer = "input.steer"
     public static let inputAudioEnd = "input.audio.end"
     public static let commandResults = "computer.command.results"
     public static let inputNack = "computer.input.nack"
@@ -39,6 +40,7 @@ public enum EventType {
     public static let inkDraw = "ink.draw"
     public static let say = "say"
     public static let taskUpdated = "task.updated"
+    public static let taskSteered = "task.steered"
     public static let clockReport = "clock.report"
     public static let error = "error"
 }
@@ -378,9 +380,22 @@ public struct InputTextAppend: Codable, Equatable, Sendable {
     /// The app's on-device transcript of a push to talk the brain could not
     /// transcribe: handled as speech (docs/PROTOCOL.md).
     public var spoken: Bool? = nil
-    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil) {
+    /// true: steer the active task mid-flight without cancelling it.
+    public var steer: Bool? = nil
+    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil, steer: Bool? = nil) {
         self.text = text
         self.replay = replay
+        self.spoken = spoken
+        self.steer = steer
+    }
+}
+
+/// Mid-flight live course correction for the active task without cancelling it.
+public struct InputSteer: Codable, Equatable, Sendable {
+    public var text: String
+    public var spoken: Bool? = nil
+    public init(text: String, spoken: Bool? = nil) {
+        self.text = text
         self.spoken = spoken
     }
 }
@@ -681,6 +696,15 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
     }
 }
 
+public struct TaskSteered: Codable, Equatable, Sendable {
+    public var text: String
+    public var title: String?
+    public init(text: String, title: String? = nil) {
+        self.text = text
+        self.title = title
+    }
+}
+
 public struct ClockReport: Codable, Equatable, Sendable {
     public var cmd_id: String
     public var obs: Double?
@@ -713,7 +737,7 @@ public enum Freefall {
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
-    public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out"]
+    public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out", "open"]
     /// Instant commands that need no model or key (src/freefall/instant.py).
     public static let instantExamples = ["scroll down", "next tab", "zoom in", "open Safari", "again"]
 }

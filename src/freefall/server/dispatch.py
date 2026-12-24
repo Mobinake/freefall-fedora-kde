@@ -160,6 +160,10 @@ class WireGate(SafetyGate):
     # still down, the set cleared on Paused or Listening) either can miss a
     # key, so a key either one holds counts: `press delete` under a reported
     # cmd asks like `press cmd+delete`.
+    def _front_app_name(self) -> str:
+        name = self.s.state.get("frontmost_app")
+        return name if isinstance(name, str) else super()._front_app_name()
+
     def held_keys(self, held=()):
         return super().held_keys(set(held) | self.reported_held())
 

@@ -1573,6 +1573,26 @@ def editor_text_area(el: dict, app: str | None) -> bool:
     return True
 
 
+# Apps where an unknown-focus plain `press return` on Linux may send a
+# message, submit email, execute a shell command, or confirm sensitive actions.
+_LINUX_SENSITIVE_RETURN_APPS = re.compile(
+    r"(?:telegram|whatsapp|slack|discord|signal|thunderbird|gmail|outlook|imessage|"
+    r"messenger|wechat|skype|konsole|gnome-terminal|alacritty|wezterm|kitty|xterm|"
+    r"tilix|terminator|guake|yakuake|1password|bitwarden|keepass|seahorse|paypal|stripe|"
+    r"\b(?:mail|messages|teams|spark|superhuman|mimestream|terminal|console|shell|"
+    r"bash|zsh|fish|ssh|tmux|sudo|foot|warp|bank|pay)\b)",
+    re.IGNORECASE,
+)
+_LINUX_SENSITIVE_RETURN_CONTEXT = re.compile(
+    r"\b(?:password|passcode|pin|otp|2fa|sign[- ]?in|log[- ]?in|checkout|credit[- ]?card|"
+    r"card[- ]?number|cvv|cvc|iban|billing|payment|pay|purchase|buy|wire|transfer|"
+    r"sign(?:ature)?|initials|delete|remove|erase|trash|format|sudo|send|reply|submit|post|"
+    r"e-?mail|message|envoyer|enviar|mandar|mensaje|correo|senden|"
+    r"contrase[nñ]a|tarjeta|pagar|comprar|firma|borrar|eliminar)\b",
+    re.IGNORECASE,
+)
+
+
 def return_may_send(el: object, app: str | None = None) -> bool:
     """A text input whose Return can send or submit: every text input but a
     single-line search or address field and, with `app` (the bundle id of the
@@ -2695,7 +2715,7 @@ class SafetyGate:
             unread = self._leaves_field(cmd, targets, app, screen)
         if unread:
             allow_fast = False
-        v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app)
+        v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app, screen)
         if unread and v.action != "deny":
             if v.action == "allow":
                 return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)
@@ -2727,7 +2747,12 @@ class SafetyGate:
                 return BREAK_UNREAD
         return ""
 
-    async def _checked(self, cmd, v, frame, context, under, targets, held, allow_fast, app) -> Verdict:
+    def _front_app_name(self) -> str:
+        """Active app display name if known (overridden by WireGate)."""
+        val = getattr(self, "front_app", None)
+        return val if isinstance(val, str) else ""
+
+    async def _checked(self, cmd, v, frame, context, under, targets, held, allow_fast, app, screen=()) -> Verdict:
         """The rules' verdict `v` (None: no rule matched) and the risk check."""
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
@@ -2736,7 +2761,34 @@ class SafetyGate:
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
-                floor = "the focused element is unknown"
+                # why: on Linux Wayland, AT-SPI often reports no focused element
+                # during launcher/navigation flows; allow plain Return only with
+                # a real frame, non-empty context, non-text-only decider, a low
+                # risk score, and no sensitive app, screen element, or context.
+                plain_return = cmd.verb == "press" and set(cmd.args["keys"]) == {"return"}
+                active_app = self._front_app_name() or app or ""
+                sensitive_screen = bool(_strong_categories(screen) & {"credentials", "payment", "signature"})
+                sensitive_context = bool(
+                    context and (always_ask_category(context) or _LINUX_SENSITIVE_RETURN_CONTEXT.search(context))
+                )
+                decider_scored_visually = (
+                    self.decider is not None
+                    and not getattr(self.decider, "text_only", False)
+                    and backend != "local"
+                    and not backend.startswith("local (")
+                )
+                allow_linux_unknown_return = (
+                    self.platform == "linux"
+                    and plain_return
+                    and frame is not None
+                    and bool(context and context.strip())
+                    and decider_scored_visually
+                    and not _LINUX_SENSITIVE_RETURN_APPS.search(active_app)
+                    and not sensitive_screen
+                    and not sensitive_context
+                )
+                if not allow_linux_unknown_return:
+                    floor = "the focused element is unknown"
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
