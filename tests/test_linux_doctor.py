@@ -227,3 +227,28 @@ def test_linux_cli_guards_live_and_bench_live(monkeypatch, capsys):
     monkeypatch.setattr(cli.sys, "platform", "darwin")
     notes_mac = cli.serve_notes(Config(provider="fake:demo", decider="local", stt="whisper-local"))
     assert any("audio stays on this Mac" in n for n in notes_mac)
+
+
+def test_doctor_pii_redaction_check(monkeypatch):
+    from freefall.capture import pii_redactor
+
+    monkeypatch.setattr(pii_redactor, "runtime_available", lambda: True)
+    monkeypatch.setattr(pii_redactor, "installed", lambda _spec: False)
+    line, fix = cli.pii_redaction_check(Config(pii_redaction="off", pii_redaction_model="rfdetr:v11"))
+    assert "off" in line and "rfdetr:v11" in line
+    assert fix is None
+
+    monkeypatch.setattr(
+        pii_redactor,
+        "problem",
+        lambda spec: f"The PII redaction model {spec} is not installed. Run: freefall pii-model install {spec}",
+    )
+    line, fix = cli.pii_redaction_check(Config(pii_redaction="on", pii_redaction_model="rfdetr:v11"))
+    assert "on" in line and "NOT READY" in line and "missing" in line
+    assert fix is not None and "freefall pii-model install rfdetr:v11" in fix
+
+    monkeypatch.setattr(pii_redactor, "installed", lambda _spec: True)
+    monkeypatch.setattr(pii_redactor, "problem", lambda _spec: None)
+    line, fix = cli.pii_redaction_check(Config(pii_redaction="on", pii_redaction_model="rfdetr:v11"))
+    assert "on" in line and "installed" in line and "ready" in line
+    assert fix is None
