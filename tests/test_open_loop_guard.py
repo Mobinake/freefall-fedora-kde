@@ -166,6 +166,77 @@ def test_duplicate_open_in_same_turn_runs_only_once(monkeypatch):
     assert _opens(executor) == ['open "Brave"']
 
 
+def test_open_url_preserves_case_sensitive_path_and_lowercases_scheme_host(monkeypatch):
+    # Distinct path case must both execute; scheme/host case difference must skip duplicate.
+    brain1, _, exec1 = _drive_open_brain(
+        ['open "https://example.com/Docs"\n', 'open "https://example.com/docs"\n', 'done "Opened both"\n'],
+        monkeypatch,
+        move=True,
+        max_turns=5,
+    )
+    r1 = asyncio.run(brain1.run("open both docs pages"))
+    assert r1.status == "done"
+    assert _opens(exec1) == ['open "https://example.com/Docs"', 'open "https://example.com/docs"']
+
+    brain2, _, exec2 = _drive_open_brain(
+        ['open "HTTPS://EXAMPLE.COM/Docs"\n', 'open "https://example.com/Docs"\n', 'done "Already opened"\n'],
+        monkeypatch,
+        move=True,
+        max_turns=5,
+    )
+    r2 = asyncio.run(brain2.run("open docs page"))
+    assert r2.status == "done"
+    assert _opens(exec2) == ['open "HTTPS://EXAMPLE.COM/Docs"']
+
+
+def test_same_turn_app_switch_allows_reopening_first_app(monkeypatch):
+    brain, _, executor = _drive_open_brain(
+        ['open "Brave"\nopen "Firefox"\nopen "Brave"\n', 'done "Switched back"\n'],
+        monkeypatch,
+        move=True,
+        max_turns=5,
+    )
+    result = asyncio.run(brain.run("open Brave, Firefox, then Brave"))
+    assert result.status == "done"
+    assert _opens(executor) == ['open "Brave"', 'open "Firefox"', 'open "Brave"']
+
+
+def test_live_steer_during_inflight_open_does_not_leave_stale_guard(monkeypatch):
+    brain, _, executor = _drive_open_brain(
+        ['open "Brave"\n', 'open "Brave"\n', 'done "Opened Brave after steer"\n'],
+        monkeypatch,
+        move=True,
+        max_turns=5,
+    )
+    orig_execute = executor.execute
+    steered = False
+
+    async def execute_with_midflight_steer(cmd, frame=None):
+        nonlocal steered
+        if cmd.verb == "open" and not steered:
+            steered = True
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delayed():
+                entered.set()
+                await release.wait()
+                return await orig_execute(cmd, frame)
+
+            task = asyncio.create_task(delayed())
+            await entered.wait()
+            brain.steer("open Brave again")
+            release.set()
+            return await task
+        return await orig_execute(cmd, frame)
+
+    executor.execute = execute_with_midflight_steer
+    result = asyncio.run(brain.run("open Brave"))
+    assert result.status == "done"
+    assert steered
+    assert _opens(executor) == ['open "Brave"', 'open "Brave"']
+
+
 def test_live_steer_clears_duplicate_open_guard(monkeypatch):
     brain, _, executor = _drive_open_brain(
         ['open "Brave"\n', 'open "Brave"\n', 'done "Opened Brave again"\n'],

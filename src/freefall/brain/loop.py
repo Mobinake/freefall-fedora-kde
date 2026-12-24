@@ -16,6 +16,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -134,7 +135,12 @@ OPEN_GUARD_TURNS = 2
 
 def _norm_open_target(text: str) -> str:
     """Normalize an `open` target for duplicate-launch detection."""
-    return " ".join(text.strip().casefold().split())
+    cleaned = text.strip()
+    if SCHEME.match(cleaned):
+        # why: URL scheme and host are case-insensitive, while path/query/fragment can be case-sensitive.
+        parts = urlsplit(cleaned)
+        return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, parts.fragment))
+    return " ".join(cleaned.lower().split())
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -770,7 +776,7 @@ class Brain:
         self._opened: str | None = None  # name of the last `open "..."` that ran
         self._last_open_target: str | None = None
         self._last_open_turn: int | None = None
-        self._turn_opened: set[str] = set()
+        self._last_turn_open: str | None = None
         self._open_blocked: list[str] = []
         self._open_blocked_turns = 0
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
@@ -810,19 +816,20 @@ class Brain:
         # Live mid-flight user steering updates (S2).
         self._steer_updates: list[str] = []
         self._steer_event: asyncio.Event = asyncio.Event()
+        self._steer_epoch: int = 0
         self._effective_max_turns: int = self.cfg.max_turns
 
     def _reset_open_guard(self) -> None:
         self._last_open_target = None
         self._last_open_turn = None
-        self._turn_opened.clear()
+        self._last_turn_open = None
         self._open_blocked_turns = 0
 
     def _is_duplicate_open(self, cmd: Command) -> bool:
         if cmd.verb != "open":
             return False
         norm = _norm_open_target(cmd.args["text"])
-        if norm in self._turn_opened:
+        if norm == self._last_turn_open:
             return True
         return (
             self._last_open_target == norm
@@ -838,6 +845,8 @@ class Brain:
         if not clean:
             return ""
         self._reset_open_guard()
+        # why: prevent an in-flight `open` from restoring the guard after live steer resets it.
+        self._steer_epoch += 1
         self._steer_updates.append(clean)
         self.transcript.append(clean)
         if self._effective_max_turns - self._turn_no <= STEER_TURN_THRESHOLD:
@@ -1855,6 +1864,7 @@ class Brain:
         refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
+        steer_epoch = self._steer_epoch
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
@@ -1958,11 +1968,12 @@ class Brain:
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
-            norm = _norm_open_target(cmd.args["text"])
-            self._last_open_target = norm
-            self._last_open_turn = self._turn_no
-            self._turn_opened.add(norm)
-            self._open_blocked_turns = 0
+            if self._steer_epoch == steer_epoch:
+                norm = _norm_open_target(cmd.args["text"])
+                self._last_open_target = norm
+                self._last_open_turn = self._turn_no
+                self._last_turn_open = norm
+                self._open_blocked_turns = 0
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
                 self._opened = None
@@ -3197,7 +3208,7 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked, self._open_blocked = [], [], []
-            self._turn_opened.clear()
+            self._last_turn_open = None
             self._turn_typed = self._turn_submits = False
             self._turn_no = turn
             # Lines planned in an earlier turn that never ran (a stop, a
