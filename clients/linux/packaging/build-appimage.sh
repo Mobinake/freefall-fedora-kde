@@ -5,9 +5,10 @@
 #   clients/linux/packaging/build-appimage.sh [--no-pipewire]
 #
 # Linux x86_64 only. Needs: cargo (pinned toolchain), libpipewire-0.3-dev and
-# clang (unless --no-pipewire), curl, sha256sum, tar, file. Every download is
-# pinned and checked against its SHA-256 before use; the brain's Python
-# dependencies are the exact pins in pyproject.toml, wheels only.
+# clang (unless --no-pipewire), curl, sha256sum, tar, file. Optional:
+# librsvg2-bin (rsvg-convert) or imagemagick (magick) to embed raster PNG icons.
+# Every download is pinned and checked against its SHA-256 before use; the
+# brain's Python dependencies are the exact pins in pyproject.toml, wheels only.
 #
 # Output: .scratch/appimage/Freefall-x86_64.AppImage
 set -euo pipefail
@@ -66,6 +67,33 @@ install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/freefall.s
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/.DirIcon"
 mkdir -p "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/freefall.svg"
+ICON_SVG="$ROOT/clients/linux/packaging/freefall.svg"
+ICON_RENDERER=""
+if command -v rsvg-convert >/dev/null 2>&1; then
+  ICON_RENDERER="rsvg-convert"
+elif command -v magick >/dev/null 2>&1; then
+  ICON_RENDERER="magick"
+fi
+if [ -n "$ICON_RENDERER" ]; then
+  for sz in 32 48 64 128 256 512; do
+    ICON_DIR="$APPDIR/usr/share/icons/hicolor/${sz}x${sz}/apps"
+    ICON_PNG="$ICON_DIR/freefall.png"
+    mkdir -p "$ICON_DIR"
+    if [ "$ICON_RENDERER" = "rsvg-convert" ]; then
+      rsvg-convert -w "$sz" -h "$sz" -o "$ICON_PNG" "$ICON_SVG"
+    else
+      magick -background none "$ICON_SVG" -resize "${sz}x${sz}" "$ICON_PNG"
+    fi
+    chmod 0644 "$ICON_PNG"
+    if [ ! -s "$ICON_PNG" ]; then
+      echo "failed to render non-empty icon: $ICON_PNG" >&2
+      exit 1
+    fi
+  done
+  echo "rendered raster PNG icons (32..512) with $ICON_RENDERER"
+else
+  echo "warning: neither rsvg-convert nor magick found; skipping raster PNG icons" >&2
+fi
 mkdir -p "$APPDIR/usr/share/freefall/gui"
 for f in "$ROOT/clients/linux/gui/"*.py; do
   [ -e "$f" ] || continue

@@ -6,3 +6,5 @@ Exec=freefall-linux
 Icon=freefall
 Terminal=false
 Categories=Utility;
+StartupWMClass=ai.freefall.app
+Keywords=ai;agent;voice;automation;skydive;live;

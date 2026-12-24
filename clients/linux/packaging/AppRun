@@ -120,7 +120,7 @@ FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session
 export FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
 # The brain keeps the shell's keys, but a hosted safety check or speech-to-text
 # only when named (public #1250); `Freefall.AppImage brain` run by hand does not add it.
-( brain --only-named-hosted ) &
+( brain --only-named-hosted ) >&2 &
 BRAIN=$!
 i=0
 until listening; do
