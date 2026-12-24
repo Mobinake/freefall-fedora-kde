@@ -32,7 +32,7 @@ Run all relevant checks before opening or updating the `dev -> fedora-kde-main` 
 2. **Linux GUI tests**:
    - `QT_QPA_PLATFORM=offscreen FREEFALL_DISABLE_GLOBAL_HOTKEY=1 python3 -W default -m unittest discover -s clients/linux/gui -p 'test_*.py' -v`
 3. **Rust protocol, client-core, and Linux client checks** (host cargo or Docker `rust:1.98.1-slim`):
-   - `cargo fmt --manifest-path clients/Cargo.toml --check`
+   - `cargo fmt --manifest-path clients/Cargo.toml --all --check`
    - `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-protocol -p freefall-client-core -p freefall-linux --features pipewire`
    - `cargo clippy --locked --manifest-path clients/Cargo.toml -p freefall-protocol -p freefall-client-core -p freefall-linux --features pipewire --all-targets -- -D warnings`
 4. **Leak gate**:

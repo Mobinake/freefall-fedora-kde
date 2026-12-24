@@ -2287,9 +2287,15 @@ mod tests {
         };
 
         let mut out = Vec::new();
-        run_with_transport("test", &a, transport, fakes::backends(None).0, RunHooks::fake(), io, |l| {
-            out.push(l)
-        })
+        run_with_transport(
+            "test",
+            &a,
+            transport,
+            fakes::backends(None).0,
+            RunHooks::fake(),
+            io,
+            |l| out.push(l),
+        )
         .unwrap();
         let (tasks, steers, cancels) = brain_side.join().unwrap();
         assert_eq!(cancels, 0, "steer must never cancel active task");

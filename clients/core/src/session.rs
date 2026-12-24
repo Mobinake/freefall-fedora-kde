@@ -1589,7 +1589,10 @@ mod tests {
         let log = Rc::new(RefCell::new(Vec::new()));
         let (mut c, create) = make(Mode::Drive, CaptureScope::FullScreen { display: 1 }, log.clone());
         let caps = create["data"]["capabilities"].as_array().unwrap();
-        assert!(caps.iter().any(|v| v == "open"), "full-screen drive advertises open: {caps:?}");
+        assert!(
+            caps.iter().any(|v| v == "open"),
+            "full-screen drive advertises open: {caps:?}"
+        );
         let res = c
             .run(&WireCommand {
                 cmd_id: "c1".into(),
@@ -1624,7 +1627,10 @@ mod tests {
         assert!(log_dry.borrow().is_empty());
 
         // Private mode never advertises open and refuses launching even matching target.
-        let target = TargetBinding { pid: 4242, start_time: 1 };
+        let target = TargetBinding {
+            pid: 4242,
+            start_time: 1,
+        };
         let log_priv = Rc::new(RefCell::new(Vec::new()));
         let (mut c_priv, create_priv) = make(
             Mode::Background,
@@ -1636,7 +1642,10 @@ mod tests {
             log_priv.clone(),
         );
         let priv_caps = create_priv["data"]["capabilities"].as_array().unwrap();
-        assert!(!priv_caps.iter().any(|v| v == "open"), "private mode must not advertise open: {priv_caps:?}");
+        assert!(
+            !priv_caps.iter().any(|v| v == "open"),
+            "private mode must not advertise open: {priv_caps:?}"
+        );
         assert!(
             c_priv
                 .run(&WireCommand {
@@ -1808,13 +1817,7 @@ mod tests {
         let _ = brain.recv(Duration::from_millis(100)).unwrap();
 
         brain
-            .send_text(encode(
-                ev::AX_QUERY,
-                Some("s_1"),
-                1.0,
-                2,
-                &json!({"query_id": "q_1"}),
-            ))
+            .send_text(encode(ev::AX_QUERY, Some("s_1"), 1.0, 2, &json!({"query_id": "q_1"})))
             .unwrap();
         c.pump(Duration::from_millis(200)).unwrap();
         let Some(Incoming::Text(raw)) = brain.recv(Duration::from_millis(200)).unwrap() else {

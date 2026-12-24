@@ -31,7 +31,10 @@ const APP_ALIASES: &[(&str, &[&str])] = &[
         ],
     ),
     ("konsole", &["konsole", "org.kde.konsole"]),
-    ("code", &["visual studio code", "code", "com.visualstudio.code", "codium"]),
+    (
+        "code",
+        &["visual studio code", "code", "com.visualstudio.code", "codium"],
+    ),
     (
         "vs code",
         &["visual studio code", "code", "com.visualstudio.code", "codium"],
@@ -184,18 +187,14 @@ pub fn validate_url(target: &str) -> Result<String, String> {
         let after_slashes = rest
             .strip_prefix("//")
             .ok_or_else(|| "bad_command: URL must use http:// or https://".to_string())?;
-        let authority_end = after_slashes
-            .find(|c| matches!(c, '/' | '?' | '#'))
-            .unwrap_or(after_slashes.len());
+        let authority_end = after_slashes.find(['/', '?', '#']).unwrap_or(after_slashes.len());
         let authority = &after_slashes[..authority_end];
         if !valid_host(authority, false) {
             return Err("bad_command: invalid URL host".into());
         }
         return Ok(format!("{lower}://{after_slashes}"));
     }
-    let authority_end = trimmed
-        .find(|c| matches!(c, '/' | '?' | '#'))
-        .unwrap_or(trimmed.len());
+    let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
     let authority = &trimmed[..authority_end];
     if !valid_host(authority, true) {
         return Err("bad_command: not a valid HTTP(S) URL or domain".into());
@@ -248,10 +247,7 @@ fn default_app_dirs() -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut deduped = Vec::new();
     for dir in raw {
-        let key: PathBuf = dir
-            .components()
-            .filter(|c| !matches!(c, Component::CurDir))
-            .collect();
+        let key: PathBuf = dir.components().filter(|c| !matches!(c, Component::CurDir)).collect();
         if seen.insert(key) {
             deduped.push(dir);
         }
@@ -360,10 +356,7 @@ pub fn discover_apps(app_dirs: &[PathBuf], locales: &[String]) -> Vec<DesktopEnt
             if data.get("Type").map(String::as_str) != Some("Application") {
                 continue;
             }
-            if data
-                .get("NoDisplay")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-            {
+            if data.get("NoDisplay").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
                 continue;
             }
             if data.get("Hidden").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
@@ -446,7 +439,11 @@ fn exec_basename(exec_line: &str) -> String {
     let tokens = tokenize_exec(exec_line);
     let mut it = tokens.iter();
     while let Some(tok) = it.next() {
-        if tok.contains('=') && tok.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+        if tok.contains('=')
+            && tok
+                .split_once('=')
+                .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
             continue;
         }
         let base = Path::new(tok).file_name().and_then(|n| n.to_str()).unwrap_or(tok);
@@ -568,12 +565,7 @@ fn strip_field_codes(token: &str) -> Option<String> {
                     chars.next();
                     out.push('%');
                 }
-                Some(code)
-                    if matches!(
-                        code,
-                        'u' | 'U' | 'f' | 'F' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm'
-                    ) =>
-                {
+                Some('u' | 'U' | 'f' | 'F' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm') => {
                     chars.next();
                 }
                 _ => out.push('%'),
@@ -666,7 +658,10 @@ pub fn launch_plan(target: &str, apps: &[DesktopEntry], has_gtk_launch: bool) ->
         }
         let mut argv = tokenize_exec(&entry.exec);
         if argv.is_empty() {
-            return Err(format!("bad_command: desktop entry {} has no executable", entry.desktop_id));
+            return Err(format!(
+                "bad_command: desktop entry {} has no executable",
+                entry.desktop_id
+            ));
         }
         let program = argv.remove(0);
         return Ok(LaunchPlan::App {
@@ -678,7 +673,9 @@ pub fn launch_plan(target: &str, apps: &[DesktopEntry], has_gtk_launch: bool) ->
     if let Ok(url) = validate_url(trimmed) {
         return Ok(LaunchPlan::Url(url));
     }
-    Err(format!("app_not_found: no installed app or valid URL matches {trimmed:?}"))
+    Err(format!(
+        "app_not_found: no installed app or valid URL matches {trimmed:?}"
+    ))
 }
 
 fn command_in_path(name: &str) -> bool {
@@ -877,9 +874,18 @@ mod tests {
             },
         ];
 
-        assert_eq!(find_best_app("telegram", &apps).unwrap().desktop_id, "org.telegram.desktop");
-        assert_eq!(find_best_app("Telegram", &apps).unwrap().desktop_id, "org.telegram.desktop");
-        assert_eq!(find_best_app("Google Chrome", &apps).unwrap().desktop_id, "google-chrome");
+        assert_eq!(
+            find_best_app("telegram", &apps).unwrap().desktop_id,
+            "org.telegram.desktop"
+        );
+        assert_eq!(
+            find_best_app("Telegram", &apps).unwrap().desktop_id,
+            "org.telegram.desktop"
+        );
+        assert_eq!(
+            find_best_app("Google Chrome", &apps).unwrap().desktop_id,
+            "google-chrome"
+        );
         assert_eq!(find_best_app("chrome", &apps).unwrap().desktop_id, "google-chrome");
         assert_eq!(find_best_app("terminal", &apps).unwrap().desktop_id, "org.kde.konsole");
         assert_eq!(find_best_app("files", &apps).unwrap().desktop_id, "org.kde.dolphin");
@@ -894,10 +900,7 @@ mod tests {
             tokenize_exec(r#""/opt/My App/bin" --flag=%U %u %f %F %i %c %k "arg with space" %%100"#),
             vec!["/opt/My App/bin", "--flag=", "arg with space", "%100"]
         );
-        assert_eq!(
-            tokenize_exec("telegram-desktop -- %U"),
-            vec!["telegram-desktop", "--"]
-        );
+        assert_eq!(tokenize_exec("telegram-desktop -- %U"), vec!["telegram-desktop", "--"]);
         assert_eq!(
             tokenize_exec(r#"env FOO=bar /usr/bin/app --mode='fast run' %f"#),
             vec!["env", "FOO=bar", "/usr/bin/app", "--mode=fast run"]

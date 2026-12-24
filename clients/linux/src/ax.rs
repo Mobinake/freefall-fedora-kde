@@ -49,8 +49,8 @@ fn node_to_focused_element(info: &NodeInfo) -> AxElement {
         };
     }
     let (norm, _) = atspi::role(&info.role_name);
-    let enabled =
-        atspi::has_state(&info.states, atspi::state::ENABLED) || atspi::has_state(&info.states, atspi::state::SENSITIVE);
+    let enabled = atspi::has_state(&info.states, atspi::state::ENABLED)
+        || atspi::has_state(&info.states, atspi::state::SENSITIVE);
     AxElement {
         role: norm.to_string(),
         title: (!info.name.trim().is_empty()).then(|| info.name.clone()),
@@ -91,11 +91,7 @@ fn focused_is_password_bounded<S: Source>(src: &mut S, max_depth: usize, max_nod
     scan_focus_bounded(src, max_depth, max_nodes).map(|el| el.is_some_and(|e| e.role == SECURE_ROLE))
 }
 
-fn scan_focus_bounded<S: Source>(
-    src: &mut S,
-    max_depth: usize,
-    max_nodes: usize,
-) -> Result<Option<AxElement>, String> {
+fn scan_focus_bounded<S: Source>(src: &mut S, max_depth: usize, max_nodes: usize) -> Result<Option<AxElement>, String> {
     let apps = src.apps()?;
     let mut visited: HashSet<(String, String)> = HashSet::new();
     let mut queue: VecDeque<(ObjRef, usize)> = VecDeque::new();
@@ -735,7 +731,9 @@ mod tests {
             Some("supersecret"),
         );
 
-        let el = focused_element(&mut bus).unwrap().expect("expected focused search entry");
+        let el = focused_element(&mut bus)
+            .unwrap()
+            .expect("expected focused search entry");
         assert_eq!(el.role, "field");
         assert_eq!(el.title.as_deref(), Some("Search or enter address"));
         assert_eq!(el.value, None, "must never read text values during focus check");
@@ -743,7 +741,9 @@ mod tests {
 
         // Password field takes priority and exposes role + frame only.
         bus.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.states[0] |= 1 << atspi::state::FOCUSED;
-        let pw = focused_element(&mut bus).unwrap().expect("expected focused password field");
+        let pw = focused_element(&mut bus)
+            .unwrap()
+            .expect("expected focused password field");
         assert_eq!(pw.role, SECURE_ROLE);
         assert_eq!(pw.title, None);
         assert_eq!(pw.label, None);
