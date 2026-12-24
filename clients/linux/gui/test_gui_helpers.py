@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import stat
+import struct
 import sys
 import tempfile
 import tomllib
 import unittest
 import urllib.error
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -567,6 +570,655 @@ class AppsCatalogTests(unittest.TestCase):
             self.assertEqual([a.desktop_id for a in apps_catalog.filter_apps(apps, "browser")], ["org.mozilla.firefox"])
             self.assertEqual([a.desktop_id for a in apps_catalog.filter_apps(apps, "kate user")], ["kate"])
             self.assertEqual(apps_catalog.filter_apps(apps, "nonexistent"), [])
+
+
+class GuiIconsAndLoggingTests(unittest.TestCase):
+    def test_new_ui_icons_are_distinct_and_live_state_styled(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            import icons  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+
+        required = ("live", "drive", "speaker", "speaker_off", "optional", "refresh")
+        svgs: dict[str, str] = {}
+        fallback_svg = icons._ui_svg("__nonexistent__", "#FFFFFF")
+        for name in required:
+            svg = icons._ui_svg(name, "#FFFFFF")
+            self.assertIn("<svg", svg)
+            self.assertNotEqual(svg, fallback_svg, f"icon {name!r} fell back to dot")
+            svgs[name] = svg
+
+        self.assertEqual(len(set(svgs.values())), len(required))
+        self.assertNotEqual(svgs["live"], icons._ui_svg("mic", "#FFFFFF"))
+        self.assertEqual(icons.state_color("live"), icons.LIVE)
+        self.assertIn("#22C89B", icons._drop_svg("live", private=False))
+
+    def test_redact_log_text_and_rotating_log(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            import freefall_gui  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+
+        secret = "or-custom-secret-token-xyz987"
+        raw = (
+            f"Authorization: Bearer sk-or-v1-abcdefgh12345678 "
+            f"api_key={secret} bare=sk-proj-1234567890"
+        )
+        redacted = freefall_gui._redact_log_text(raw, (secret,))
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn("sk-or-v1-abcdefgh12345678", redacted)
+        self.assertNotIn("sk-proj-1234567890", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "freefall" / "gui.log"
+            logger = freefall_gui._GuiSessionLog(path=log_path, max_bytes=16 * 1024)
+            logger.write("event:say", f"Hello secret={secret}")
+            self.assertTrue(log_path.is_file())
+            mode = stat.S_IMODE(os.lstat(log_path).st_mode)
+            self.assertEqual(mode, 0o600)
+            content = log_path.read_text(encoding="utf-8")
+            self.assertIn("[event:say]", content)
+            self.assertNotIn(secret, content)
+
+    def test_redact_log_text_json_url_and_google_keys(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            import freefall_gui  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+
+        cases = [
+            (
+                '{"api_key": "1234567890abcdef"}',
+                '{"api_key": "[REDACTED]"}',
+                ("1234567890abcdef",),
+            ),
+            (
+                '{"api_key":"abcDEF123456","access_token":"xyz987654321"}',
+                '{"api_key":"[REDACTED]","access_token":"[REDACTED]"}',
+                ("abcDEF123456", "xyz987654321"),
+            ),
+            (
+                "https://example.test/v1?key=secretValue999&foo=bar",
+                "https://example.test/v1?key=[REDACTED]&foo=bar",
+                ("secretValue999",),
+            ),
+            (
+                "https://example.test/v1?api_key=secretApiKey888&foo=bar",
+                "https://example.test/v1?api_key=[REDACTED]&foo=bar",
+                ("secretApiKey888",),
+            ),
+            (
+                "AIzaSyDummyKeyValue1234567890abcd",
+                "[REDACTED]",
+                ("AIzaSyDummyKeyValue1234567890abcd",),
+            ),
+            (
+                '{"refresh_token": "ref987654321", "password": "pwSecretValue"}',
+                '{"refresh_token": "[REDACTED]", "password": "[REDACTED]"}',
+                ("ref987654321", "pwSecretValue"),
+            ),
+            (
+                '{"authorization": "Bearer sk-or-v1-abcdefgh12345678"}',
+                '{"authorization": "Bearer [REDACTED]"}',
+                ("sk-or-v1-abcdefgh12345678",),
+            ),
+        ]
+        for raw, expected, secrets in cases:
+            with self.subTest(raw=raw):
+                redacted = freefall_gui._redact_log_text(raw)
+                self.assertEqual(redacted, expected)
+                for secret in secrets:
+                    self.assertNotIn(secret, redacted)
+
+    def test_parse_args_supports_mode_and_smoke_flags(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            import freefall_gui  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+
+        parsed = freefall_gui._parse_args(
+            [
+                "--expanded",
+                "--mode",
+                "guide",
+                "--smoke-live-preview",
+                "--smoke-doctor-sample",
+                "--smoke-settings-screenshot",
+                "/tmp/s.png",
+                "--smoke-resized-screenshot",
+                "/tmp/r.png",
+            ]
+        )
+        self.assertTrue(parsed.expanded)
+        self.assertEqual(parsed.mode, "guide")
+        self.assertTrue(parsed.smoke_live_preview)
+        self.assertTrue(parsed.smoke_doctor_sample)
+        self.assertEqual(parsed.smoke_settings_screenshot, "/tmp/s.png")
+        self.assertEqual(parsed.smoke_resized_screenshot, "/tmp/r.png")
+
+    def test_wav_peak_rms_and_ms(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            import freefall_gui  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+
+        sample_rate = 16000
+        with tempfile.TemporaryDirectory() as tmp:
+            silent_wav = Path(tmp) / "silent.wav"
+            with wave.open(str(silent_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(b"\x00\x00" * (sample_rate // 2))
+            peak, ms = freefall_gui._wav_peak_rms_and_ms(silent_wav)
+            self.assertEqual(peak, 0.0)
+            self.assertEqual(ms, 500)
+            self.assertTrue(freefall_gui._should_skip_ptt_audio(peak, ms))
+
+            tone_wav = Path(tmp) / "tone.wav"
+            frames = bytearray()
+            for i in range(sample_rate // 2):
+                sample = int(16000 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate))
+                frames.extend(struct.pack("<h", sample))
+            with wave.open(str(tone_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(bytes(frames))
+            tone_peak, tone_ms = freefall_gui._wav_peak_rms_and_ms(tone_wav)
+            self.assertGreater(tone_peak, 0.2)
+            self.assertEqual(tone_ms, 500)
+            self.assertFalse(freefall_gui._should_skip_ptt_audio(tone_peak, tone_ms))
+
+            short_wav = Path(tmp) / "short.wav"
+            with wave.open(str(short_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(bytes(frames[: (sample_rate // 10) * 2]))
+            short_peak, short_ms = freefall_gui._wav_peak_rms_and_ms(short_wav)
+            self.assertGreater(short_peak, 0.2)
+            self.assertEqual(short_ms, 100)
+            self.assertTrue(freefall_gui._should_skip_ptt_audio(short_peak, short_ms))
+
+            bad_wav = Path(tmp) / "bad.wav"
+            bad_wav.write_bytes(b"not a wav")
+            self.assertEqual(freefall_gui._wav_peak_rms_and_ms(bad_wav), (0.0, 0))
+
+    def test_ptt_silence_hallucination_rejected(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            import live_voice  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("live_voice not importable")
+
+        self.assertTrue(live_voice.is_likely_hallucination("Thank you.", 0.012, 600))
+        self.assertTrue(live_voice.is_likely_hallucination("Thank you.", 0.05, 300))
+        self.assertFalse(live_voice.is_likely_hallucination("Thank you.", 0.12, 1200))
+        self.assertFalse(live_voice.is_likely_hallucination("Open Brave browser", 0.02, 1000))
+
+
+class WindowResizePersistenceTests(unittest.TestCase):
+    def _ensure_qapp(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+            import freefall_gui  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+        app = QApplication.instance() or QApplication([])
+        return app, freefall_gui
+
+    def test_clamp_popover_size_bounds_and_auto_height(self) -> None:
+        _app, freefall_gui = self._ensure_qapp()
+        # Default / 0 width falls back to WINDOW_WIDTH; 0 height stays auto-fit.
+        self.assertEqual(freefall_gui._clamp_popover_size(0, 0), (freefall_gui.WINDOW_WIDTH, 0))
+        # Tiny dimensions clamp to minimums.
+        self.assertEqual(freefall_gui._clamp_popover_size(120, 80), (config_store.WINDOW_WIDTH_MIN, 320))
+        # Huge dimensions clamp to global maxima.
+        self.assertEqual(freefall_gui._clamp_popover_size(2400, 1800), (1100, 900))
+        # Screen-available bounds clamp tighter when provided.
+        self.assertEqual(
+            freefall_gui._clamp_popover_size(1050, 850, avail_w=800, avail_h=600),
+            (776, 540),
+        )
+
+    def test_save_and_restore_window_geometry_preserves_other_config(self) -> None:
+        _app, freefall_gui = self._ensure_qapp()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            old_cfg_home = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            try:
+                ff_dir = Path(tmp) / "freefall"
+                ff_dir.mkdir(parents=True, exist_ok=True)
+                cfg_path = ff_dir / "config.toml"
+                config_store.write_config(
+                    "openrouter:test/model",
+                    "local",
+                    1280,
+                    path=cfg_path,
+                    stt="whisper-local",
+                    stt_language="es",
+                    tts="openai:gpt-4o-mini-tts",
+                    tts_enabled=False,
+                    tts_rate=1.25,
+                )
+                win = freefall_gui.FreefallWindow(
+                    fake_default=True,
+                    start_expanded=True,
+                    warmup_tts=False,
+                )
+                try:
+                    self.assertIsNotNone(win.resize_grip)
+                    self.assertIsNotNone(win.pill_resize_handle)
+                    win._popover_width = 680
+                    win._popover_height = 600
+                    win._apply_window_dimensions()
+                    self.assertEqual(win.popover.width(), 680)
+                    self.assertEqual(win.popover.height(), 600)
+                    win._save_window_geometry()
+
+                    saved = config_store.read_config(cfg_path)
+                    self.assertEqual(saved["window_width"], 680)
+                    self.assertEqual(saved["window_height"], 600)
+                    # Unrelated settings must stay intact.
+                    self.assertEqual(saved["provider"], "openrouter:test/model")
+                    self.assertEqual(saved["decider"], "local")
+                    self.assertEqual(saved["max_width"], 1280)
+                    self.assertEqual(saved["stt"], "whisper-local")
+                    self.assertEqual(saved["stt_language"], "es")
+                    self.assertEqual(saved["tts"], "openai:gpt-4o-mini-tts")
+                    self.assertFalse(saved["tts_enabled"])
+                    self.assertAlmostEqual(saved["tts_rate"], 1.25, places=2)
+
+                    win._reset_window_geometry()
+                    self.assertEqual(win._popover_width, freefall_gui.WINDOW_WIDTH)
+                    self.assertEqual(win._popover_height, 0)
+                    saved_reset = config_store.read_config(cfg_path)
+                    self.assertEqual(saved_reset["window_width"], 0)
+                    self.assertEqual(saved_reset["window_height"], 0)
+                finally:
+                    win.close()
+            finally:
+                if old_cfg_home is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_cfg_home
+
+    def test_extreme_shrink_resize_clamps_to_min_not_default_width(self) -> None:
+        _app, freefall_gui = self._ensure_qapp()
+        win = freefall_gui.FreefallWindow(
+            fake_default=True,
+            start_expanded=True,
+            warmup_tts=False,
+        )
+        try:
+            for start_w, start_h in ((480, 500), (640, 520)):
+                win._popover_width = start_w
+                win._popover_height = start_h
+                win._resize_start_size = (start_w, start_h)
+                win._on_resize_delta(-2000, -2000)
+                self.assertEqual((win._popover_width, win._popover_height), (360, 320))
+
+            win._popover_width = 480
+            win._resize_start_size = (480, 500)
+            win._on_pill_resize_delta(-2000, 0)
+            self.assertEqual(win._popover_width, 360)
+        finally:
+            win.close()
+
+
+class LiveStreamingDriveTests(unittest.TestCase):
+    def _make_window(self, **kwargs):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+            import freefall_gui  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+        QApplication.instance() or QApplication([])
+        kwargs.setdefault("fake_default", True)
+        kwargs.setdefault("start_expanded", True)
+        kwargs.setdefault("warmup_tts", False)
+        return freefall_gui.FreefallWindow(**kwargs)
+
+    def test_early_task_buffering_and_flush_on_live_ready(self) -> None:
+        from unittest.mock import MagicMock, patch  # noqa: PLC0415
+
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = False
+            win._live_pending_tasks = []
+            win._live_mic = MagicMock()  # type: ignore[assignment]
+            win._live_mic.is_running = True
+            win._live_mic.start.return_value = True
+
+            win._dispatch_live_task("Open Brave", source="voice", queue=True)
+            win._dispatch_live_task("Check mail", source="live-stream", queue=True)
+            self.assertEqual(sent, [])
+            self.assertEqual(len(win._live_pending_tasks), 2)
+
+            with patch("live_voice.find_live_capture_cmd", return_value=["pw-record", "--raw"]):
+                win._dispatch_event({"event": "live.ready"})
+
+            self.assertTrue(win._live_backend_ready)
+            self.assertEqual(win._live_pending_tasks, [])
+            self.assertEqual(
+                sent,
+                [
+                    {"op": "task", "text": "Open Brave", "queue": True},
+                    {"op": "task", "text": "Check mail", "queue": True},
+                ],
+            )
+        finally:
+            win.close()
+
+    def test_interim_action_dispatch_and_final_non_duplication(self) -> None:
+        from unittest.mock import MagicMock  # noqa: PLC0415
+
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_gen = 1
+            win._live_interim_busy = True
+
+            win._on_live_speech_start()
+            seq = win._live_utterance_seq
+            win._speaker.stop.assert_called_once()
+
+            win._on_live_interim_result(1, seq, "Open Brave and search Python", 0.08, 900)
+            self.assertFalse(win._live_interim_busy)
+            self.assertEqual(
+                sent,
+                [{"op": "task", "text": "Open Brave", "queue": True}],
+            )
+
+            win._on_live_stt_result(1, "Open Brave and search Python", 0.08, 1600, utt_seq=seq)
+            self.assertEqual(
+                sent,
+                [
+                    {"op": "task", "text": "Open Brave", "queue": True},
+                    {"op": "steer", "text": "search Python"},
+                ],
+            )
+
+            # All-dispatched utterance emits nothing extra on final.
+            win._on_live_speech_start()
+            seq2 = win._live_utterance_seq
+            win._on_live_interim_result(1, seq2, "Open Firefox,", 0.08, 700)
+            win._on_live_stt_result(1, "Open Firefox.", 0.08, 900, utt_seq=seq2)
+            self.assertEqual(len(sent), 3)
+        finally:
+            win.close()
+
+    def test_interim_voice_stop_cancels_and_clears_pending(self) -> None:
+        from unittest.mock import MagicMock  # noqa: PLC0415
+
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_gen = 3
+            win._live_pending_tasks = [("Open mail", "voice", True)]
+
+            win._on_live_speech_start()
+            seq = win._live_utterance_seq
+            win._speaker.stop.reset_mock()
+
+            win._on_live_interim_result(3, seq, "para", 0.09, 550)
+            self.assertEqual(sent, [{"op": "cancel"}])
+            self.assertEqual(win._live_pending_tasks, [])
+            win._speaker.stop.assert_called_once()
+
+            # Trailing final for same cancelled utterance must not dispatch.
+            win._on_live_stt_result(3, "para", 0.09, 600, utt_seq=seq)
+            self.assertEqual(sent, [{"op": "cancel"}])
+        finally:
+            win.close()
+
+    def test_stale_generation_interim_result_preserves_busy_flag(self) -> None:
+        win = self._make_window()
+        try:
+            win._live_active = True
+            win._live_gen = 2
+            win._live_interim_busy = True
+            win._on_live_interim_result(1, 1, "stale text", 0.2, 600)
+            self.assertTrue(win._live_interim_busy)
+        finally:
+            win.close()
+
+    def test_voice_stop_resets_queued_count(self) -> None:
+        from unittest.mock import MagicMock  # noqa: PLC0415
+
+        win = self._make_window()
+        try:
+            win._write_stdin_json = lambda _payload: None  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_gen = 4
+
+            win._live_queued_count = 3
+            win._on_live_speech_start()
+            seq = win._live_utterance_seq
+            win._on_live_interim_result(4, seq, "para", 0.09, 550)
+            self.assertEqual(win._live_queued_count, 0)
+
+            win._live_queued_count = 2
+            win._on_live_speech_start()
+            seq2 = win._live_utterance_seq
+            win._on_live_stt_result(4, "para", 0.09, 600, utt_seq=seq2)
+            self.assertEqual(win._live_queued_count, 0)
+        finally:
+            win.close()
+
+    def test_back_to_back_utterance_final_uses_retired_extractor(self) -> None:
+        from unittest.mock import MagicMock  # noqa: PLC0415
+
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_gen = 2
+
+            win._on_live_speech_start()
+            seq1 = win._live_utterance_seq
+            win._on_live_interim_result(2, seq1, "Open Brave and then", 0.08, 800)
+            self.assertEqual(sent, [{"op": "task", "text": "Open Brave", "queue": True}])
+
+            # Second utterance starts before first utterance's final STT returns.
+            win._on_live_speech_start()
+            win._on_live_stt_result(2, "Open Brave and then search Rust", 0.08, 1400, utt_seq=seq1)
+            self.assertEqual(
+                sent,
+                [
+                    {"op": "task", "text": "Open Brave", "queue": True},
+                    {"op": "steer", "text": "search Rust"},
+                ],
+            )
+        finally:
+            win.close()
+
+    def test_task_queued_and_turn_done_update_queue_count(self) -> None:
+        win = self._make_window()
+        try:
+            win._live_active = True
+            win._live_queued_count = 0
+            win._dispatch_event({"event": "task.queued", "text": "Check email", "depth": 2})
+            self.assertEqual(win._live_queued_count, 2)
+            self.assertFalse(win.timeline_scroll.isHidden())
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertEqual(win._live_queued_count, 1)
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertEqual(win._live_queued_count, 0)
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 0})
+            self.assertEqual(win._live_queued_count, 0)
+        finally:
+            win.close()
+
+    def test_start_live_mode_switches_guide_to_drive_and_starts_mic_immediately(self) -> None:
+        from unittest.mock import MagicMock, patch  # noqa: PLC0415
+
+        win = self._make_window(fake_default=False, initial_mode="guide")
+        try:
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._start_process = MagicMock()  # type: ignore[method-assign]
+            with (
+                patch("config_store.has_key_for_provider", return_value=(True, None)),
+                patch(
+                    "config_store.secret_status",
+                    return_value=config_store.SecretStatus("OPENROUTER_API_KEY", "env", True, "sk-***"),
+                ),
+                patch("live_voice.find_live_capture_cmd", return_value=["pw-record", "--raw"]),
+                patch("freefall_gui._find_freefall_backend", return_value=("/bin/true", [], False)),
+            ):
+                win.start_live_mode()
+            self.assertEqual(win._mode, "drive")
+            self.assertTrue(win._live_active)
+            self.assertFalse(win._live_backend_ready)
+            win._live_mic.start.assert_called_once()
+        finally:
+            win.close()
+
+
+class UniversalTtsAndSettingsTests(unittest.TestCase):
+    def _ensure_qapp(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+            import freefall_gui  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+        QApplication.instance() or QApplication([])
+        return freefall_gui
+
+    def test_say_event_speaks_in_drive_and_live_and_respects_disabled(self) -> None:
+        from unittest.mock import MagicMock  # noqa: PLC0415
+
+        freefall_gui = self._ensure_qapp()
+        import tts_engine  # noqa: PLC0415
+
+        win = freefall_gui.FreefallWindow(fake_default=True, start_expanded=True, warmup_tts=False)
+        try:
+            self.assertIsInstance(win._speaker, tts_engine.TtsSpeaker)
+            win._speaker.speak = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._speaker.is_available = MagicMock(return_value=True)  # type: ignore[method-assign]
+
+            # Regular Drive mode (_live_active=False) must still speak `say`.
+            win._live_active = False
+            win._set_tts_enabled(True, persist=False)
+            win._dispatch_event({"event": "say", "text": "Opened Brave browser."})
+            win._speaker.speak.assert_called_once()
+            self.assertEqual(win._speaker.speak.call_args.args[0], "Opened Brave browser.")
+
+            # Live mode (_live_active=True) must also speak `say`.
+            win._speaker.speak.reset_mock()
+            win._live_active = True
+            win._dispatch_event({"event": "say", "text": "Sure, I am listening."})
+            win._speaker.speak.assert_called_once()
+            self.assertEqual(win._speaker.speak.call_args.args[0], "Sure, I am listening.")
+
+            # Disabled TTS must NOT speak.
+            win._speaker.speak.reset_mock()
+            win._set_tts_enabled(False, persist=False)
+            self.assertFalse(win._tts_enabled)
+            self.assertFalse(win._live_tts_enabled)
+            win._dispatch_event({"event": "say", "text": "Should stay silent."})
+            win._speaker.speak.assert_not_called()
+        finally:
+            win.close()
+
+    def test_settings_dialog_loads_and_saves_tts_fields(self) -> None:
+        freefall_gui = self._ensure_qapp()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg_home = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            try:
+                cfg = {
+                    "provider": "openrouter:deepseek/deepseek-v4.1-flash-1214",
+                    "decider": "local",
+                    "max_width": 1280,
+                    "stt": "whisper-local",
+                    "stt_language": "es",
+                    "tts": "openai:gpt-4o-mini-tts",
+                    "tts_enabled": False,
+                    "tts_rate": 1.35,
+                }
+                dlg = freefall_gui.SettingsDialog(cfg)
+                try:
+                    self.assertEqual(dlg.tts_box.currentText(), "openai:gpt-4o-mini-tts")
+                    self.assertFalse(dlg.tts_enabled_cb.isChecked())
+                    self.assertAlmostEqual(dlg.tts_rate_spin.value(), 1.35, places=2)
+
+                    dlg.tts_box.setCurrentText("piper")
+                    dlg.tts_enabled_cb.setChecked(True)
+                    dlg.tts_rate_spin.setValue(1.15)
+                    dlg._on_save()
+
+                    saved = dlg.saved_config()
+                    self.assertIsNotNone(saved)
+                    assert saved is not None
+                    self.assertEqual(saved["tts"], "piper")
+                    self.assertTrue(saved["tts_enabled"])
+                    self.assertAlmostEqual(saved["tts_rate"], 1.15, places=2)
+
+                    persisted = config_store.read_config(Path(tmp) / "freefall" / "config.toml")
+                    self.assertEqual(persisted["tts"], "piper")
+                    self.assertTrue(persisted["tts_enabled"])
+                    self.assertAlmostEqual(persisted["tts_rate"], 1.15, places=2)
+                finally:
+                    dlg.close()
+            finally:
+                if old_cfg_home is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_cfg_home
+
+    def test_header_tts_toggle_syncs_and_persists(self) -> None:
+        freefall_gui = self._ensure_qapp()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg_home = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            try:
+                win = freefall_gui.FreefallWindow(fake_default=True, start_expanded=True, warmup_tts=False)
+                try:
+                    self.assertIsNotNone(win.tts_toggle_btn)
+                    win._toggle_header_tts()
+                    first_state = win._tts_enabled
+                    self.assertEqual(win._live_tts_enabled, first_state)
+                    saved = config_store.read_config(Path(tmp) / "freefall" / "config.toml")
+                    self.assertEqual(saved["tts_enabled"], first_state)
+
+                    win._toggle_header_tts()
+                    self.assertEqual(win._tts_enabled, not first_state)
+                    self.assertEqual(win._live_tts_enabled, not first_state)
+                finally:
+                    win.close()
+            finally:
+                if old_cfg_home is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_cfg_home
 
 
 if __name__ == "__main__":

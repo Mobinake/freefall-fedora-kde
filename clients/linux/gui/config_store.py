@@ -20,6 +20,27 @@ DEFAULT_PROVIDER = "openrouter:deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_DECIDER = "jev:openrouter:typesafe/jev-1.16"
 DEFAULT_STT = "openrouter:openai/whisper-large-v3-turbo"
 DEFAULT_STT_LANGUAGE = ""
+DEFAULT_TTS = "piper"
+DEFAULT_TTS_ENABLED = True
+DEFAULT_TTS_RATE = 1.1
+TTS_RATE_MIN = 0.6
+TTS_RATE_MAX = 2.0
+DEFAULT_SOUND_CUES_ENABLED = True
+DEFAULT_GLOBAL_HOTKEY = "CTRL+space"
+TTS_PRESETS: tuple[str, ...] = (
+    "piper",
+    "openai:gpt-4o-mini-tts",
+    "openai:tts-1",
+    "openai-compatible:kokoro",
+    "espeak",
+    "off",
+)
+DEFAULT_WINDOW_WIDTH = 0
+DEFAULT_WINDOW_HEIGHT = 0
+WINDOW_WIDTH_MIN = 360
+WINDOW_WIDTH_MAX = 1600
+WINDOW_HEIGHT_MIN = 280
+WINDOW_HEIGHT_MAX = 1200
 DEFAULT_MAX_WIDTH = 1920
 MAX_WIDTH_MIN = 320
 MAX_WIDTH_MAX = 7680
@@ -212,6 +233,49 @@ def clamp_max_width(value: Any) -> int:
     return max(MAX_WIDTH_MIN, min(MAX_WIDTH_MAX, parsed))
 
 
+def clamp_tts_rate(value: Any) -> float:
+    if isinstance(value, bool):
+        return DEFAULT_TTS_RATE
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TTS_RATE
+    if parsed != parsed:
+        return DEFAULT_TTS_RATE
+    return round(max(TTS_RATE_MIN, min(TTS_RATE_MAX, parsed)), 2)
+
+
+def clamp_window_width(value: Any) -> int:
+    if isinstance(value, bool):
+        return DEFAULT_WINDOW_WIDTH
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_WINDOW_WIDTH
+    if parsed <= 0:
+        return DEFAULT_WINDOW_WIDTH
+    return max(WINDOW_WIDTH_MIN, min(WINDOW_WIDTH_MAX, parsed))
+
+
+def clamp_window_height(value: Any) -> int:
+    if isinstance(value, bool):
+        return DEFAULT_WINDOW_HEIGHT
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_WINDOW_HEIGHT
+    if parsed <= 0:
+        return DEFAULT_WINDOW_HEIGHT
+    return max(WINDOW_HEIGHT_MIN, min(WINDOW_HEIGHT_MAX, parsed))
+
+
+def _toml_float(value: float) -> str:
+    text = f"{value:.2f}".rstrip("0")
+    if text.endswith("."):
+        text += "0"
+    return text
+
+
 def read_config(path: Path | None = None) -> dict[str, Any]:
     """Read simple top-level keys from config.toml with defaults."""
     target = path if path is not None else default_config_path()
@@ -221,6 +285,13 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "max_width": DEFAULT_MAX_WIDTH,
         "stt": DEFAULT_STT,
         "stt_language": DEFAULT_STT_LANGUAGE,
+        "tts": DEFAULT_TTS,
+        "tts_enabled": DEFAULT_TTS_ENABLED,
+        "tts_rate": DEFAULT_TTS_RATE,
+        "window_width": DEFAULT_WINDOW_WIDTH,
+        "window_height": DEFAULT_WINDOW_HEIGHT,
+        "sound_cues_enabled": DEFAULT_SOUND_CUES_ENABLED,
+        "global_hotkey": DEFAULT_GLOBAL_HOTKEY,
     }
     text = _read_regular_text(target, MAX_CONFIG_BYTES)
     if text is None:
@@ -236,6 +307,20 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["stt"] = data["stt"].strip()
     if isinstance(data.get("stt_language"), str):
         result["stt_language"] = data["stt_language"].strip()
+    if isinstance(data.get("tts"), str) and data["tts"].strip():
+        result["tts"] = data["tts"].strip()
+    if isinstance(data.get("tts_enabled"), bool):
+        result["tts_enabled"] = data["tts_enabled"]
+    if "tts_rate" in data:
+        result["tts_rate"] = clamp_tts_rate(data["tts_rate"])
+    if "window_width" in data:
+        result["window_width"] = clamp_window_width(data["window_width"])
+    if "window_height" in data:
+        result["window_height"] = clamp_window_height(data["window_height"])
+    if isinstance(data.get("sound_cues_enabled"), bool):
+        result["sound_cues_enabled"] = data["sound_cues_enabled"]
+    if isinstance(data.get("global_hotkey"), str) and data["global_hotkey"].strip():
+        result["global_hotkey"] = data["global_hotkey"].strip()
     return result
 
 
@@ -247,6 +332,13 @@ def write_config(
     *,
     stt: str | None = None,
     stt_language: str | None = None,
+    tts: str | None = None,
+    tts_enabled: bool | None = None,
+    tts_rate: float | None = None,
+    window_width: int | None = None,
+    window_height: int | None = None,
+    sound_cues_enabled: bool | None = None,
+    global_hotkey: str | None = None,
 ) -> Path:
     """Update top-level config keys, preserving comments, unknown keys, and sections."""
     target = path if path is not None else default_config_path()
@@ -259,6 +351,20 @@ def write_config(
         updates["stt"] = _toml_string(stt.strip() or "off")
     if stt_language is not None:
         updates["stt_language"] = _toml_string(stt_language.strip())
+    if tts is not None:
+        updates["tts"] = _toml_string(tts.strip() or DEFAULT_TTS)
+    if tts_enabled is not None:
+        updates["tts_enabled"] = "true" if bool(tts_enabled) else "false"
+    if tts_rate is not None:
+        updates["tts_rate"] = _toml_float(clamp_tts_rate(tts_rate))
+    if window_width is not None:
+        updates["window_width"] = str(clamp_window_width(window_width))
+    if window_height is not None:
+        updates["window_height"] = str(clamp_window_height(window_height))
+    if sound_cues_enabled is not None:
+        updates["sound_cues_enabled"] = "true" if bool(sound_cues_enabled) else "false"
+    if global_hotkey is not None:
+        updates["global_hotkey"] = _toml_string(global_hotkey.strip() or DEFAULT_GLOBAL_HOTKEY)
     existing = _read_regular_text(target, MAX_CONFIG_BYTES)
     if existing is None:
         lines = [

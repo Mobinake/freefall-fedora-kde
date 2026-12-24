@@ -1,0 +1,555 @@
+"""Headless unit tests for Skydive-grade Freefall Linux GUI UX, steering, chimes, and Wayland hotkey."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("FREEFALL_DISABLE_GLOBAL_HOTKEY", "1")
+
+_GUI_DIR = Path(__file__).resolve().parent
+if str(_GUI_DIR) not in sys.path:
+    sys.path.insert(0, str(_GUI_DIR))
+
+import config_store  # noqa: E402
+
+
+class SkydiveConfigStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self._tmp.name) / "config.toml"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_defaults_include_sound_cues_and_global_hotkey(self) -> None:
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertTrue(cfg["sound_cues_enabled"])
+        self.assertEqual(cfg["global_hotkey"], "CTRL+space")
+
+    def test_round_trip_sound_cues_and_global_hotkey_preserves_comments(self) -> None:
+        self.cfg_path.write_text("# user comment\ncustom_flag = true\n", encoding="utf-8")
+        config_store.write_config(
+            "openrouter:deepseek/deepseek-v4.1-flash-1214",
+            "local",
+            1920,
+            path=self.cfg_path,
+            sound_cues_enabled=False,
+            global_hotkey="ALT+space",
+        )
+        raw = self.cfg_path.read_text(encoding="utf-8")
+        self.assertIn("# user comment", raw)
+        self.assertIn("custom_flag = true", raw)
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertFalse(cfg["sound_cues_enabled"])
+        self.assertEqual(cfg["global_hotkey"], "ALT+space")
+
+    def test_empty_global_hotkey_falls_back_to_default(self) -> None:
+        self.cfg_path.write_text('global_hotkey = "   "\n', encoding="utf-8")
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertEqual(cfg["global_hotkey"], config_store.DEFAULT_GLOBAL_HOTKEY)
+
+
+class GlobalHotkeyTests(unittest.TestCase):
+    def test_should_enable_portal_guards(self) -> None:
+        import global_hotkey  # noqa: PLC0415
+
+        self.assertFalse(global_hotkey.should_enable_portal({"QT_QPA_PLATFORM": "offscreen"}))
+        self.assertFalse(global_hotkey.should_enable_portal({"FREEFALL_DISABLE_GLOBAL_HOTKEY": "1"}))
+        self.assertFalse(global_hotkey.should_enable_portal({"FREEFALL_DISABLE_GLOBAL_HOTKEY": "true"}))
+        self.assertTrue(
+            global_hotkey.should_enable_portal(
+                {"QT_QPA_PLATFORM": "wayland", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
+            )
+        )
+        self.assertFalse(global_hotkey.should_enable_portal({}))
+
+    def test_normalize_trigger_and_request_handle(self) -> None:
+        import global_hotkey  # noqa: PLC0415
+
+        self.assertEqual(global_hotkey.normalize_trigger(""), "CTRL+space")
+        self.assertEqual(global_hotkey.normalize_trigger("  ALT+space  "), "ALT+space")
+        self.assertEqual(
+            global_hotkey.build_request_handle(":1.42", "freefall_tok-1"),
+            "/org/freedesktop/portal/desktop/request/1_42/freefall_tok_1",
+        )
+
+    def test_parse_activated_signal_matches_only_target_shortcut(self) -> None:
+        import global_hotkey  # noqa: PLC0415
+
+        self.assertTrue(
+            global_hotkey.is_matching_activation(
+                "/org/freedesktop/portal/desktop/session/1_42/s1",
+                "freefall-voice",
+                expected_session="/org/freedesktop/portal/desktop/session/1_42/s1",
+                expected_id="freefall-voice",
+            )
+        )
+        self.assertFalse(
+            global_hotkey.is_matching_activation(
+                "/org/freedesktop/portal/desktop/session/1_42/s1",
+                "other-shortcut",
+                expected_session="/org/freedesktop/portal/desktop/session/1_42/s1",
+                expected_id="freefall-voice",
+            )
+        )
+        self.assertFalse(
+            global_hotkey.is_matching_activation(
+                "/org/freedesktop/portal/desktop/session/1_42/other",
+                "freefall-voice",
+                expected_session="/org/freedesktop/portal/desktop/session/1_42/s1",
+                expected_id="freefall-voice",
+            )
+        )
+
+    def test_manager_skips_when_offscreen_or_disabled_and_stop_is_safe(self) -> None:
+        import global_hotkey  # noqa: PLC0415
+
+        mgr = global_hotkey.GlobalHotkeyManager(trigger="CTRL+space")
+        self.assertFalse(mgr.start())
+        self.assertFalse(mgr.active)
+        mgr.stop()
+        self.assertFalse(mgr.active)
+
+    def test_manager_closes_session_handle_on_stop(self) -> None:
+        import global_hotkey  # noqa: PLC0415
+
+        mgr = global_hotkey.GlobalHotkeyManager(trigger="CTRL+space")
+        mock_bus = MagicMock()
+        mock_loop = MagicMock()
+        mgr._bus = mock_bus
+        mgr._loop = mock_loop
+        mgr._subscriptions = [101, 102]
+        mgr._session_handle = "/org/freedesktop/portal/desktop/session/1_99/ff"
+        mgr._active = True
+        mgr.stop()
+        self.assertFalse(mgr.active)
+        self.assertIsNone(mgr._session_handle)
+        self.assertTrue(mock_loop.quit.called)
+        self.assertEqual(mock_bus.signal_unsubscribe.call_count, 2)
+        self.assertTrue(mock_bus.call.called)
+
+
+class SkydiveHelperAndWidgetTests(unittest.TestCase):
+    def _ensure_gui(self):
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+        import freefall_gui  # noqa: PLC0415
+
+        QApplication.instance() or QApplication([])
+        return freefall_gui
+
+    def test_summarize_task_title_cleans_and_truncates(self) -> None:
+        gui = self._ensure_gui()
+        self.assertEqual(gui.summarize_task_title('  "Open   Telegram now"  '), "Open Telegram now")
+        self.assertEqual(gui.summarize_task_title(""), "")
+        long_text = "Find the cheapest high-speed train ticket from Madrid to Barcelona tomorrow morning"
+        summary = gui.summarize_task_title(long_text, max_len=44)
+        self.assertLessEqual(len(summary), 44)
+        self.assertTrue(summary.endswith("…"))
+        self.assertNotIn("  ", summary)
+
+    def test_clamp_window_to_screen_keeps_card_on_pill_monitor(self) -> None:
+        from PySide6.QtCore import QRect  # noqa: PLC0415
+
+        gui = self._ensure_gui()
+        # Simulate secondary monitor spanning x=[1920, 3839], y=[0, 1079].
+        screen = QRect(1920, 0, 1920, 1080)
+        # Overflowing right & bottom must clamp strictly inside screen.
+        x, y = gui.clamp_window_to_screen(3700, 950, 400, 250, screen, margin=8)
+        self.assertEqual(x, screen.right() - 400 - 8)
+        self.assertEqual(y, screen.bottom() - 250 - 8)
+        # Overflowing left onto primary monitor must clamp back onto pill's screen.
+        x2, y2 = gui.clamp_window_to_screen(1800, -20, 400, 200, screen, margin=8)
+        self.assertEqual(x2, screen.left() + 8)
+        self.assertEqual(y2, screen.top() + 8)
+
+    def test_pill_states_idle_starting_listening_acting_and_auto_collapse(self) -> None:
+        gui = self._ensure_gui()
+        win = gui.FreefallWindow(fake_default=True, start_expanded=True, warmup_tts=False)
+        try:
+            # Idle state: inline editable pill input with "Control computer"
+            self.assertEqual(win.pill_input.placeholderText(), "Control computer")
+            self.assertFalse(win.pill_input.isReadOnly())
+            self.assertIn("Ctrl+Space", win.live_pill_btn.toolTip())
+
+            # Starting state
+            win._live_active = True
+            win._live_phase = "starting"
+            win._refresh_live_bar()
+            win._refresh_status_display()
+            self.assertFalse(win.pill_subchip.isHidden())
+            self.assertIn("Starting", win.pill_input.placeholderText())
+
+            # Listening / talk-or-type state + waveform level update
+            win._live_phase = "listening"
+            win._refresh_live_bar()
+            win._refresh_status_display()
+            self.assertEqual(win.pill_input.placeholderText(), "Talk or type")
+            self.assertFalse(win.pill_input.isReadOnly())
+            self.assertFalse(win.pill_waveform.isHidden())
+            self.assertFalse(win.pill_live_stop_btn.isHidden())
+            win._on_live_level(0.18, True)
+            self.assertGreater(win.pill_waveform.current_level(), 0.5)
+
+            # Acting state in Drive mode auto-collapses popover if user didn't expand during live.
+            win._fake_mode = False
+            win._set_mode("drive")
+            win._live_backend_ready = True
+            win._user_expanded_during_live = False
+            win.set_expanded(True, adjust_pos=False)
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._dispatch_live_task("Open Telegram and search Alex", source="voice", queue=False)
+            self.assertFalse(win._expanded)
+            self.assertFalse(win.skydive_orb.isHidden())
+            self.assertEqual(win.pill_task_label.text(), "Open Telegram and search Alex")
+            self.assertIn("Open Telegram", win.subchip_label.text())
+        finally:
+            win.close()
+
+    def test_acting_respects_explicit_user_expand_during_live(self) -> None:
+        gui = self._ensure_gui()
+        win = gui.FreefallWindow(fake_default=True, start_expanded=False, warmup_tts=False)
+        try:
+            win._fake_mode = False
+            win._set_mode("drive")
+            win._live_active = True
+            win._live_backend_ready = True
+            win._write_stdin_json = lambda _p: None  # type: ignore[method-assign]
+            win.set_expanded(True, adjust_pos=False, user_initiated=True)
+            self.assertTrue(win._user_expanded_during_live)
+            win._dispatch_live_task("Open Chrome", source="voice", queue=False)
+            self.assertTrue(win._expanded)
+        finally:
+            win.close()
+
+    def test_slow_connection_badge_appears_and_clears_on_activity(self) -> None:
+        gui = self._ensure_gui()
+        win = gui.FreefallWindow(fake_default=True, start_expanded=False, warmup_tts=False)
+        try:
+            win._live_active = True
+            win._live_phase = "acting"
+            win._refresh_live_bar()
+            self.assertTrue(win.slow_conn_badge.isHidden())
+            win._on_slow_connection_timeout()
+            self.assertFalse(win.slow_conn_badge.isHidden())
+            self.assertEqual(win.slow_conn_badge.text(), "Slow connection")
+            # Progress clears it immediately.
+            win._dispatch_event({"event": "command.result", "cmd_id": "open", "ok": True})
+            self.assertTrue(win.slow_conn_badge.isHidden())
+        finally:
+            win.close()
+
+
+class SkydiveDetachedCardsTests(unittest.TestCase):
+    def _make_collapsed_window(self):
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+        import freefall_gui  # noqa: PLC0415
+
+        QApplication.instance() or QApplication([])
+        return freefall_gui.FreefallWindow(fake_default=True, start_expanded=False, warmup_tts=False)
+
+    def test_confirm_card_drops_below_collapsed_pill_and_blocks_keyboard_approve(self) -> None:
+        from PySide6.QtCore import Qt  # noqa: PLC0415
+        from PySide6.QtGui import QKeyEvent  # noqa: PLC0415
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        win = self._make_collapsed_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._dispatch_event(
+                {
+                    "event": "confirm.request",
+                    "confirm_id": "cf_1",
+                    "summary": "Send email to Alex?",
+                    "reason": "This sends a message outside your drafts.",
+                    "countdown_s": 30,
+                }
+            )
+            self.assertFalse(win._expanded)
+            self.assertFalse(win.confirm_banner.isHidden())
+            self.assertEqual(win.confirm_banner.parentWidget(), win.floating_cards)
+            self.assertEqual(win.confirm_allow_btn.text(), "Approve")
+            self.assertEqual(win.confirm_allow_btn.focusPolicy(), Qt.FocusPolicy.NoFocus)
+            self.assertFalse(win.confirm_allow_btn.autoDefault())
+            self.assertFalse(win.confirm_allow_btn.isDefault())
+            self.assertIn("drafts", win.confirm_reason_label.text())
+
+            # Return key must never auto-approve!
+            ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+            QApplication.sendEvent(win.confirm_banner, ev)
+            self.assertEqual(sent, [])
+
+            # Dismiss sends approved=false.
+            win.confirm_dismiss_btn.click()
+            self.assertEqual(sent, [{"op": "confirm", "approved": False, "confirm_id": "cf_1"}])
+            self.assertTrue(win.confirm_banner.isHidden())
+        finally:
+            win.close()
+
+    def test_consent_card_visible_when_popover_collapsed(self) -> None:
+        win = self._make_collapsed_window()
+        try:
+            win._dispatch_event({"event": "consent.required", "recipients": ["openrouter.ai"]})
+            self.assertFalse(win._expanded)
+            self.assertFalse(win.consent_banner.isHidden())
+            self.assertEqual(win.consent_banner.parentWidget(), win.floating_cards)
+        finally:
+            win.close()
+
+    def test_answer_card_floats_below_collapsed_pill_with_copy_and_dismiss(self) -> None:
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        win = self._make_collapsed_window()
+        try:
+            win._dispatch_event({"event": "say", "text": "Estimated budget is $42."})
+            self.assertFalse(win._expanded)
+            self.assertFalse(win.answer_card.isHidden())
+            self.assertEqual(win.answer_card.parentWidget(), win.floating_cards)
+            self.assertEqual(win.answer_text.text(), "Estimated budget is $42.")
+            win._copy_answer()
+            self.assertEqual(QApplication.clipboard().text(), "Estimated budget is $42.")
+            win._dismiss_answer()
+            self.assertTrue(win.answer_card.isHidden())
+        finally:
+            win.close()
+
+    def test_floating_cards_and_children_are_actually_visible_when_shown_and_confirm_ticks(self) -> None:
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        app = QApplication.instance() or QApplication([])
+        win = self._make_collapsed_window()
+        try:
+            win.show()
+            app.processEvents()
+            self.assertFalse(win._expanded)
+            self.assertFalse(win.floating_cards.isVisible())
+
+            # confirm.request: both container AND child must be isVisible() == True!
+            win._dispatch_event(
+                {
+                    "event": "confirm.request",
+                    "confirm_id": "cf_vis",
+                    "summary": "Send email to Alex?",
+                    "reason": "Sends external email.",
+                    "countdown_s": 30,
+                }
+            )
+            app.processEvents()
+            self.assertTrue(win.floating_cards.isVisible())
+            self.assertTrue(win.confirm_banner.isVisible())
+            self.assertTrue(win._confirm_timer.isActive())
+            win._on_confirm_tick()
+            self.assertTrue(win._confirm_timer.isActive())
+            self.assertTrue(win.confirm_banner.isVisible())
+            win.confirm_dismiss_btn.click()
+            app.processEvents()
+            self.assertFalse(win.confirm_banner.isVisible())
+            self.assertFalse(win.floating_cards.isVisible())
+
+            # consent.required
+            win._dispatch_event({"event": "consent.required", "recipients": ["openrouter.ai"]})
+            app.processEvents()
+            self.assertTrue(win.floating_cards.isVisible())
+            self.assertTrue(win.consent_banner.isVisible())
+            win._reply_consent(False)
+            app.processEvents()
+            self.assertFalse(win.consent_banner.isVisible())
+            self.assertFalse(win.floating_cards.isVisible())
+
+            # _show_answer / say
+            win._show_answer("Estimated budget is $42.", title="Answer", is_error=False)
+            app.processEvents()
+            self.assertTrue(win.floating_cards.isVisible())
+            self.assertTrue(win.answer_card.isVisible())
+            win._dismiss_answer()
+            app.processEvents()
+            self.assertFalse(win.answer_card.isVisible())
+            self.assertFalse(win.floating_cards.isVisible())
+        finally:
+            win.close()
+
+
+class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
+    def _make_window(self, **kwargs):
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+        import freefall_gui  # noqa: PLC0415
+
+        QApplication.instance() or QApplication([])
+        kwargs.setdefault("fake_default", False)
+        kwargs.setdefault("start_expanded", False)
+        kwargs.setdefault("initial_mode", "drive")
+        kwargs.setdefault("warmup_tts", False)
+        return freefall_gui.FreefallWindow(**kwargs)
+
+    def test_mid_flight_steering_via_typed_and_voice_and_stop_command(self) -> None:
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_gen = 1
+
+            # 1. Idle -> dispatches task with queue=False and marks turn active.
+            win.pill_input.setText("Search trains to Barcelona")
+            win._submit_pill_input()
+            self.assertEqual(
+                sent, [{"op": "task", "text": "Search trains to Barcelona", "queue": False}]
+            )
+            self.assertTrue(win._live_turn_active)
+
+            # 2. Active -> typing in pill_input steers instead of spawning/cancelling!
+            win.pill_input.setText("Leaving from Madrid instead")
+            win._submit_pill_input()
+            self.assertEqual(
+                sent[-1], {"op": "steer", "text": "Leaving from Madrid instead"}
+            )
+            self.assertTrue(win._live_turn_active)
+            self.assertEqual(win._live_phase, "acting")
+            self.assertIn("Steered:", win.subchip_label.text())
+
+            # 3. Active -> spoken utterance steers too!
+            win._on_live_speech_start()
+            seq = win._live_utterance_seq
+            win._on_live_stt_result(1, "add four units", 0.09, 900, utt_seq=seq)
+            self.assertEqual(sent[-1], {"op": "steer", "text": "add four units"})
+
+            # 4. task.steered event updates pill title & sub-chip cleanly.
+            win._on_slow_connection_timeout()
+            win._dispatch_event(
+                {"event": "task.steered", "text": "add four units", "title": "4 units from Madrid"}
+            )
+            self.assertEqual(win.pill_task_label.text(), "4 units from Madrid")
+            self.assertIn("4 units from Madrid", win.subchip_label.text())
+            self.assertTrue(win.slow_conn_badge.isHidden())
+
+            # 5. Voice stop word STILL cancels immediately and resets _live_turn_active.
+            win._on_live_speech_start()
+            seq2 = win._live_utterance_seq
+            win._on_live_interim_result(1, seq2, "para", 0.1, 600)
+            self.assertEqual(sent[-1], {"op": "cancel"})
+            self.assertFalse(win._live_turn_active)
+
+            # 6. After cancel (or turn.done), next input starts a fresh task.
+            win.pill_input.setText("Open Firefox")
+            win._submit_pill_input()
+            self.assertEqual(sent[-1], {"op": "task", "text": "Open Firefox", "queue": False})
+            self.assertTrue(win._live_turn_active)
+
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 2})
+            self.assertFalse(win._live_turn_active)
+        finally:
+            win.close()
+
+    def test_warm_persistent_drive_session_reused_without_respawn(self) -> None:
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._start_process = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win.pill_input.setText("Open Telegram")
+            win._submit_pill_input()
+            win._start_process.assert_not_called()
+            self.assertEqual(sent, [{"op": "task", "text": "Open Telegram", "queue": False}])
+        finally:
+            win.close()
+
+    def test_defensive_stt_catches_unexpected_exceptions_and_unblocks_busy(self) -> None:
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        win = self._make_window()
+        try:
+            win._live_active = True
+            win._live_gen = 7
+            win._live_muted = False
+            win._live_interim_busy = False
+            win._log.write = MagicMock()  # type: ignore[method-assign]
+            win._on_live_speech_start()
+
+            with (
+                patch("voice_stt.stt_needs_key", return_value=None),
+                patch(
+                    "voice_stt.transcribe_wav_bytes",
+                    side_effect=AttributeError("'_io.BytesIO' object has no attribute 'msg'"),
+                ),
+            ):
+                win._on_live_interim(b"RIFF0000", 0.09, 600)
+                import time  # noqa: PLC0415
+
+                deadline = time.monotonic() + 2.0
+                while win._live_interim_busy and time.monotonic() < deadline:
+                    QApplication.processEvents()
+                    time.sleep(0.01)
+            self.assertFalse(win._live_interim_busy)
+            self.assertTrue(
+                any("Interim STT error" in str(c) or "Interim STT warning" in str(c) for c in win._log.write.call_args_list)
+            )
+            win._log.write.reset_mock()
+
+            # Utterance worker must also survive unexpected RuntimeError and emit error signal.
+            errs: list[tuple[int, str]] = []
+            win._live_stt_error_sig.connect(lambda g, e: errs.append((g, e)))
+            with (
+                patch("voice_stt.stt_needs_key", return_value=None),
+                patch(
+                    "voice_stt.transcribe_wav_bytes",
+                    side_effect=RuntimeError("boom with sk-supersecret12345678"),
+                ),
+            ):
+                win._on_live_utterance(b"RIFF0000", 0.09, 600)
+                deadline = time.monotonic() + 2.0
+                while not errs and time.monotonic() < deadline:
+                    QApplication.processEvents()
+                    time.sleep(0.01)
+            self.assertEqual(len(errs), 1)
+            self.assertNotIn("sk-supersecret12345678", errs[0][1])
+        finally:
+            win.close()
+
+    def test_echo_suppression_coordinates_tts_and_sound_cues(self) -> None:
+        win = self._make_window()
+        try:
+            suppressed_history: list[bool] = []
+            win._live_mic.set_echo_suppressed = lambda flag: suppressed_history.append(bool(flag))  # type: ignore[method-assign]
+            win._live_active = True
+
+            win._on_live_tts_state(True)
+            self.assertTrue(suppressed_history[-1])
+            win._on_cue_state(True)
+            self.assertTrue(suppressed_history[-1])
+            # Chime finishing while TTS is still speaking MUST keep echo suppression ON!
+            win._on_cue_state(False)
+            self.assertTrue(suppressed_history[-1])
+            # Only when TTS also finishes does echo suppression turn OFF.
+            win._on_live_tts_state(False)
+            self.assertFalse(suppressed_history[-1])
+        finally:
+            win.close()
+
+    def test_confirm_event_plays_confirm_chime_and_hotkey_event_toggles_live(self) -> None:
+        win = self._make_window()
+        try:
+            win._sound_cues.play = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._dispatch_event({"event": "confirm.request", "confirm_id": "c9", "summary": "Send?"})
+            win._sound_cues.play.assert_called()
+            self.assertEqual(win._sound_cues.play.call_args.args[0], "confirm")
+
+            win.toggle_live_mode = MagicMock()  # type: ignore[method-assign]
+            win._dispatch_event({"event": "hotkey.voice"})
+            win.toggle_live_mode.assert_called_once()
+        finally:
+            win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

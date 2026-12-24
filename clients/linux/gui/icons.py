@@ -38,7 +38,12 @@ HOLD = "#FFBB2E"
 HOLD_DEEP = "#E8A010"
 CUTAWAY = "#FF5577"
 LANDED = "#38C98B"
+LIVE = "#22C89B"
 SKY = "#7EAFFF"
+SKYDIVE_BLUE = "#3B82F6"
+SKYDIVE_BLUE_HI = "#60A5FA"
+SKYDIVE_BLUE_DEEP = "#2563EB"
+SKYDIVE_STOP_BG = "#1E222B"
 
 SURFACE_HEX = "#1E2028"
 SURFACE_RGBA = (30, 32, 40, 232)
@@ -58,6 +63,8 @@ def state_color(state: str) -> str:
         return CUTAWAY
     if state == "done":
         return LANDED
+    if state == "live":
+        return LIVE
     return CANOPY
 
 
@@ -68,6 +75,8 @@ def _state_gradient(state: str) -> tuple[str, str, str]:
         return ("#FF7A94", CUTAWAY, "#D93256")
     if state == "done":
         return ("#63DCA6", LANDED, "#20A56D")
+    if state == "live":
+        return ("#FF8C66", CANOPY, LIVE)
     return (CANOPY_HI, CANOPY, CANOPY_DEEP)
 
 
@@ -96,6 +105,14 @@ def _drop_glyph_svg(state: str) -> str:
         return (
             '<path d="M12.3 16.3 L14.9 18.8 L19.8 13.5" fill="none" stroke="#FFFFFF" '
             'stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>'
+        )
+    if state == "live":
+        return (
+            '<circle cx="16.0" cy="16.0" r="1.8" fill="#FFFFFF"/>'
+            '<path d="M12.7 12.9 A4.5 4.5 0 0 0 12.7 19.1 M19.3 12.9 A4.5 4.5 0 0 1 19.3 19.1" '
+            'fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>'
+            '<path d="M10.4 10.6 A7.8 7.8 0 0 0 10.4 21.4 M21.6 10.6 A7.8 7.8 0 0 1 21.6 21.4" '
+            'fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.72"/>'
         )
     if state == "listening":
         return (
@@ -182,6 +199,31 @@ def _ui_svg(name: str, color: str) -> str:
             f'<path d="M5.5 11 A6.5 6.5 0 0 0 18.5 11" {stroke}/>'
             f'<path d="M12 17.5 V21 M8.8 21 H15.2" {stroke}/>'
         ),
+        "live": (
+            f'<circle cx="12" cy="12" r="2.1" {fill}/>'
+            f'<path d="M8.5 8.5 A5 5 0 0 0 8.5 15.5 M15.5 8.5 A5 5 0 0 1 15.5 15.5" {stroke}/>'
+            f'<path d="M5.3 5.3 A9.5 9.5 0 0 0 5.3 18.7 M18.7 5.3 A9.5 9.5 0 0 1 18.7 18.7" {stroke}/>'
+        ),
+        "drive": (
+            f'<path d="M5.5 3.5 L18.5 11.2 L12.4 12.6 L15.4 19.4 L12.7 20.6 L9.7 13.8 L5.5 18.0 Z" {stroke}/>'
+        ),
+        "speaker": (
+            f'<path d="M4.5 9.5 H8.2 L13 5.2 V18.8 L8.2 14.5 H4.5 Z" {stroke}/>'
+            f'<path d="M16.2 9.2 A4.2 4.2 0 0 1 16.2 14.8" {stroke}/>'
+            f'<path d="M18.9 6.6 A7.8 7.8 0 0 1 18.9 17.4" {stroke}/>'
+        ),
+        "speaker_off": (
+            f'<path d="M4.5 9.5 H8.2 L13 5.2 V18.8 L8.2 14.5 H4.5 Z" {stroke}/>'
+            f'<path d="M16.5 9.5 L20.8 14.5 M20.8 9.5 L16.5 14.5" {stroke}/>'
+        ),
+        "optional": (
+            f'<circle cx="12" cy="12" r="7.2" stroke="{color}" stroke-width="1.6" fill="none" opacity="0.72"/>'
+            f'<path d="M8.8 12 H15.2" stroke="{color}" stroke-width="1.6" stroke-linecap="round" opacity="0.72"/>'
+        ),
+        "refresh": (
+            f'<path d="M20 12 A8 8 0 1 1 17.4 6.1" {stroke}/>'
+            f'<path d="M20 4.5 V8.8 H15.7" {stroke}/>'
+        ),
         "chevron-down": f'<path d="M6.5 9.5 L12 15 L17.5 9.5" {stroke}/>',
         "expand": f'<path d="M6.5 9.5 L12 15 L17.5 9.5" {stroke}/>',
         "collapse": f'<path d="M6.5 14.5 L12 9 L17.5 14.5" {stroke}/>',
@@ -231,6 +273,18 @@ def _ui_svg(name: str, color: str) -> str:
         "shield": (
             f'<path d="M12 3.2 L19.2 6.1 V11.4 C19.2 16 16.1 19.6 12 21 '
             f'C7.9 19.6 4.8 16 4.8 11.4 V6.1 Z" {stroke}/>'
+        ),
+        "shield_alert": (
+            f'<path d="M12 3.2 L19.2 6.1 V11.4 C19.2 16 16.1 19.6 12 21 '
+            f'C7.9 19.6 4.8 16 4.8 11.4 V6.1 Z" fill="{color}" opacity="0.22"/>'
+            f'<path d="M12 3.2 L19.2 6.1 V11.4 C19.2 16 16.1 19.6 12 21 '
+            f'C7.9 19.6 4.8 16 4.8 11.4 V6.1 Z" {stroke}/>'
+            f'<path d="M12 8.2 V12.6" {stroke}/>'
+            f'<circle cx="12" cy="15.8" r="1.05" {fill}/>'
+        ),
+        "resize_grip": (
+            f'<path d="M19.5 8.5 L8.5 19.5 M19.5 13.5 L13.5 19.5 M19.5 18.2 L18.2 19.5" '
+            f'stroke="{color}" stroke-width="1.6" stroke-linecap="round" fill="none"/>'
         ),
     }
     body = paths.get(name, paths["dot"])
