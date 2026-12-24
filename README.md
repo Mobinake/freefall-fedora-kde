@@ -22,7 +22,26 @@
 
 Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
-> **Fedora KDE Plasma fork:** This repository (`Mobinake/freefall-fedora-kde`) is a community fork of [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) with Wayland/PipeWire/portal fixes targeted at **Fedora Linux 45 (KDE Plasma 6.8.4, Wayland, PipeWire 1.6.12)**. See [`FEDORA_KDE.md`](FEDORA_KDE.md) for exact component versions, fixes, build steps, and related upstream PRs. For official releases, always use [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall/releases).
+## About This Fork (`Mobinake/freefall-fedora-kde`)
+
+This repository is a community fork of [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) tuned for **Fedora Linux 45 (KDE Plasma 6.8, Wayland, PipeWire 1.6, `xdg-desktop-portal-kde`)**. See [`FEDORA_KDE.md`](FEDORA_KDE.md) for exact component versions, fixes, and build steps. For official upstream releases, always use [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall/releases).
+
+### Differences from upstream (`walidboulanouar/freefall`)
+
+- **Linux / Wayland / PipeWire hardening:** DMA-BUF `mapoffset` and bounds safety, `SPA_PARAM_Buffers` negotiation, PipeWire stream-loss recovery, `GlobalShortcuts` `Session::Closed` handling, and restore-token / symlink hardening for Fedora 45, KDE Plasma 6.8, PipeWire 1.6, and `xdg-desktop-portal-kde`.
+- **Native Linux brain behavior:** `local_platform()` returns `"linux"`, prompts use `px` units and `ctrl+a` shortcuts, macOS-only paths are guarded, and `freefall doctor` runs native Linux checks.
+- **Standalone AppImage packaging:** `clients/linux/packaging/build-appimage.sh` and `AppRun` bundle CPython `3.12.16` together with pinned ONNX Runtime (`[pii-redact]` extra) for local on-device inference.
+- **No sponsor promos:** the third-party upstream sponsor banner has been removed.
+
+### Extra features included in this fork
+
+- **Local on-device PII image redaction ([`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor)):** runs locally via ONNX Runtime immediately after screen capture and before frames enter the brain ring or reach any planner, decider, Live, or MCP model (capture → local PII redaction → model dispatch). Covers 12 PII categories (names, emails, phones, addresses, URLs, companies, repos, handles, channels, IDs, dates, and secrets/passwords/API keys) with irreversible solid opaque black rectangles (`(0, 0, 0)`), fail-closed protection when enabled, SHA-256 verified on-demand download (`freefall pii-model install` or GUI Settings), `freefall doctor` diagnostics, and zero cloud calls for redaction. Model weights are downloaded on demand (not bundled) and carry the upstream **CC BY-NC 4.0** (non-commercial) license.
+- **Native floating PySide6 desktop GUI (`clients/linux/gui/`):** translucent dark-glass buddy pill, expandable command popover, mode selector (`Dry-run | Background | Guide | Fake`), click-only confirmation countdown pill, consent banner, `0600` secrets storage, and KDE system tray.
+- **Built-in voice input and OpenRouter / local Whisper STT:** native `pw-record` / `arecord` capture, OpenRouter Whisper provider (`openrouter:openai/whisper-large-v3-turbo`), plus `openai:`, `openai-compatible:`, and loopback-only `whisper-local`.
+- **Searchable installed applications picker:** live-filtering `.desktop` and Flatpak picker with theme icons and `/proc` running indicators for Private mode.
+- **Official icon, KDE desktop launcher, and native `Meta+Esc` GlobalShortcuts:** `freefall.svg` and `ai.freefall.app.desktop` integration for KWin.
+- **Real-time `--events-json` and fail-closed `--confirm-stdin`:** structured JSONL streaming and interactive confirmation/consent control in `freefall-linux`.
+- **Native Linux `freefall doctor`:** checks Wayland/X11, PipeWire, `xdg-desktop-portal-kde`, AT-SPI, and local PII redaction readiness.
 
 ## Install
 
@@ -32,18 +51,6 @@ Version 0.3.0 (17 Dec 2026) ships for Mac, Windows and Linux. Mac: macOS 14 or l
 
 <p>
   <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>
-</p>
-
-<p align="center">
-  <sub>Special thanks to</sub><br>
-  <a href="https://looot.ai/?utm_source=freefall&utm_medium=readme&utm_campaign=sponsor&utm_content=readme-top">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/looot-banner-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset="assets/sponsors/looot-banner-light.png">
-      <img src="assets/sponsors/looot-banner-light.png" width="640" alt="looot: Give your agent a wallet. 4,500+ APIs to spend it on. Start with $2 free.">
-    </picture>
-  </a><br>
-  <a href="https://github.com/loootai/looot">Star looot on GitHub</a>
 </p>
 
 One line in Terminal (checks the SHA-256 before it installs anything, no sudo):
@@ -130,7 +137,7 @@ text provider and defaults for the others. To test just one model, use
 
 ```mermaid
 flowchart LR
-    S[Screen stream<br/>change-gated, timestamped] --> P
+    S[Screen stream<br/>change-gated, timestamped] --> R[Local PII Redactor<br/>optional ONNX, black boxes] --> P
     V[Voice<br/>partial transcripts] --> D
     D{Decision model<br/>for me? done? risky?} --> P
     P[Planner model<br/>one command per line] -->|each line as it is written| G
@@ -518,6 +525,21 @@ The Windows and Linux previews do the same in the terminal. A run with `--text` 
 
 A local model keeps it all on your Mac. Settings > Privacy switches between the whole screen and Private mode.
 
+### Local PII Image Redaction (on-device)
+
+When enabled, Freefall runs the [`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor) ONNX model locally after screen capture and before frames enter the brain ring or reach any planner, decision, Live, or MCP model. Detected regions across 12 PII categories (names, emails, phones, addresses, URLs, companies, repos, handles, channels, IDs, dates, and secrets/passwords/API keys) are covered with irreversible solid opaque black rectangles (`(0, 0, 0)`).
+
+```bash
+freefall pii-model install                        # download ONNX weights (SHA-256 verified)
+freefall pii-model status                         # verify local installation and readiness
+freefall pii-model redact input.png --out out.png # test redaction on a local image
+FREEFALL_PII_REDACTION=on freefall serve          # or pass --pii-redaction on
+```
+
+- **Fail-closed:** if PII redaction is enabled (`on`) and the model is missing, corrupted, or fails to run, frames are blocked rather than sent unredacted.
+- **Zero cloud calls for redaction:** inference runs locally via ONNX Runtime; model weights are downloaded on demand and never bundled.
+- **Limitations:** the detector is a visual localizer across 12 categories using solid black boxes, not a security boundary against adversarial evasion or missed detections.
+
 ## Safety
 
 Freefall acts for you and stays out of your way, and you can always stop it:
@@ -584,3 +606,5 @@ make test                     # Python tests, then Swift tests (CI runs the same
 MIT. See [LICENSE](LICENSE).
 
 The optional pointer lane talks to [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) by Steelman Labs, whose model and [server code](https://github.com/Steelman-Labs/dexter) are licensed under Apache 2.0. Neither is bundled; you run the server yourself.
+
+The optional on-device PII image redactor uses [`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor) (ONNX weights licensed under **CC BY-NC 4.0**, non-commercial use only; RF-DETR base architecture under Apache 2.0). Weights are not bundled and are downloaded on demand by the user.
