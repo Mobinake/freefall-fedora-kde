@@ -7,18 +7,24 @@ API key values in error messages.
 
 from __future__ import annotations
 
+import http
+import http.client
+import io
 import ipaddress
 import json
 import os
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.response
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -34,10 +40,190 @@ OPENAI_COMPAT_DEFAULT_BASE = "http://localhost:8000/v1"
 WHISPER_LOCAL_DEFAULT_BASE = "http://127.0.0.1:8178/v1"
 
 _BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-+/=]+")
+_STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
 
 
 class SttError(RuntimeError):
     """Error raised when voice recording or transcription fails."""
+
+
+class KeepAliveHttpPool:
+    """Thread-safe persistent HTTP/HTTPS connection pool with single stale-socket retry."""
+
+    def __init__(self, max_idle_per_host: int = 4) -> None:
+        self._max_idle = max(1, max_idle_per_host)
+        self._lock = threading.Lock()
+        self._conns: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
+        self._ssl_ctx = ssl.create_default_context()
+
+    def _checkout(
+        self,
+        key: tuple[str, str, int],
+        timeout: float,
+    ) -> http.client.HTTPConnection:
+        scheme, host, port = key
+        with self._lock:
+            bucket = self._conns.get(key)
+            if bucket:
+                conn = bucket.pop()
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        pass
+                return conn
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _checkin(self, key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        with self._lock:
+            bucket = self._conns.setdefault(key, [])
+            if len(bucket) < self._max_idle:
+                bucket.append(conn)
+                return
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None,
+        headers: Mapping[str, str],
+        timeout: float,
+    ) -> tuple[int, http.client.HTTPMessage, bytes]:
+        status, _reason, resp_headers, data = self.request_with_reason(
+            method, url, body, headers, timeout
+        )
+        return status, resp_headers, data
+
+    def request_with_reason(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None,
+        headers: Mapping[str, str],
+        timeout: float,
+    ) -> tuple[int, str, http.client.HTTPMessage, bytes]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            raise SttError(f"Invalid STT request URL: {url!r}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        key = (scheme, host, port)
+
+        req_headers = dict(headers)
+        if not any(k.lower() == "connection" for k in req_headers):
+            req_headers["Connection"] = "keep-alive"
+
+        for attempt in range(2):
+            conn = self._checkout(key, timeout)
+            try:
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                conn_hdr = (resp.headers.get("Connection") or "").lower()
+                reusable = not resp.will_close and "close" not in conn_hdr and resp.status < 500
+                if reusable:
+                    self._checkin(key, conn)
+                else:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                return resp.status, (resp.reason or ""), resp.headers, data
+            except _STALE_SOCKET_ERRORS:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if attempt == 1:
+                    raise
+            except Exception:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
+        raise SttError("Unreachable keep-alive pool state.")
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._conns.values())
+            self._conns.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+
+_HTTP_POOL = KeepAliveHttpPool()
+
+
+def _proxy_applies(url: str) -> bool:
+    proxies = urllib.request.getproxies()
+    if not proxies:
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    if urllib.request.proxy_bypass(host):
+        return False
+    return bool(proxies.get(parsed.scheme.lower()))
+
+
+class _KeepAliveMixin:
+    def _pool_open(self, req: urllib.request.Request) -> urllib.response.addinfourl:
+        headers = {k: v for k, v in req.header_items()}
+        body = req.data if isinstance(req.data, (bytes, bytearray)) else None
+        if body is not None:
+            body = bytes(body)
+        timeout = getattr(req, "timeout", 30.0)
+        if not isinstance(timeout, (int, float)):
+            timeout = 30.0
+        status, reason, resp_headers, raw = _HTTP_POOL.request_with_reason(
+            req.get_method(),
+            req.full_url,
+            body,
+            headers,
+            float(timeout),
+        )
+        msg = reason
+        if not msg:
+            try:
+                msg = http.HTTPStatus(status).phrase
+            except ValueError:
+                msg = ""
+        resp = urllib.response.addinfourl(io.BytesIO(raw), resp_headers, req.full_url, code=status)
+        # why: urllib.request.HTTPErrorProcessor.http_response reads response.msg on all statuses including 200.
+        resp.msg = msg
+        resp.reason = msg
+        return resp
+
+
+class _KeepAliveHTTPHandler(_KeepAliveMixin, urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> urllib.response.addinfourl:  # type: ignore[override]
+        return self._pool_open(req)
+
+
+class _KeepAliveHTTPSHandler(_KeepAliveMixin, urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> urllib.response.addinfourl:  # type: ignore[override]
+        return self._pool_open(req)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -276,6 +462,9 @@ def _open_json(
         handlers.append(urllib.request.ProxyHandler({}))
     if no_redirect:
         handlers.append(_NoRedirectHandler())
+    if no_proxy or not _proxy_applies(req.full_url):
+        handlers.append(_KeepAliveHTTPHandler())
+        handlers.append(_KeepAliveHTTPSHandler())
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -289,6 +478,11 @@ def _open_json(
             body = raw_err.decode("utf-8", errors="replace").strip()
         except Exception:
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         redacted_body = redact_secret(body or str(exc.reason), secrets)
         detail = redacted_body
         if body:
@@ -320,27 +514,20 @@ def _open_json(
     return parsed
 
 
-def transcribe_file(
-    wav_path: str | Path,
+def transcribe_wav_bytes(
+    wav_bytes: bytes,
     stt_spec: str,
     language: str = "",
     env: Mapping[str, str] | None = None,
     timeout: float = 30.0,
 ) -> str:
-    """Transcribe a recorded WAV file using the configured STT backend."""
+    """Transcribe in-memory WAV bytes using the configured STT backend (no temp file)."""
     vendor, model = parse_stt_spec(stt_spec)
     if vendor == "off":
         raise ValueError("Voice input is disabled in Settings (STT = off).")
-
-    target = Path(wav_path)
-    try:
-        size = target.stat().st_size
-    except OSError as exc:
-        raise SttError("No speech captured.") from exc
-    if size < MIN_WAV_BYTES:
+    if len(wav_bytes) < MIN_WAV_BYTES:
         raise SttError("No speech captured.")
 
-    wav_bytes = target.read_bytes()
     environ = os.environ if env is None else env
     lang = (language or "").strip()
 
@@ -440,3 +627,32 @@ def transcribe_file(
         return str(data.get("text") or "").strip()
 
     raise ValueError(f"Unsupported STT vendor '{vendor}'.")
+
+
+def transcribe_file(
+    wav_path: str | Path,
+    stt_spec: str,
+    language: str = "",
+    env: Mapping[str, str] | None = None,
+    timeout: float = 30.0,
+) -> str:
+    """Transcribe a recorded WAV file using the configured STT backend."""
+    vendor, _ = parse_stt_spec(stt_spec)
+    if vendor == "off":
+        raise ValueError("Voice input is disabled in Settings (STT = off).")
+
+    target = Path(wav_path)
+    try:
+        size = target.stat().st_size
+    except OSError as exc:
+        raise SttError("No speech captured.") from exc
+    if size < MIN_WAV_BYTES:
+        raise SttError("No speech captured.")
+
+    return transcribe_wav_bytes(
+        target.read_bytes(),
+        stt_spec,
+        language=language,
+        env=env,
+        timeout=timeout,
+    )

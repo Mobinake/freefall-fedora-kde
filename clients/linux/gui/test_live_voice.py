@@ -1,0 +1,863 @@
+"""Unit tests for the pure-stdlib always-on live voice, VAD, extractor, STT pool, config, and icons."""
+
+from __future__ import annotations
+
+import array
+import http.client
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import tomllib
+import unittest
+import wave
+from pathlib import Path
+from unittest import mock
+
+GUI_DIR = Path(__file__).resolve().parent
+if str(GUI_DIR) not in sys.path:
+    sys.path.insert(0, str(GUI_DIR))
+
+import config_store  # noqa: E402
+import live_voice  # noqa: E402
+import voice_stt  # noqa: E402
+
+
+def _make_frame(amplitude: int, samples: int = live_voice.FRAME_SAMPLES) -> bytes:
+    """Build an AC alternating signed PCM16 frame (gives exact AC RMS = |amp|/32768, mean = 0)."""
+    data = array.array("h", [amplitude if i % 2 == 0 else -amplitude for i in range(samples)])
+    if sys.byteorder != "little":
+        data.byteswap()
+    return data.tobytes()
+
+
+def _make_dc_frame(amplitude: int, samples: int = live_voice.FRAME_SAMPLES) -> bytes:
+    """Build a constant DC-offset signed PCM16 frame."""
+    data = array.array("h", [amplitude] * samples)
+    if sys.byteorder != "little":
+        data.byteswap()
+    return data.tobytes()
+
+
+def _make_dc_ramp_frame(start: int, end: int, samples: int = live_voice.FRAME_SAMPLES) -> bytes:
+    """Build a linear DC-biased ramp signed PCM16 frame (simulating hardware wake transient)."""
+    if samples <= 1:
+        vals = [start]
+    else:
+        vals = [int(start + (end - start) * i / (samples - 1)) for i in range(samples)]
+    data = array.array("h", vals)
+    if sys.byteorder != "little":
+        data.byteswap()
+    return data.tobytes()
+
+
+class AudioUtilsTests(unittest.TestCase):
+    def test_pcm_rms_values(self) -> None:
+        self.assertEqual(live_voice.pcm_rms(b""), 0.0)
+        self.assertEqual(live_voice.pcm_rms(_make_frame(0)), 0.0)
+        loud = live_voice.pcm_rms(_make_frame(16384))
+        self.assertAlmostEqual(loud, 0.5, places=3)
+        full = live_voice.pcm_rms(_make_frame(32767))
+        self.assertGreater(full, 0.99)
+        self.assertLessEqual(full, 1.0)
+        # Constant DC frames have 0.0 AC-coupled RMS and non-zero normalized mean.
+        self.assertAlmostEqual(live_voice.pcm_rms(_make_dc_frame(32767)), 0.0, places=6)
+        self.assertAlmostEqual(live_voice.pcm_rms(_make_dc_frame(-32768)), 0.0, places=6)
+        rms, mean = live_voice.pcm_stats(_make_dc_frame(16384))
+        self.assertAlmostEqual(rms, 0.0, places=6)
+        self.assertAlmostEqual(mean, 0.5, places=3)
+
+    def test_pcm_to_wav_bytes_valid_header(self) -> None:
+        pcm = _make_frame(1200, live_voice.FRAME_SAMPLES * 2)
+        wav_bytes = live_voice.pcm_to_wav_bytes(pcm, sample_rate=16000)
+        self.assertTrue(wav_bytes.startswith(b"RIFF"))
+        self.assertEqual(len(wav_bytes), 44 + len(pcm))
+        with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
+            self.assertEqual(reader.getnchannels(), 1)
+            self.assertEqual(reader.getsampwidth(), 2)
+            self.assertEqual(reader.getframerate(), 16000)
+            self.assertEqual(reader.readframes(reader.getnframes()), pcm)
+
+
+class VadStateMachineTests(unittest.TestCase):
+    def test_default_vad_config_is_fast_for_realtime_drive(self) -> None:
+        cfg = live_voice.VadConfig()
+        self.assertAlmostEqual(cfg.min_speech_rms, 0.012, places=4)
+        self.assertEqual(cfg.onset_frames, 2)
+        self.assertEqual(cfg.min_speech_frames, 7)
+        self.assertEqual(cfg.silence_frames, 13)
+        self.assertEqual(cfg.warmup_frames, 14)
+        self.assertEqual(cfg.dc_cooldown_frames, 4)
+
+    def test_speech_with_preroll_and_fast_silence_finalization(self) -> None:
+        vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0))
+        silence = _make_frame(100)  # ~0.003 RMS
+        speech = _make_frame(2000)  # ~0.061 RMS
+
+        # Feed 15 silent frames to fill the 10-frame pre-roll buffer.
+        for _ in range(15):
+            ev = vad.feed(silence)
+            self.assertFalse(ev.speaking)
+            self.assertFalse(ev.speech_started)
+            self.assertIsNone(ev.utterance_pcm)
+            self.assertIsNone(ev.interim_pcm)
+
+        # First speech frame must not start yet (onset_frames=2).
+        ev = vad.feed(speech)
+        self.assertFalse(ev.speaking)
+        self.assertFalse(ev.speech_started)
+
+        # 2nd speech frame starts speech and includes pre-roll.
+        ev = vad.feed(speech)
+        self.assertTrue(ev.speaking)
+        self.assertTrue(ev.speech_started)
+        self.assertIsNone(ev.utterance_pcm)
+
+        # 10 more speech frames -> 12 active frames total (360ms >= 210ms min, < 450ms interim min).
+        for _ in range(10):
+            ev = vad.feed(speech)
+            self.assertTrue(ev.speaking)
+            self.assertIsNone(ev.utterance_pcm)
+            self.assertIsNone(ev.interim_pcm)
+
+        # 12 silent frames do not end yet (silence_frames=13).
+        for _ in range(12):
+            ev = vad.feed(silence)
+            self.assertTrue(ev.speaking)
+            self.assertIsNone(ev.utterance_pcm)
+
+        # 13th silent frame finalizes utterance: 10 pre-roll + 12 speech + 13 silence = 35 frames.
+        ev = vad.feed(silence)
+        self.assertFalse(ev.speaking)
+        self.assertIsNotNone(ev.utterance_pcm)
+        assert ev.utterance_pcm is not None
+        self.assertEqual(len(ev.utterance_pcm), 35 * live_voice.FRAME_BYTES)
+        self.assertEqual(ev.speech_ms, 12 * live_voice.FRAME_MS)
+        self.assertAlmostEqual(ev.peak_rms, 2000 / 32768.0, places=3)
+        self.assertEqual(ev.utterance_pcm[: live_voice.FRAME_BYTES], silence)
+        self.assertEqual(
+            ev.utterance_pcm[10 * live_voice.FRAME_BYTES : 11 * live_voice.FRAME_BYTES],
+            speech,
+        )
+
+    def test_interim_snapshot_on_micro_pause_without_affecting_final_pcm(self) -> None:
+        vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0))
+        silence = _make_frame(80)
+        speech = _make_frame(2000)
+
+        for _ in range(5):
+            vad.feed(silence)
+
+        # 16 speech frames (480ms >= 450ms interim min).
+        for _ in range(16):
+            ev = vad.feed(speech)
+            self.assertIsNone(ev.interim_pcm)
+
+        # 5 quiet frames (150ms < 180ms micro-pause).
+        for _ in range(5):
+            ev = vad.feed(silence)
+            self.assertIsNone(ev.interim_pcm)
+
+        # 6th quiet frame (180ms) emits an interim snapshot!
+        ev = vad.feed(silence)
+        self.assertTrue(ev.speaking)
+        self.assertIsNotNone(ev.interim_pcm)
+        self.assertIsNone(ev.utterance_pcm)
+        assert ev.interim_pcm is not None
+        self.assertEqual(len(ev.interim_pcm), (5 + 16 + 6) * live_voice.FRAME_BYTES)
+
+        # Next quiet frames in same micro-pause must NOT re-emit interim.
+        for _ in range(3):
+            ev = vad.feed(silence)
+            self.assertIsNone(ev.interim_pcm)
+
+        # Resuming speech and hitting a second micro-pause emits an updated snapshot.
+        for _ in range(4):
+            ev = vad.feed(speech)
+            self.assertIsNone(ev.interim_pcm)
+        for _ in range(5):
+            ev = vad.feed(silence)
+            self.assertIsNone(ev.interim_pcm)
+        ev = vad.feed(silence)
+        self.assertIsNotNone(ev.interim_pcm)
+        assert ev.interim_pcm is not None
+        self.assertEqual(len(ev.interim_pcm), (5 + 16 + 9 + 4 + 6) * live_voice.FRAME_BYTES)
+
+        # Finalize utterance: must contain complete uninterrupted audio.
+        final_ev = None
+        for _ in range(10):
+            ev = vad.feed(silence)
+            if ev.utterance_pcm is not None:
+                final_ev = ev
+                break
+        self.assertIsNotNone(final_ev)
+        assert final_ev is not None and final_ev.utterance_pcm is not None
+        self.assertIsNone(final_ev.interim_pcm)
+        self.assertEqual(len(final_ev.utterance_pcm), (5 + 16 + 9 + 4 + 13) * live_voice.FRAME_BYTES)
+
+    def test_interim_snapshot_on_continuous_speech_interval(self) -> None:
+        vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0))
+        speech = _make_frame(2000)
+
+        interim_counts: list[int] = []
+        # Feed 110 continuous speech frames (~3.3s): expect interim at frame 50 and frame 100.
+        for i in range(1, 111):
+            ev = vad.feed(speech)
+            if ev.interim_pcm is not None:
+                interim_counts.append(i)
+
+        self.assertEqual(len(interim_counts), 2)
+        self.assertGreaterEqual(interim_counts[0], 50)
+        self.assertLessEqual(interim_counts[0], 52)
+        self.assertGreaterEqual(interim_counts[1] - interim_counts[0], 50)
+
+    def test_click_rejection_and_short_utterance_discard(self) -> None:
+        vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0))
+        silence = _make_frame(50)
+        click = _make_frame(5000)
+
+        # Single loud frame (30ms < 60ms onset) never triggers speaking.
+        ev = vad.feed(click)
+        self.assertFalse(ev.speaking)
+        vad.feed(silence)
+
+        # 5 speech frames (150ms < 210ms min) start speaking but discard on silence.
+        for _ in range(5):
+            vad.feed(click)
+        self.assertTrue(vad.speaking)
+        emitted = None
+        for _ in range(20):
+            ev = vad.feed(silence)
+            if ev.utterance_pcm is not None:
+                emitted = ev.utterance_pcm
+        self.assertIsNone(emitted)
+        self.assertFalse(vad.speaking)
+
+    def test_max_utterance_cap_forces_finalization(self) -> None:
+        cfg = live_voice.VadConfig(
+            pre_roll_frames=2,
+            onset_frames=2,
+            silence_frames=10,
+            min_speech_frames=3,
+            max_utterance_frames=12,
+            warmup_frames=0,
+            dc_cooldown_frames=0,
+        )
+        vad = live_voice.VadStateMachine(cfg)
+        speech = _make_frame(2000)
+
+        emitted = None
+        for _ in range(15):
+            ev = vad.feed(speech)
+            if ev.utterance_pcm is not None:
+                emitted = ev.utterance_pcm
+                break
+        self.assertIsNotNone(emitted)
+        assert emitted is not None
+        self.assertEqual(len(emitted), 12 * live_voice.FRAME_BYTES)
+
+    def test_echo_suppression_raises_threshold_but_allows_barge_in(self) -> None:
+        vad = live_voice.VadStateMachine()
+        normal_speech = _make_frame(1200)  # ~0.037 RMS (above normal 0.012, below echo 0.06)
+        barge_in = _make_frame(3500)  # ~0.107 RMS (above echo 0.06)
+
+        vad.set_echo_suppressed(True)
+        floor_before = vad.noise_floor
+        for _ in range(60):
+            ev = vad.feed(normal_speech)
+            self.assertFalse(ev.speaking)
+            self.assertIsNone(ev.interim_pcm)
+        self.assertEqual(vad.noise_floor, floor_before)
+
+        for _ in range(2):
+            ev = vad.feed(barge_in)
+        self.assertTrue(ev.speaking)
+        self.assertTrue(ev.speech_started)
+
+    def test_muted_drops_frames_and_resets_interim_state(self) -> None:
+        vad = live_voice.VadStateMachine()
+        speech = _make_frame(2500)
+        for _ in range(20):
+            vad.feed(speech)
+        self.assertTrue(vad.speaking)
+
+        vad.set_muted(True)
+        self.assertFalse(vad.speaking)
+        ev = vad.feed(speech)
+        self.assertEqual(ev.level, 0.0)
+        self.assertFalse(ev.speaking)
+        self.assertIsNone(ev.utterance_pcm)
+        self.assertIsNone(ev.interim_pcm)
+
+    def test_dc_offset_saturated_frames_rejected_without_onset_or_noise_floor_bump(self) -> None:
+        vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0))
+        floor_before = vad.noise_floor
+        dc_frames = [
+            _make_dc_frame(32767),
+            _make_dc_frame(-32768),
+            _make_dc_ramp_frame(15000, 25000),
+            _make_dc_ramp_frame(20000, 32000),
+        ]
+        for frame in dc_frames * 10:
+            ev = vad.feed(frame)
+            self.assertEqual(ev.level, 0.0)
+            self.assertFalse(ev.speaking)
+            self.assertFalse(ev.speech_started)
+            self.assertIsNone(ev.utterance_pcm)
+            self.assertIsNone(ev.interim_pcm)
+        self.assertEqual(vad.noise_floor, floor_before)
+
+        # Real AC speech immediately triggers onset normally after DC transients clear.
+        ac_speech = _make_frame(2000)
+        vad.feed(ac_speech)
+        ev = vad.feed(ac_speech)
+        self.assertTrue(ev.speaking)
+        self.assertTrue(ev.speech_started)
+
+    def test_amd_suspend_wake_transient_never_triggers_false_onset(self) -> None:
+        def _stats_frame(mean: float, ac_rms: float) -> bytes:
+            n = live_voice.FRAME_SAMPLES
+            vals = []
+            for i in range(n):
+                delta = ac_rms if i % 2 == 0 else -ac_rms
+                sample = max(-32768, min(32767, int(round((mean + delta) * 32768.0))))
+                vals.append(sample)
+            data = array.array("h", vals)
+            if sys.byteorder != "little":
+                data.byteswap()
+            return data.tobytes()
+
+        # Real-world AMD Ryzen PipeWire pw-record --raw wake trace.
+        wake_frames = [
+            *[_make_dc_frame(32767) for _ in range(6)],
+            _stats_frame(0.755, 0.226),
+            _stats_frame(-0.0639, 0.2094),  # zero-crossing swing bypasses abs(mean) > 0.25
+            _stats_frame(-0.659, 0.18),
+            _stats_frame(-0.9787, 0.05),
+            _stats_frame(-0.10, 0.03),
+            _stats_frame(-0.01, 0.008),
+        ]
+        quiet_room = _stats_frame(0.001, 0.002)
+
+        vad = live_voice.VadStateMachine()
+        floor_before = vad.noise_floor
+        started_count = 0
+        for idx, frame in enumerate([*wake_frames, *([quiet_room] * 30)]):
+            ev = vad.feed(frame)
+            if idx < len(wake_frames):
+                # Warmup and DC cooldown must blank the wake transient completely.
+                self.assertEqual(ev.level, 0.0)
+            if ev.speech_started:
+                started_count += 1
+            self.assertFalse(ev.speaking)
+        self.assertEqual(started_count, 0)
+        self.assertLessEqual(vad.noise_floor, floor_before)
+
+        # Real speech after warmup must still detect immediately and finalize cleanly.
+        speech = _make_frame(2000)
+        ev1 = vad.feed(speech)
+        ev2 = vad.feed(speech)
+        self.assertFalse(ev1.speech_started)
+        self.assertTrue(ev2.speech_started)
+        self.assertTrue(ev2.speaking)
+
+    def test_mid_session_dc_zero_crossing_swing_blocked_by_cooldown(self) -> None:
+        def _stats_frame(mean: float, ac_rms: float) -> bytes:
+            n = live_voice.FRAME_SAMPLES
+            vals = [
+                max(-32768, min(32767, int(round((mean + (ac_rms if i % 2 == 0 else -ac_rms)) * 32768.0))))
+                for i in range(n)
+            ]
+            data = array.array("h", vals)
+            if sys.byteorder != "little":
+                data.byteswap()
+            return data.tobytes()
+
+        vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0))
+        quiet = _stats_frame(0.0, 0.002)
+        for _ in range(5):
+            vad.feed(quiet)
+
+        # Rail swing AFTER warmup: DC high -> zero-crossing AC burst -> DC low -> quiet.
+        glitch = [
+            _make_dc_frame(32767),
+            _stats_frame(0.755, 0.226),
+            _stats_frame(-0.0639, 0.2094),
+            _stats_frame(-0.04, 0.19),
+            _stats_frame(-0.659, 0.18),
+            _stats_frame(-0.9787, 0.05),
+        ]
+        floor_before = vad.noise_floor
+        for frame in [*glitch, *([quiet] * 10)]:
+            ev = vad.feed(frame)
+            self.assertFalse(ev.speech_started)
+            self.assertFalse(ev.speaking)
+        self.assertLessEqual(vad.noise_floor, floor_before)
+
+    def test_reset_rearms_warmup_frames(self) -> None:
+        vad = live_voice.VadStateMachine()
+        speech = _make_frame(2500)
+        for _ in range(vad.config.warmup_frames + 2):
+            vad.feed(speech)
+        self.assertTrue(vad.speaking)
+
+        vad.reset()
+        self.assertFalse(vad.speaking)
+        for _ in range(vad.config.warmup_frames):
+            ev = vad.feed(speech)
+            self.assertEqual(ev.level, 0.0)
+            self.assertFalse(ev.speaking)
+            self.assertFalse(ev.speech_started)
+        vad.feed(speech)
+        ev = vad.feed(speech)
+        self.assertTrue(ev.speech_started)
+
+
+class StreamingActionExtractorTests(unittest.TestCase):
+    def test_spanish_sequential_clauses_dispatch_mid_speech_without_duplicates(self) -> None:
+        ext = live_voice.StreamingActionExtractor()
+
+        # Partial fragment alone must NOT dispatch.
+        self.assertEqual(ext.extract_interim("Abrí"), [])
+        self.assertEqual(ext.extract_interim("Abrí youtube y"), ["Abrí youtube"])
+
+        # Same prefix re-appearing must NOT re-dispatch.
+        self.assertEqual(ext.extract_interim("Abrí YouTube y buscá"), [])
+
+        # Second clause completed by connector dispatches only the new clause.
+        self.assertEqual(
+            ext.extract_interim("Abrí YouTube y buscá gatitos, luego"),
+            ["buscá gatitos"],
+        )
+
+        # Final strips already-dispatched prefix (tolerating minor punctuation/accent drift).
+        self.assertEqual(
+            ext.extract_final("Abri YouTube y busca gatitos luego bajá un poco."),
+            "bajá un poco",
+        )
+
+    def test_english_clauses_and_punctuation_boundaries(self) -> None:
+        ext = live_voice.StreamingActionExtractor()
+        self.assertEqual(
+            ext.extract_interim("Open Firefox, and search for weather. Close"),
+            ["Open Firefox", "search for weather"],
+        )
+        self.assertEqual(
+            ext.extract_final("Open Firefox and search for weather. Close the tab!"),
+            "Close the tab",
+        )
+
+    def test_decimal_number_does_not_split_clause(self) -> None:
+        ext = live_voice.StreamingActionExtractor()
+        self.assertEqual(ext.extract_interim("Set volume to 50.5 percent"), [])
+        self.assertEqual(
+            ext.extract_final("Set volume to 50.5 percent"),
+            "Set volume to 50.5 percent",
+        )
+
+    def test_skips_bare_connectors_and_incomplete_trailing_verb(self) -> None:
+        ext = live_voice.StreamingActionExtractor()
+        self.assertEqual(ext.extract_interim("y después"), [])
+        self.assertEqual(ext.extract_interim("abrí,"), [])
+        self.assertEqual(ext.extract_interim("then"), [])
+        self.assertEqual(ext.extract_final("abrí"), "abrí")
+
+    def test_stable_4_word_action_phrase_dispatches_on_pause(self) -> None:
+        ext = live_voice.StreamingActionExtractor()
+        # First call without pause holds back unpunctuated clause.
+        self.assertEqual(ext.extract_interim("abrí el navegador firefox"), [])
+        # Micro-pause confirms it and dispatches.
+        self.assertEqual(
+            ext.extract_interim("abrí el navegador firefox", is_pause=True),
+            ["abrí el navegador firefox"],
+        )
+        # Final with identical text yields None (already dispatched).
+        self.assertIsNone(ext.extract_final("Abrí el navegador Firefox."))
+
+    def test_reset_allows_same_phrase_in_next_utterance(self) -> None:
+        ext = live_voice.StreamingActionExtractor()
+        self.assertEqual(ext.extract_interim("Abrí YouTube y"), ["Abrí YouTube"])
+        ext.reset()
+        self.assertEqual(ext.extract_interim("Abrí YouTube y"), ["Abrí YouTube"])
+        self.assertIsNone(ext.extract_final("Abrí YouTube y"))
+
+    def test_final_handles_slight_whisper_wording_drift_in_prefix(self) -> None:
+        ext = live_voice.StreamingActionExtractor()
+        self.assertEqual(
+            ext.extract_interim("Hacé clic en el botón guardar y"),
+            ["Hacé clic en el botón guardar"],
+        )
+        # Whisper slightly changes "Hacé" -> "Hace" and drops accent on "botón".
+        self.assertEqual(
+            ext.extract_final("Hace clic en el boton guardar y cerrá la ventana"),
+            "cerrá la ventana",
+        )
+
+    def test_conversational_spanish_request_dispatches_on_pause(self) -> None:
+        ext = live_voice.StreamingActionExtractor()
+        self.assertEqual(
+            ext.extract_interim("hablame sobre el clima hoy", is_pause=True),
+            ["hablame sobre el clima hoy"],
+        )
+        self.assertIsNone(ext.extract_final("Hablame sobre el clima hoy."))
+
+
+class TextFilterTests(unittest.TestCase):
+    def test_is_likely_hallucination(self) -> None:
+        self.assertTrue(live_voice.is_likely_hallucination("", 0.05, 1000))
+        self.assertTrue(live_voice.is_likely_hallucination("...", 0.05, 1000))
+        self.assertTrue(live_voice.is_likely_hallucination("Thank you.", 0.02, 800))
+        self.assertTrue(live_voice.is_likely_hallucination("Thanks for watching!", 0.05, 300))
+        self.assertTrue(live_voice.is_likely_hallucination("subtitles by amara.org", 0.02, 900))
+        self.assertTrue(live_voice.is_likely_hallucination("Gracias.", 0.02, 800))
+        self.assertTrue(live_voice.is_likely_hallucination("Suscríbete", 0.02, 800))
+
+        self.assertFalse(live_voice.is_likely_hallucination("Thank you.", 0.08, 900))
+        self.assertFalse(live_voice.is_likely_hallucination("open youtube", 0.02, 300))
+        self.assertFalse(live_voice.is_likely_hallucination("para", 0.02, 300))
+
+    def test_is_voice_stop_command_positive_and_negative(self) -> None:
+        for phrase in (
+            "stop",
+            "STOP!",
+            "cancel",
+            "para",
+            "pará",
+            "detente",
+            "detener",
+            "frena",
+            "frená",
+            "cancela",
+            "cancelá",
+            "cancelar",
+            "espera",
+            "esperá",
+            "basta",
+            "callate",
+            "cállate",
+            "para ya",
+            "stop now",
+            "freefall stop",
+            "Freefall, pará.",
+        ):
+            self.assertTrue(live_voice.is_voice_stop_command(phrase), f"expected stop for {phrase!r}")
+
+        for phrase in (
+            "",
+            "open a video about how to stop procrastinating",
+            "para abrir youtube hace click",
+            "don't stop the music",
+            "open firefox",
+        ):
+            self.assertFalse(live_voice.is_voice_stop_command(phrase), f"expected non-stop for {phrase!r}")
+
+
+class DiscoveryAndLiveMicTests(unittest.TestCase):
+    def test_find_live_capture_cmd_includes_raw_flag(self) -> None:
+        def fake_which(name: str) -> str | None:
+            return f"/usr/bin/{name}" if name in ("pw-record", "arecord") else None
+
+        with mock.patch("live_voice.shutil.which", side_effect=fake_which):
+            self.assertEqual(
+                live_voice.find_live_capture_cmd(),
+                ["pw-record", "--raw", "--format=s16", "--rate=16000", "--channels=1", "-"],
+            )
+
+        with mock.patch("live_voice.shutil.which", side_effect=lambda n: "/usr/bin/arecord" if n == "arecord" else None):
+            self.assertEqual(
+                live_voice.find_live_capture_cmd(),
+                ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"],
+            )
+
+        with mock.patch("live_voice.shutil.which", return_value=None):
+            self.assertIsNone(live_voice.find_live_capture_cmd())
+
+    def test_live_mic_reports_stderr_on_unexpected_exit(self) -> None:
+        errors: list[str] = []
+        done = threading.Event()
+
+        def on_err(msg: str) -> None:
+            errors.append(msg)
+            done.set()
+
+        stream = live_voice.LiveMicStream(
+            on_error=on_err,
+            capture_cmd=[
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('pipewire boom\\n'); sys.exit(2)",
+            ],
+        )
+        self.assertTrue(stream.start())
+        self.assertTrue(done.wait(timeout=2.0))
+        stream.stop()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("pipewire boom", errors[0])
+
+    def test_live_mic_emits_on_interim_callback(self) -> None:
+        interims: list[tuple[bytes, float, int]] = []
+        finals: list[tuple[bytes, float, int]] = []
+        finished = threading.Event()
+
+        speech = _make_frame(2200)
+        silence = _make_frame(50)
+        raw_audio = silence * 4 + speech * 18 + silence * 15
+
+        stream = live_voice.LiveMicStream(
+            on_interim=lambda wav, rms, ms: interims.append((wav, rms, ms)),
+            on_utterance=lambda wav, rms, ms: (finals.append((wav, rms, ms)), finished.set()),
+            vad_config=live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0),
+            capture_cmd=[
+                sys.executable,
+                "-c",
+                f"import sys; sys.stdout.buffer.write({raw_audio!r}); sys.stdout.buffer.flush()",
+            ],
+        )
+        self.assertTrue(stream.start())
+        self.assertTrue(finished.wait(timeout=3.0))
+        stream.stop()
+        self.assertGreaterEqual(len(interims), 1)
+        self.assertTrue(interims[0][0].startswith(b"RIFF"))
+        self.assertEqual(len(finals), 1)
+
+    def test_discover_piper_voice_prefers_spanish_and_parses_rate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            en_model = vdir / "en_US-lessac-medium.onnx"
+            es_model = vdir / "es_ES-davefx-medium.onnx"
+            en_model.write_bytes(b"fake")
+            es_model.write_bytes(b"fake")
+            (vdir / "es_ES-davefx-medium.onnx.json").write_text(
+                json.dumps({"audio": {"sample_rate": 16000}}),
+                encoding="utf-8",
+            )
+            found = live_voice.discover_piper_voice(vdir)
+            self.assertEqual(found, (es_model, 16000))
+
+            (vdir / "es_ES-davefx-medium.onnx.json").unlink()
+            self.assertEqual(live_voice.read_piper_sample_rate(es_model), 22050)
+
+            es_model.unlink()
+            self.assertEqual(live_voice.discover_piper_voice(vdir), (en_model, 22050))
+
+    def test_local_speaker_safe_noop_when_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            speaker = live_voice.LocalSpeaker(
+                piper_bin="",
+                voices_dir=Path(tmp),
+                player_cmd_fn=lambda _rate: None,
+                espeak_bin="",
+            )
+            self.assertFalse(speaker.is_available())
+            self.assertFalse(speaker.speak("hola"))
+            speaker.interrupt()
+            speaker.set_muted(True)
+            speaker.set_muted(False)
+            speaker.shutdown()
+
+    def test_find_player_cmd_prefers_pw_play(self) -> None:
+        with mock.patch("tts_engine.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-play", "aplay") else None):
+            self.assertEqual(
+                live_voice.find_player_cmd(22050),
+                ["pw-play", "--raw", "--format=s16", "--rate=22050", "--channels=1", "-"],
+            )
+        with mock.patch("tts_engine.shutil.which", side_effect=lambda n: "/usr/bin/aplay" if n == "aplay" else None):
+            self.assertEqual(
+                live_voice.find_player_cmd(16000),
+                ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"],
+            )
+
+    def test_live_mic_read_loop_handles_closed_stdout_value_error(self) -> None:
+        errors: list[str] = []
+        stream = live_voice.LiveMicStream(on_error=errors.append)
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        fake_stdout = mock.MagicMock()
+        fake_stdout.read.side_effect = ValueError("read of closed file")
+        fake_stdout.close.side_effect = ValueError("I/O operation on closed file")
+        fake_proc.stdout = fake_stdout
+
+        stream._stop_event.set()
+        stream._read_loop(fake_proc)
+        self.assertEqual(errors, [])
+
+
+class VoiceSttKeepAliveAndBytesTests(unittest.TestCase):
+    def test_transcribe_wav_bytes_posts_without_temp_file(self) -> None:
+        wav_bytes = live_voice.pcm_to_wav_bytes(_make_frame(500, 16000))
+        captured: dict[str, object] = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"text": "  abrí firefox "}).encode("utf-8")
+
+        class _FakeOpener:
+            def open(self, req, timeout=30.0):
+                captured["url"] = req.full_url
+                captured["body"] = req.data
+                return _FakeResp()
+
+        with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            text = voice_stt.transcribe_wav_bytes(
+                wav_bytes,
+                "openrouter:openai/whisper-large-v3-turbo",
+                language="es",
+                env={"OPENROUTER_API_KEY": "sk-or-test-key"},
+            )
+        self.assertEqual(text, "abrí firefox")
+        self.assertEqual(captured["url"], "https://openrouter.ai/api/v1/audio/transcriptions")
+        assert isinstance(captured["body"], bytes)
+        self.assertIn(wav_bytes, captured["body"])
+
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_wav_bytes(
+                b"RIFF123",
+                "openrouter:openai/whisper-large-v3-turbo",
+                env={"OPENROUTER_API_KEY": "sk-or-test-key"},
+            )
+
+    def test_keep_alive_pool_reuses_connection_and_retries_stale_socket(self) -> None:
+        pool = voice_stt.KeepAliveHttpPool()
+        created: list[mock.MagicMock] = []
+
+        def make_conn(stale_first: bool = False) -> mock.MagicMock:
+            conn = mock.MagicMock()
+            conn.sock = mock.MagicMock()
+            resp = mock.MagicMock()
+            resp.status = 200
+            resp.reason = "OK"
+            resp.will_close = False
+            resp.headers = http.client.HTTPMessage()
+            resp.read.return_value = b'{"text":"ok"}'
+            if stale_first:
+                conn.getresponse.side_effect = http.client.RemoteDisconnected("stale")
+            else:
+                conn.getresponse.return_value = resp
+            created.append(conn)
+            return conn
+
+        with mock.patch("http.client.HTTPSConnection", side_effect=[make_conn(False), make_conn(False)]):
+            st1, _, b1 = pool.request("POST", "https://openrouter.ai/api/v1/audio/transcriptions", b"a", {}, 5.0)
+            st2, _, b2 = pool.request("POST", "https://openrouter.ai/api/v1/audio/transcriptions", b"b", {}, 5.0)
+            self.assertEqual((st1, b1), (200, b'{"text":"ok"}'))
+            self.assertEqual((st2, b2), (200, b'{"text":"ok"}'))
+            # Both requests reused the very first connection!
+            self.assertEqual(created[0].request.call_count, 2)
+            self.assertEqual(created[1].request.call_count, 0)
+
+            # Force stale socket on pooled connection -> pool closes it and retries once on fresh conn.
+            created[0].getresponse.side_effect = http.client.RemoteDisconnected("closed by peer")
+            st3, _, b3 = pool.request("POST", "https://openrouter.ai/api/v1/audio/transcriptions", b"c", {}, 5.0)
+            self.assertEqual((st3, b3), (200, b'{"text":"ok"}'))
+            created[0].close.assert_called()
+            self.assertEqual(created[1].request.call_count, 1)
+        pool.close_all()
+
+
+class ConfigStoreTtsAndGeometryTests(unittest.TestCase):
+    def test_read_config_defaults_include_tts_and_window_geometry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config_store.read_config(Path(tmp) / "missing.toml")
+            self.assertEqual(cfg["tts"], "piper")
+            self.assertIs(cfg["tts_enabled"], True)
+            self.assertAlmostEqual(cfg["tts_rate"], 1.1, places=2)
+            self.assertEqual(cfg["window_width"], 0)
+            self.assertEqual(cfg["window_height"], 0)
+
+    def test_write_config_roundtrip_preserves_comments_and_unknown_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                "# user comment\n"
+                'provider = "openrouter:old"\n'
+                'custom_flag = "keep-me"\n'
+                "\n"
+                "[extra]\n"
+                "answer = 42\n",
+                encoding="utf-8",
+            )
+            config_store.write_config(
+                "openrouter:new",
+                "local",
+                1920,
+                cfg_path,
+                tts="openai:gpt-4o-mini-tts",
+                tts_enabled=False,
+                tts_rate=1.35,
+                window_width=640,
+                window_height=520,
+            )
+            rendered = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("# user comment", rendered)
+            self.assertIn('custom_flag = "keep-me"', rendered)
+            self.assertIn("[extra]", rendered)
+            self.assertIn("answer = 42", rendered)
+
+            parsed = tomllib.loads(rendered)
+            self.assertIs(parsed["tts_enabled"], False)
+            cfg = config_store.read_config(cfg_path)
+            self.assertEqual(cfg["tts"], "openai:gpt-4o-mini-tts")
+            self.assertIs(cfg["tts_enabled"], False)
+            self.assertAlmostEqual(cfg["tts_rate"], 1.35, places=2)
+            self.assertEqual(cfg["window_width"], 640)
+            self.assertEqual(cfg["window_height"], 520)
+
+    def test_clamping_tts_rate_and_window_geometry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            config_store.write_config(
+                "fake:demo",
+                "local",
+                1920,
+                cfg_path,
+                tts_rate=5.0,
+                window_width=120,
+                window_height=9999,
+            )
+            cfg = config_store.read_config(cfg_path)
+            self.assertAlmostEqual(cfg["tts_rate"], 2.0, places=2)
+            self.assertEqual(cfg["window_width"], 360)
+            self.assertEqual(cfg["window_height"], 1200)
+
+            config_store.write_config(
+                "fake:demo",
+                "local",
+                1920,
+                cfg_path,
+                tts_rate=0.1,
+                window_width=0,
+                window_height=0,
+            )
+            cfg2 = config_store.read_config(cfg_path)
+            self.assertAlmostEqual(cfg2["tts_rate"], 0.6, places=2)
+            self.assertEqual(cfg2["window_width"], 0)
+            self.assertEqual(cfg2["window_height"], 0)
+
+
+class ResizeGripIconTests(unittest.TestCase):
+    def test_resize_grip_svg_is_distinct(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtGui import QGuiApplication  # noqa: PLC0415
+            import icons  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+
+        _app = QGuiApplication.instance() or QGuiApplication([])
+        grip = icons._ui_svg("resize_grip", "#FFFFFF")
+        fallback = icons._ui_svg("__nonexistent__", "#FFFFFF")
+        self.assertIn("<svg", grip)
+        self.assertNotEqual(grip, fallback)
+        self.assertTrue(not icons.ui_icon("resize_grip", "#FFFFFF", 16).isNull() or not icons._HAS_QT_SVG)
+
+
+if __name__ == "__main__":
+    unittest.main()
