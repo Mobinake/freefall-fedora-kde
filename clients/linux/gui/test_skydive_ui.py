@@ -521,8 +521,8 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             win._log.write.reset_mock()
 
             # Utterance worker must also survive unexpected RuntimeError and emit error signal.
-            errs: list[tuple[int, str]] = []
-            win._live_stt_error_sig.connect(lambda g, e: errs.append((g, e)))
+            errs: list[tuple[int, str, int]] = []
+            win._live_stt_error_sig.connect(lambda g, e, s: errs.append((g, e, s)))
             with (
                 patch("voice_stt.stt_needs_key", return_value=None),
                 patch(
@@ -781,6 +781,294 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
                     for c in win._log.write.call_args_list
                 )
             )
+        finally:
+            win.close()
+
+    def test_tts_finish_after_voice_stop_restarts_live_idle_timer(self) -> None:
+        win = self._make_window()
+        try:
+            win._write_stdin_json = lambda _p: None  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_gen = 1
+            win._dispatch_event({"event": "live.ready"})
+
+            # Race 1: interim voice-stop moves phase to listening while TTS flag is still True.
+            win._dispatch_live_task("Open Brave", source="voice", queue=False)
+            win._on_live_tts_state(True)
+            win._on_live_speech_start()
+            win._on_live_interim_result(1, win._live_utterance_seq, "para", 0.09, 600)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_tts_state(False)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Race 2: final STT voice-stop while TTS flag is still True.
+            win._dispatch_live_task("Open Files", source="voice", queue=False)
+            win._on_live_tts_state(True)
+            win._on_live_speech_start()
+            win._on_live_stt_result(1, "para", 0.09, 600, utt_seq=win._live_utterance_seq)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_tts_state(False)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+        finally:
+            win.close()
+
+    def test_stale_stt_and_active_speech_guards_protect_phase_and_timer(self) -> None:
+        win = self._make_window()
+        try:
+            win._write_stdin_json = lambda _p: None  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_gen = 3
+            win._dispatch_event({"event": "live.ready"})
+
+            with (
+                patch("voice_stt.stt_needs_key", return_value=None),
+                patch("threading.Thread") as mock_thread,
+            ):
+                mock_thread.return_value.start = MagicMock()
+                win._on_live_speech_start()
+                seq1 = win._live_utterance_seq
+                win._on_live_utterance(b"RIFF1", 0.09, 600)
+                self.assertEqual(win._live_stt_inflight, 1)
+                self.assertFalse(win._live_speech_active)
+
+                # New utterance starts before seq1 finishes.
+                win._on_live_speech_start()
+                seq2 = win._live_utterance_seq
+                self.assertTrue(win._live_speech_active)
+                self.assertEqual(win._live_phase, "hearing")
+
+                # Stale hallucination for seq1 must not overwrite hearing or start timer.
+                win._on_live_stt_result(3, "", 0.01, 200, utt_seq=seq1)
+                self.assertEqual(win._live_stt_inflight, 0)
+                self.assertTrue(win._live_speech_active)
+                self.assertEqual(win._live_phase, "hearing")
+                self.assertFalse(win._live_idle_timer.isActive())
+
+                # turn.done during active speech must keep hearing and keep timer stopped.
+                win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+                self.assertEqual(win._live_phase, "hearing")
+                self.assertFalse(win._live_idle_timer.isActive())
+
+                # Two overlapping in-flight final STT calls (seq2 and seq3).
+                win._on_live_utterance(b"RIFF2", 0.09, 600)
+                win._on_live_speech_start()
+                seq3 = win._live_utterance_seq
+                win._on_live_utterance(b"RIFF3", 0.09, 600)
+                self.assertEqual(win._live_stt_inflight, 2)
+                self.assertEqual(win._live_phase, "transcribing")
+
+                # Stale empty tail for seq2 keeps transcribing & timer stopped.
+                win._on_live_stt_result(3, "   ", 0.05, 600, utt_seq=seq2)
+                self.assertEqual(win._live_stt_inflight, 1)
+                self.assertEqual(win._live_phase, "transcribing")
+                self.assertFalse(win._live_idle_timer.isActive())
+
+                # Stale error for seq2 does not overwrite transcript, phase, or timer.
+                win._live_last_transcript = "keep-me"
+                win._live_stt_inflight = 2
+                win._on_live_stt_error(3, "old network error", seq2)
+                self.assertEqual(win._live_stt_inflight, 1)
+                self.assertEqual(win._live_last_transcript, "keep-me")
+                self.assertEqual(win._live_phase, "transcribing")
+                self.assertFalse(win._live_idle_timer.isActive())
+
+                # turn.done while STT is still in-flight keeps transcribing & timer stopped.
+                win._dispatch_event({"event": "turn.done", "ok": True, "actions": 0})
+                self.assertEqual(win._live_phase, "transcribing")
+                self.assertFalse(win._live_idle_timer.isActive())
+
+                # Current error for seq3 clears inflight, restores listening, and starts timer.
+                win._on_live_stt_error(3, "current network error", seq3)
+                self.assertEqual(win._live_stt_inflight, 0)
+                self.assertEqual(win._live_last_transcript, "Voice error: current network error")
+                self.assertEqual(win._live_phase, "listening")
+                self.assertTrue(win._live_idle_timer.isActive())
+        finally:
+            win.close()
+
+    def test_done_and_error_events_restore_live_phase_and_idle_timer(self) -> None:
+        win = self._make_window()
+        try:
+            win._write_stdin_json = lambda _p: None  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_active = True
+            win._dispatch_event({"event": "live.ready"})
+
+            win._dispatch_live_task("Open Brave", source="voice", queue=False)
+            win._live_queued_count = 2
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._dispatch_event({"event": "done", "exit_code": 0})
+            self.assertFalse(win._live_turn_active)
+            self.assertEqual(win._live_queued_count, 0)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            win._dispatch_live_task("Open Files", source="voice", queue=False)
+            win._live_queued_count = 1
+            win._dispatch_event({"event": "error", "message": "temporary failure"})
+            self.assertFalse(win._live_turn_active)
+            self.assertEqual(win._live_queued_count, 0)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Error while user is actively speaking preserves hearing and keeps timer stopped.
+            win._on_live_speech_start()
+            win._dispatch_event({"event": "error", "message": "boom"})
+            self.assertEqual(win._live_phase, "hearing")
+            self.assertFalse(win._live_idle_timer.isActive())
+        finally:
+            win.close()
+
+    def test_queued_tasks_keep_turn_active_and_idle_timer_stopped(self) -> None:
+        win = self._make_window()
+        try:
+            win._write_stdin_json = lambda _p: None  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = False
+            win._live_pending_tasks = [
+                ("Open Brave", "voice", True),
+                ("Check mail", "voice", True),
+            ]
+            win._dispatch_event({"event": "live.ready"})
+            self.assertTrue(win._live_turn_active)
+            self.assertEqual(win._live_queued_count, 1)
+            self.assertFalse(win._live_idle_timer.isActive())
+
+            # First turn.done transitions into the queued second task — must stay acting & timer stopped.
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertEqual(win._live_queued_count, 0)
+            self.assertTrue(win._live_turn_active)
+            self.assertEqual(win._live_phase, "acting")
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._on_live_idle_timeout()
+            self.assertTrue(win._live_active)
+
+            # Second turn.done finishes the queue and starts 15s idle timer.
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertFalse(win._live_turn_active)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Backend task.queued(depth=2) keeps turn active across 2 turn.done events, idles on 3rd.
+            win._dispatch_live_task("First", source="voice", queue=False)
+            win._dispatch_event({"event": "task.queued", "text": "Second", "depth": 1})
+            win._dispatch_event({"event": "task.queued", "text": "Third", "depth": 2})
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertEqual(win._live_queued_count, 1)
+            self.assertTrue(win._live_turn_active)
+            self.assertEqual(win._live_phase, "acting")
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertEqual(win._live_queued_count, 0)
+            self.assertTrue(win._live_turn_active)
+            self.assertEqual(win._live_phase, "acting")
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._dispatch_event({"event": "turn.done", "ok": True, "actions": 1})
+            self.assertFalse(win._live_turn_active)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Pending tasks guard blocks idle timer directly.
+            win._live_pending_tasks = [("Later", "typed", False)]
+            self.assertFalse(win._can_run_live_idle_timer())
+        finally:
+            win.close()
+
+    def test_utterance_early_return_stt_off_restores_listening_and_idle_timer(self) -> None:
+        win = self._make_window()
+        try:
+            win._write_stdin_json = lambda _p: None  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_active = True
+            win._dispatch_event({"event": "live.ready"})
+
+            win._on_live_speech_start()
+            self.assertTrue(win._live_speech_active)
+            self.assertEqual(win._live_phase, "hearing")
+            self.assertFalse(win._live_idle_timer.isActive())
+
+            with patch.object(win, "_active_stt", return_value="off"):
+                win._on_live_utterance(b"RIFF0000", 0.09, 600)
+            self.assertFalse(win._live_speech_active)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+
+            # Fake mode without required STT key also restores listening + timer.
+            win._fake_mode = True
+            win._on_live_speech_start()
+            fake_status = MagicMock(is_set=False)
+            with (
+                patch.object(win, "_active_stt", return_value="openai"),
+                patch("voice_stt.stt_needs_key", return_value="OPENAI_API_KEY"),
+                patch("config_store.secret_status", return_value=fake_status),
+            ):
+                win._on_live_utterance(b"RIFF0000", 0.09, 600)
+            self.assertFalse(win._live_speech_active)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+        finally:
+            win.close()
+
+    def test_command_result_formats_observed_dict_and_redacts_typed_text(self) -> None:
+        win = self._make_window()
+        try:
+            win._log.write = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._dispatch_event(
+                {
+                    "event": "command.result",
+                    "cmd_id": "c1",
+                    "verb": "open",
+                    "line": "open Brave",
+                    "observed": {"opened_app": "Brave", "via": "desktop"},
+                    "ok": True,
+                }
+            )
+            cmd_logs = [str(c) for c in win._log.write.call_args_list if "command" in str(c)]
+            self.assertTrue(any("opened_app=Brave" in s and "via=desktop" in s for s in cmd_logs))
+            self.assertFalse(any("{'opened_app'" in s for s in cmd_logs))
+
+            win._log.write.reset_mock()
+            win._dispatch_event(
+                {
+                    "event": "command.result",
+                    "cmd_id": "c2",
+                    "verb": "status",
+                    "line": "focus",
+                    "observed": {"focused": "Terminal"},
+                    "ok": True,
+                }
+            )
+            cmd_logs = [str(c) for c in win._log.write.call_args_list]
+            self.assertTrue(any('{"focused": "Terminal"}' in s for s in cmd_logs))
+            self.assertFalse(any("{'focused'" in s for s in cmd_logs))
+
+            win._log.write.reset_mock()
+            win._dispatch_event(
+                {
+                    "event": "command.result",
+                    "cmd_id": "c3",
+                    "verb": "type",
+                    "line": 'type "super-secret-passphrase"',
+                    "observed": "",
+                    "ok": True,
+                }
+            )
+            all_logs = [str(c) for c in win._log.write.call_args_list]
+            self.assertFalse(any("super-secret-passphrase" in s for s in all_logs))
+            self.assertTrue(any("[REDACTED]" in s for s in all_logs))
         finally:
             win.close()
 

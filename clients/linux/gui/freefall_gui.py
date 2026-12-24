@@ -81,6 +81,10 @@ _KV_SECRET_RE = re.compile(
 )
 
 
+_TYPED_LINE_RE = re.compile(r"^(\s*(?:type|write)\b\s*)(.+)$", re.IGNORECASE)
+_QUOTED_TEXT_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
+
+
 def _redact_log_text(text: str, secrets: Iterable[str] = ()) -> str:
     """Redact known secrets and credential-shaped tokens before writing logs."""
     out = str(text or "")
@@ -93,6 +97,35 @@ def _redact_log_text(text: str, secrets: Iterable[str] = ()) -> str:
     out = _URL_SECRET_RE.sub(r"\1[REDACTED]", out)
     out = _KV_SECRET_RE.sub(r"\1[REDACTED]", out)
     return out
+
+
+def _redact_command_line(line: str) -> str:
+    """Redact typed text from `type`/`write` command lines before logging."""
+    cleaned = (line or "").strip()
+    m = _TYPED_LINE_RE.match(cleaned)
+    if not m:
+        return cleaned
+    prefix, body = m.group(1), m.group(2)
+    if _QUOTED_TEXT_RE.search(body):
+        redacted_body = _QUOTED_TEXT_RE.sub('"[REDACTED]"', body)
+        return f"{prefix}{redacted_body}"
+    return f"{prefix}[REDACTED]"
+
+
+def _format_observed(raw: Any) -> str:
+    """Format command.result `observed` payload cleanly without raw Python repr."""
+    if raw is None or raw == "":
+        return ""
+    if isinstance(raw, dict):
+        parts: list[str] = []
+        for key in ("opened_app", "opened", "via"):
+            val = raw.get(key)
+            if val is not None and val != "":
+                parts.append(f"{key}={val}")
+        if parts:
+            return " ".join(parts)
+        return json.dumps(raw, ensure_ascii=False, sort_keys=True)
+    return str(raw).strip()
 
 
 def _default_log_path() -> Path:
@@ -1703,7 +1736,7 @@ class FreefallWindow(QWidget):
     _live_utterance_sig = Signal(bytes, float, int)
     _live_mic_error_sig = Signal(str)
     _live_stt_result_sig = Signal(int, str, float, int, int)
-    _live_stt_error_sig = Signal(int, str)
+    _live_stt_error_sig = Signal(int, str, int)
     _live_tts_state_sig = Signal(bool)
     _live_cue_state_sig = Signal(bool)
     _stale_brain_done_sig = Signal(bool, str)
@@ -1783,6 +1816,8 @@ class FreefallWindow(QWidget):
         self._live_gen = 0
         self._live_muted = False
         self._live_tts_speaking = False
+        self._live_speech_active = False
+        self._live_stt_inflight = 0
         self._cue_playing = False
         self._live_last_transcript = ""
         self._sound_cues_enabled = bool(
@@ -3412,6 +3447,22 @@ class FreefallWindow(QWidget):
         consent_open = hasattr(self, "consent_banner") and not self.consent_banner.isHidden()
         return confirm_open or consent_open
 
+    def _restore_live_idle_phase(self) -> None:
+        if self._live_muted:
+            self._live_phase = "muted"
+            self._live_subchip_text = "Mic muted"
+        elif self._live_tts_speaking:
+            self._live_phase = "speaking"
+        elif self._live_turn_active:
+            self._live_phase = "acting"
+        elif self._live_stt_inflight > 0:
+            self._live_phase = "transcribing"
+        elif self._live_speech_active:
+            self._live_phase = "hearing"
+        else:
+            self._live_phase = "listening"
+            self._live_subchip_text = "Listening"
+
     def _can_run_live_idle_timer(self) -> bool:
         return (
             self._live_active
@@ -3420,6 +3471,10 @@ class FreefallWindow(QWidget):
             and not self._live_muted
             and not self._live_turn_active
             and not self._live_tts_speaking
+            and not self._live_speech_active
+            and self._live_stt_inflight == 0
+            and self._live_queued_count == 0
+            and not self._live_pending_tasks
             and self._live_phase == "listening"
             and not self._has_open_live_banner()
         )
@@ -3984,18 +4039,12 @@ class FreefallWindow(QWidget):
         self._live_muted = bool(self.live_mute_btn.isChecked())
         self._live_mic.set_muted(self._live_muted)
         if self._live_muted:
+            self._live_speech_active = False
             self.live_level_bar.setValue(0)
             self._live_phase = "muted"
             self._stop_live_idle_timer()
-        elif self._live_tts_speaking:
-            self._live_phase = "speaking"
-            self._stop_live_idle_timer()
-        elif self._live_turn_active:
-            self._live_phase = "acting"
-            self._stop_live_idle_timer()
         else:
-            self._live_phase = "listening"
-            self._live_subchip_text = "Listening"
+            self._restore_live_idle_phase()
             self._sync_live_idle_timer(reset=True)
         self._log.write("live", f"Mic muted={self._live_muted}")
         self._refresh_live_bar()
@@ -4113,6 +4162,8 @@ class FreefallWindow(QWidget):
         self._action_extractor.reset()
         self._live_muted = False
         self._live_tts_speaking = False
+        self._live_speech_active = False
+        self._live_stt_inflight = 0
         self._live_turn_active = False
         self._live_task_title = ""
         self._live_subchip_text = "Starting voice..."
@@ -4171,6 +4222,8 @@ class FreefallWindow(QWidget):
         self._action_extractor.reset()
         self._live_phase = "idle"
         self._live_tts_speaking = False
+        self._live_speech_active = False
+        self._live_stt_inflight = 0
         self._live_turn_active = False
         self._live_task_title = ""
         self._live_subchip_text = ""
@@ -4218,11 +4271,12 @@ class FreefallWindow(QWidget):
                 oldest = min(self._retired_extractors)
                 self._retired_extractors.pop(oldest, None)
         self._live_utterance_seq += 1
+        self._live_speech_active = True
         self._action_extractor = live_voice.StreamingActionExtractor()
         self._speaker.stop()
         self._stop_live_idle_timer()
         self._log.write("live", f"speech start (seq={self._live_utterance_seq})")
-        if self._live_phase in ("listening", "speaking", "starting"):
+        if self._live_phase in ("listening", "speaking", "starting", "transcribing"):
             self._live_phase = "hearing"
             self._refresh_live_bar()
 
@@ -4291,6 +4345,7 @@ class FreefallWindow(QWidget):
             return
         if live_voice.is_voice_stop_command(cleaned):
             self._live_cancelled_seqs.add(utt_seq)
+            self._live_speech_active = False
             self._live_pending_tasks.clear()
             self._live_queued_count = 0
             self._live_turn_active = False
@@ -4302,6 +4357,7 @@ class FreefallWindow(QWidget):
             self._live_last_transcript = "Cancelled current action — listening"
             self._live_phase = "muted" if self._live_muted else "listening"
             self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
+            # why: if TTS is still finishing asynchronously, _on_live_tts_state(False) starts the timer.
             self._sync_live_idle_timer(reset=True)
             self._append_timeline("alert", icons.HOLD, "live", f'Voice cancel: "{cleaned}"')
             self._log.write("live", f"interim voice stop: {cleaned}")
@@ -4319,6 +4375,7 @@ class FreefallWindow(QWidget):
     def _on_live_utterance(self, wav_bytes: bytes, peak_rms: float, speech_ms: int) -> None:
         if not self._live_active or self._live_muted:
             return
+        self._live_speech_active = False
         self._stop_live_idle_timer()
         stt_spec = self._active_stt()
         stt_key = voice_stt.stt_needs_key(stt_spec)
@@ -4326,6 +4383,9 @@ class FreefallWindow(QWidget):
             self._live_last_transcript = (
                 "Fake Live active — type a prompt above or configure STT in Settings for voice."
             )
+            if not self._live_turn_active and not self._live_tts_speaking and self._live_stt_inflight == 0:
+                self._restore_live_idle_phase()
+                self._sync_live_idle_timer(reset=True)
             self._refresh_live_bar()
             return
 
@@ -4338,6 +4398,7 @@ class FreefallWindow(QWidget):
             stt=stt_spec,
             stt_language=lang,
         )
+        self._live_stt_inflight += 1
         if self._live_phase != "acting":
             self._live_phase = "transcribing"
             self._refresh_live_bar()
@@ -4355,7 +4416,7 @@ class FreefallWindow(QWidget):
                 self._live_stt_result_sig.emit(gen, text, float(peak_rms), int(speech_ms), utt_seq)
             except Exception as exc:
                 safe = _redact_log_text(voice_stt.redact_secret(str(exc), secret_vals), secret_vals)
-                self._live_stt_error_sig.emit(gen, safe)
+                self._live_stt_error_sig.emit(gen, safe, utt_seq)
 
         threading.Thread(target=_worker, name="freefall-live-stt", daemon=True).start()
 
@@ -4369,18 +4430,28 @@ class FreefallWindow(QWidget):
     ) -> None:
         if gen != self._live_gen or not self._live_active:
             return
+        self._live_stt_inflight = max(0, self._live_stt_inflight - 1)
         is_current = utt_seq is None or utt_seq == self._live_utterance_seq
         if is_current:
+            self._live_speech_active = False
             extractor = self._action_extractor
         else:
             extractor = self._retired_extractors.pop(utt_seq, None) or live_voice.StreamingActionExtractor()
+
+        can_restore = (
+            is_current
+            and not self._live_turn_active
+            and not self._live_tts_speaking
+            and not self._live_speech_active
+            and self._live_stt_inflight == 0
+        )
 
         if utt_seq is not None and utt_seq in self._live_cancelled_seqs:
             self._live_cancelled_seqs.discard(utt_seq)
             if is_current:
                 self._action_extractor.reset()
-                if self._live_phase == "transcribing":
-                    self._live_phase = "acting" if self._live_turn_active else ("muted" if self._live_muted else "listening")
+                if can_restore and self._live_phase == "transcribing":
+                    self._restore_live_idle_phase()
                     self._sync_live_idle_timer(reset=True)
                     self._refresh_live_bar()
             return
@@ -4390,8 +4461,8 @@ class FreefallWindow(QWidget):
             self._log.write("live", f"Ignored silence hallucination ({speech_ms}ms, rms={peak_rms:.3f})")
             if is_current:
                 self._action_extractor.reset()
-            if self._live_phase != "acting":
-                self._live_phase = "muted" if self._live_muted else "listening"
+            if can_restore:
+                self._restore_live_idle_phase()
                 self._sync_live_idle_timer(reset=True)
                 self._refresh_live_bar()
             return
@@ -4409,6 +4480,7 @@ class FreefallWindow(QWidget):
             self._live_last_transcript = "Cancelled current action — listening"
             self._live_phase = "muted" if self._live_muted else "listening"
             self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
+            # why: if TTS is still finishing asynchronously, _on_live_tts_state(False) starts the timer.
             self._sync_live_idle_timer(reset=True)
             self._append_timeline("alert", icons.HOLD, "live", f'Voice cancel: "{cleaned}"')
             self._log.write("live", f"Voice stop command: {cleaned}")
@@ -4421,8 +4493,8 @@ class FreefallWindow(QWidget):
             self._action_extractor.reset()
         if not tail:
             self._log.write("live", "utterance already dispatched mid-speech")
-            if self._live_phase == "transcribing":
-                self._live_phase = "muted" if self._live_muted else "listening"
+            if can_restore:
+                self._restore_live_idle_phase()
                 self._sync_live_idle_timer(reset=True)
                 self._refresh_live_bar()
             return
@@ -4430,13 +4502,24 @@ class FreefallWindow(QWidget):
         self._log.write("live", f"final voice dispatch: {tail}")
         self._dispatch_live_task(tail, source="voice", queue=True)
 
-    def _on_live_stt_error(self, gen: int, err: str) -> None:
+    def _on_live_stt_error(self, gen: int, err: str, utt_seq: int | None = None) -> None:
         if gen != self._live_gen or not self._live_active:
             return
-        self._log.write("live", f"STT error: {err}")
+        self._live_stt_inflight = max(0, self._live_stt_inflight - 1)
+        is_current = utt_seq is None or utt_seq == self._live_utterance_seq
+        self._log.write("live", f"STT error: {err}" if is_current else f"Ignored stale STT error (seq={utt_seq}): {err}")
+        if not is_current:
+            return
+        self._live_speech_active = False
         self._live_last_transcript = f"Voice error: {err}"
-        self._live_phase = "acting" if self._live_turn_active else ("muted" if self._live_muted else "listening")
-        self._sync_live_idle_timer(reset=True)
+        if (
+            not self._live_turn_active
+            and not self._live_tts_speaking
+            and not self._live_speech_active
+            and self._live_stt_inflight == 0
+        ):
+            self._restore_live_idle_phase()
+            self._sync_live_idle_timer(reset=True)
         self._refresh_live_bar()
 
     def _dispatch_live_task(
@@ -4512,13 +4595,11 @@ class FreefallWindow(QWidget):
         if speaking:
             self._live_phase = "speaking"
             self._stop_live_idle_timer()
-        elif self._live_phase == "speaking":
-            if self._live_turn_active:
-                self._live_phase = "acting"
-            else:
-                self._live_phase = "muted" if self._live_muted else "listening"
-                self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
-            self._sync_live_idle_timer(reset=not self._live_turn_active)
+        else:
+            if self._live_phase == "speaking":
+                self._restore_live_idle_phase()
+            # why: restart timer even if voice-stop/barge-in already moved phase off "speaking".
+            self._sync_live_idle_timer(reset=True)
         self._refresh_live_bar()
 
     # ---- Dragging ----
@@ -5199,7 +5280,12 @@ class FreefallWindow(QWidget):
             "error",
             "done",
         ):
-            self._log.write(f"event:{kind}", json.dumps(ev, ensure_ascii=False))
+            if kind == "command.result" and ev.get("line"):
+                safe_ev = dict(ev)
+                safe_ev["line"] = _redact_command_line(str(ev.get("line") or ""))
+                self._log.write(f"event:{kind}", json.dumps(safe_ev, ensure_ascii=False))
+            else:
+                self._log.write(f"event:{kind}", json.dumps(ev, ensure_ascii=False))
 
         if kind in ("label", "label.updated", "computer.label.updated", "state"):
             raw = str(ev.get("label") or ev.get("state") or "")
@@ -5241,6 +5327,8 @@ class FreefallWindow(QWidget):
                         self._refresh_live_bar()
                 pending = self._live_pending_tasks
                 self._live_pending_tasks = []
+                if len(pending) > 1:
+                    self._live_queued_count = max(self._live_queued_count, len(pending) - 1)
                 for p_text, p_source, p_queue in pending:
                     self._log.write("live", f"flushing buffered task ({p_source}): {p_text}")
                     self._dispatch_live_task(p_text, source=p_source, queue=p_queue, _allow_steer=False)
@@ -5342,20 +5430,20 @@ class FreefallWindow(QWidget):
             self._turn_actions += 1
             cmd_id = str(ev.get("cmd_id") or ev.get("id") or "cmd")
             verb = str(ev.get("verb") or "").strip()
-            line = str(ev.get("line") or "").strip()
-            observed = str(ev.get("observed") or "").strip()
+            safe_line = _redact_command_line(str(ev.get("line") or ""))
+            observed = _format_observed(ev.get("observed"))
             ok = bool(ev.get("ok", True))
             err = str(ev.get("error") or ev.get("detail") or "").strip()
             label = verb or cmd_id
-            summary_parts = [p for p in (err, line, f"observed={observed}" if observed else "") if p]
+            summary_parts = [p for p in (err, safe_line, f"observed={observed}" if observed else "") if p]
             if not summary_parts:
                 summary_parts.append("ok" if ok else "failed")
             self._mark_live_progress(f"{label}..." if ok else f"{label} failed", restart_timer=self._live_active)
-            if verb or line or observed:
+            if verb or safe_line or observed:
                 self._log.write(
                     "command",
                     f"{cmd_id} verb={verb or '-'} ok={ok} "
-                    f"line={line or '-'} observed={observed or '-'} error={err or '-'}",
+                    f"line={safe_line or '-'} observed={observed or '-'} error={err or '-'}",
                 )
             self._append_timeline(
                 "check" if ok else "x",
@@ -5366,9 +5454,8 @@ class FreefallWindow(QWidget):
             return
 
         if kind == "turn.done":
+            had_queued = self._live_queued_count > 0
             self._live_queued_count = max(0, self._live_queued_count - 1)
-            self._live_turn_active = False
-            self._live_task_title = ""
             self._clear_slow_connection()
             ok = bool(ev.get("ok", True))
             err = str(ev.get("error") or "").strip()
@@ -5381,13 +5468,26 @@ class FreefallWindow(QWidget):
             else:
                 summary = f"Turn ended: {err or 'cancelled'} ({actions} {noun})"
                 self._append_timeline("alert", icons.HOLD, "turn", summary)
+            if had_queued or self._live_queued_count > 0 or bool(self._live_pending_tasks):
+                # why: backend immediately starts the next queued task after turn.done.
+                self._live_turn_active = True
+                if self._live_active:
+                    if not self._live_tts_speaking:
+                        self._live_phase = "acting"
+                    self._stop_live_idle_timer()
+                    self._refresh_live_bar()
+                    self._set_state("live", self._live_phase_label())
+                return
+            self._live_turn_active = False
+            self._live_task_title = ""
             if self._live_active:
-                if not self._live_tts_speaking:
-                    self._live_phase = "muted" if self._live_muted else "listening"
-                    self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
-                self._sync_live_idle_timer(reset=not self._live_tts_speaking)
+                self._restore_live_idle_phase()
+                self._sync_live_idle_timer(reset=True)
                 self._refresh_live_bar()
-                self._set_state("live", "Listening (Live)")
+                self._set_state(
+                    "live",
+                    "Listening (Live)" if self._live_phase == "listening" else self._live_phase_label(),
+                )
             return
 
         if kind == "task.updated":
@@ -5406,12 +5506,12 @@ class FreefallWindow(QWidget):
 
         if kind == "stopped":
             msg = str(ev.get("reason") or ev.get("text") or "Stopped")
+            self._live_queued_count = 0
             self._live_turn_active = False
             self._live_task_title = ""
             self._clear_slow_connection()
-            if self._live_active and not self._live_tts_speaking:
-                self._live_phase = "muted" if self._live_muted else "listening"
-                self._live_subchip_text = "Mic muted" if self._live_muted else "Listening"
+            if self._live_active:
+                self._restore_live_idle_phase()
                 self._sync_live_idle_timer(reset=True)
                 self._refresh_live_bar()
             self._set_state("live" if self._live_active else "paused", msg)
@@ -5420,20 +5520,36 @@ class FreefallWindow(QWidget):
 
         if kind == "done":
             exit_code = ev.get("exit_code", 0)
+            self._live_queued_count = 0
             self._live_turn_active = False
+            self._live_task_title = ""
             self._clear_slow_connection()
-            if exit_code == 0 and not self._live_active and self._state not in ("paused", "error"):
+            if self._live_active:
+                self._restore_live_idle_phase()
+                self._sync_live_idle_timer(reset=True)
+                self._refresh_live_bar()
+                self._set_state(
+                    "live",
+                    "Listening (Live)" if self._live_phase == "listening" else self._live_phase_label(),
+                )
+            elif exit_code == 0 and self._state not in ("paused", "error"):
                 self._set_state("done", "Completed")
             return
 
         if kind == "error":
             msg = str(ev.get("message") or ev.get("error") or "Unknown error").strip()
+            self._live_queued_count = 0
             self._live_turn_active = False
+            self._live_task_title = ""
             self._clear_slow_connection()
             stale = "another freefall is running" in msg.lower()
             self._set_state("error", msg)
             self._show_answer(msg, title="What happened", is_error=True, show_reset_brain=stale)
             self._append_timeline("x", icons.CUTAWAY, "error", msg)
+            if self._live_active:
+                self._restore_live_idle_phase()
+                self._sync_live_idle_timer(reset=True)
+                self._refresh_live_bar()
             return
 
         if kind == "log":
@@ -5546,6 +5662,9 @@ class FreefallWindow(QWidget):
         was_live = self._live_active
         self._live_gen += 1
         self._live_active = False
+        self._live_queued_count = 0
+        self._live_speech_active = False
+        self._live_stt_inflight = 0
         self._live_turn_active = False
         self._clear_slow_connection()
         self._stop_live_idle_timer()
