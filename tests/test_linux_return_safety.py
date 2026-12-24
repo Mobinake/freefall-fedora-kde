@@ -7,7 +7,6 @@ import asyncio
 import pytest
 
 import brain_host
-from freefall.brain.loop import Brain, BrainConfig
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 from freefall.safety.gate import SafetyGate

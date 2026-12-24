@@ -403,7 +403,6 @@ from PySide6.QtCore import (  # noqa: E402
     QPoint,
     QProcess,
     QProcessEnvironment,
-    QRect,
     QRectF,
     QSize,
     Qt,

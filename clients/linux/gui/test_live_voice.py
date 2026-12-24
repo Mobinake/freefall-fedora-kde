@@ -641,8 +641,6 @@ class DiscoveryAndLiveMicTests(unittest.TestCase):
         finals: list[tuple[bytes, float, int]] = []
         finished = threading.Event()
 
-        speech = _make_frame(2200)
-        silence = _make_frame(50)
         script = (
             "import array, sys; "
             f"n={live_voice.FRAME_SAMPLES}; "

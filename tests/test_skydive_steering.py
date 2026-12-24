@@ -11,14 +11,13 @@ import pytest
 from jsonschema import Draft202012Validator
 
 import brain_host
-from freefall.brain.loop import Brain, BrainConfig
 from freefall.brain.prompt import build_context, system_prompt
 from freefall.config import Config
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
 from freefall.types import Frame
-from test_brain import _live, make
+from test_brain import make
 
 SPEC_PATH = Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json"
 SPEC = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
