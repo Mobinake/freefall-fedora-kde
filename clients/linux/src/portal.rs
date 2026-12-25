@@ -8,6 +8,7 @@
 //!   as the screencast so absolute pointer positions map to the stream.
 //! - GlobalShortcuts: the stop shortcut (see `monitor`).
 
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};

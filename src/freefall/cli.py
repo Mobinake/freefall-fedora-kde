@@ -2037,7 +2037,7 @@ def serve_notes(cfg: Config) -> list[str]:
             where = "this Mac" if sys.platform == "darwin" else "this computer"
             notes.append(
                 f"speech-to-text {cfg.stt} at {safe_url(loopback_url(cfg.base_url_unchecked(LOCAL_VENDOR)))}: "
-                f"audio stays on {THIS_COMPUTER}"
+                f"audio stays on {where}"
             )
         except LocalURLError as exc:
             reason = setting_detail(str(exc), cfg.base_url_unchecked(LOCAL_VENDOR))
