@@ -35,6 +35,7 @@
 pub mod atspi;
 pub mod ax;
 pub mod display;
+pub mod frames;
 pub mod input;
 pub mod keysyms;
 pub mod launcher;
@@ -820,12 +821,16 @@ mod linux {
                 // The window token is kept per --private name (`restore`).
                 let window_for = private.filter(|_| target.is_some());
                 let mut session = portal_dbus::Portal::connect()?.start(window_for, mode == Mode::Drive)?;
-                let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
+                let frames = frame_source(
+                    session.fd.take().ok_or("no PipeWire remote")?,
+                    &session.stream,
+                    target.is_some(),
+                )?;
                 let session = std::rc::Rc::new(session);
-                let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
+                let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(LaunchableInput {
-                        inner: Box::new(portal_dbus::RemoteInput::new(session)),
+                        inner: Box::new(portal_dbus::RemoteInput::new(session, target.is_some())),
                         launcher: Box::new(launcher::LinuxLauncher),
                     })
                 } else {
@@ -883,14 +888,16 @@ mod linux {
     fn frame_source(
         fd: zbus::zvariant::OwnedFd,
         stream: &crate::portal::Stream,
+        private: bool,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
-        Ok(Box::new(pw::PipeWireFrames::start(fd, stream)?))
+        Ok(Box::new(pw::PipeWireFrames::start(fd, stream, private)?))
     }
 
     #[cfg(not(feature = "pipewire"))]
     fn frame_source(
         _fd: zbus::zvariant::OwnedFd,
         _stream: &crate::portal::Stream,
+        _private: bool,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
         Err("this build has no PipeWire support (Wayland capture); rebuild with --features pipewire".into())
     }

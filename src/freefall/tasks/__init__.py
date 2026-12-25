@@ -86,9 +86,9 @@ class TaskStore:
                 "INSERT INTO tasks (id, title, status, created, updated) VALUES (?,?,?,?,?)",
                 (new_id, title, status, now, now),
             )
-        # Titles are the user's requests, stored as asked: a task is re-run
-        # from its title, so it is never scrubbed.
-        self.log("task_add", title, cur.lastrowid)
+            # Titles are the user's requests, stored as asked: a task is re-run
+            # from its title, so it is never scrubbed.
+            self._write_history("task_add", title, cur.lastrowid)
         return Task(cur.lastrowid, title, status)
 
     def _deactivate(self) -> None:
@@ -97,18 +97,18 @@ class TaskStore:
     def activate(self, task_id: int) -> Task | None:
         if self.get(task_id) is None:
             return None
-        self._deactivate()
-        self.db.execute("UPDATE tasks SET status='active', updated=? WHERE id=?", (time.time(), task_id))
-        self.db.commit()
-        self.log("task_activate", "", task_id)
+        with self.db:
+            self._deactivate()
+            self.db.execute("UPDATE tasks SET status='active', updated=? WHERE id=?", (time.time(), task_id))
+            self._write_history("task_activate", "", task_id)
         return self.get(task_id)
 
     def done(self, task_id: int) -> Task | None:
         if self.get(task_id) is None:
             return None
-        self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
-        self.db.commit()
-        self.log("task_done", "", task_id)
+        with self.db:
+            self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
+            self._write_history("task_done", "", task_id)
         return self.get(task_id)
 
     def get(self, task_id: int) -> Task | None:
@@ -168,11 +168,14 @@ class TaskStore:
         return [self._raw_notes.get(r[0], r[1]) for r in rows][::-1]
 
     def log(self, kind: str, text: str, task_id: int | None = None) -> None:
+        with self.db:
+            self._write_history(kind, text, task_id)
+
+    def _write_history(self, kind: str, text: str, task_id: int | None) -> None:
         self.db.execute(
             "INSERT INTO history (task_id, session, kind, text, created) VALUES (?,?,?,?,?)",
             (task_id, self.session, kind, text, time.time()),
         )
-        self.db.commit()
 
     def summary(self) -> str:
         rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status!='done' ORDER BY id")

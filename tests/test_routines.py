@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from brain_host import as_brain_host
+
 from freefall.config import Config
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
@@ -85,7 +87,7 @@ class App:
 
 
 @asynccontextmanager
-async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True):
+async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True, platform=None, elements=(FIELD, BUTTON, SEND)):
     def unexpected(*args):
         pytest.fail("a clean replay must not construct a planner")
 
@@ -95,8 +97,9 @@ async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True):
     try:
         await client.session.create(
             dict(mode=mode, modes=[mode], target_app="FixtureApp", capabilities=["routines"] if enabled else [])
+            | ({"platform": platform} if platform else {})
         )
-        client.frame(FIELD, BUTTON, SEND)
+        client.frame(*elements)
         yield client
         for event in client.events:
             assert not errors(event), errors(event)
@@ -161,6 +164,35 @@ def test_confirm_each_send_and_never_replan_denial(tmp_path, monkeypatch, approv
     async def run():
         async with app(tmp_path, monkeypatch, mode="background") as client:
             await client.register(send_plan())
+            client.approve = approved
+            done = await client.ask()
+            assert len(client.data("confirm.request")) == 1
+            assert "Send" in client.data("confirm.request")[0]["summary"]
+            assert done["state"] == ("done" if approved else "stopped")
+            assert client.lines == (["press #3"] if approved else [])
+            if approved:
+                assert client.commands[0]["mode"] == "background"
+
+    asyncio.run(run())
+
+
+RUST_SEND = dict(n=3, role="button", title="Send", x=90, y=60, w=30, h=16)
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+@pytest.mark.parametrize("approved", [True, False])
+def test_a_replayed_windows_or_linux_step_asks_the_same_confirmation(tmp_path, monkeypatch, platform, approved):
+    # The Rust clients' bare roles are now saved as element steps. Replaying
+    # one goes through the same gate as a live line: "Send" asks the user
+    # first, and a refusal posts nothing and never hands off to the planner.
+    plan = dict(request="Send this", target="FixtureApp", steps=[dict(action="press", role="button", label="Send")])
+
+    as_brain_host(monkeypatch, platform)
+
+    async def run():
+        async with app(tmp_path, monkeypatch, mode="background", platform=platform, elements=[RUST_SEND]) as client:
+            assert client.session.platform == platform
+            await client.register(plan)
             client.approve = approved
             done = await client.ask()
             assert len(client.data("confirm.request")) == 1

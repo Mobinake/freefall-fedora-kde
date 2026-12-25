@@ -22,7 +22,7 @@ use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
-use crate::pixels::{self, Canvas, PixelFormat};
+use crate::pixels::{self, Canvas};
 use crate::portal::{self, DESTINATION, OBJECT, Stream};
 use crate::restore;
 
@@ -267,8 +267,8 @@ impl Portal {
         }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
-            return Err("Private mode needs a window, and a whole screen was picked".into());
+        if private {
+            portal::validate_private_source(&stream)?;
         }
         let new_token = results.get("restore_token").and_then(|v| match &**v {
             Value::Str(s) => Some(s.to_string()),
@@ -421,22 +421,14 @@ impl Drop for PortalSession {
 
 // ------------------------------------------------------------------ frames
 
-/// The newest frame PipeWire delivered.
-#[derive(Debug, Clone)]
-pub struct RawFrame {
-    pub width: u32,
-    pub height: u32,
-    pub stride: usize,
-    pub format: PixelFormat,
-    pub data: Vec<u8>,
-}
+pub use crate::frames::RawFrame;
 
+/// Frames of the portal stream. There is no way to read the newest frame
+/// without waiting: in Private mode the source holds only drawn frames, and
+/// [`FrameSource::wait_frame`] is the one way pixels come out.
 pub trait FrameSource {
-    fn latest(&self) -> Option<RawFrame>;
-
-    fn error(&self) -> Option<String> {
-        None
-    }
+    fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;
+    fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String>;
 }
 
 /// Capture over a portal stream.
@@ -445,23 +437,42 @@ pub struct PortalCapture {
     frames: Box<dyn FrameSource>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
+    /// Last known valid frame dimensions, so `display_bounds` remains defined
+    /// during a resize or after stream termination and `grab` surfaces the real
+    /// stream error instead of `"unknown display"`.
+    last_size: [u32; 2],
+    /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
+    /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
+    pending: Option<Result<RawFrame, String>>,
 }
 
 impl PortalCapture {
-    pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
-        PortalCapture {
+    /// Wait for the stream's first valid frame so display dimensions and scale
+    /// are known before the session starts.
+    pub fn new(
+        session: Rc<PortalSession>,
+        frames: Box<dyn FrameSource>,
+        target: Option<TargetBinding>,
+    ) -> Result<Self, String> {
+        let first = frames.wait_frame(portal::FIRST_FRAME_TIMEOUT)?;
+        Ok(PortalCapture {
             session,
             frames,
             target,
+            last_size: [first.width, first.height],
+            pending: None,
+        })
+    }
+
+    fn frame_size(&self) -> [u32; 2] {
+        if let Some(Ok(ref f)) = self.pending {
+            return [f.width, f.height];
         }
+        self.frames.latest_size().ok().flatten().unwrap_or(self.last_size)
     }
 
-    fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
-    }
-
-    fn bounds(&self) -> Option<[f64; 4]> {
-        let b = self.session.stream.bounds(self.frame_size())?;
+    fn bounds_for(&self, size: [u32; 2]) -> Option<[f64; 4]> {
+        let b = self.session.stream.bounds(Some(size))?;
         // A window stream is its own display: origin at 0,0.
         Some(if self.target.is_some() {
             [0.0, 0.0, b[2], b[3]]
@@ -469,12 +480,27 @@ impl PortalCapture {
             b
         })
     }
+
+    fn bounds(&self) -> Option<[f64; 4]> {
+        self.bounds_for(self.frame_size())
+    }
 }
 
 impl Capture for PortalCapture {
+    fn refresh(&mut self) {
+        let next = self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT);
+        if let Ok(ref frame) = next {
+            self.last_size = [frame.width, frame.height];
+        }
+        self.pending = Some(next);
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
-        let Some(b) = self.bounds() else { return Vec::new() };
-        let scale = self.frame_size().map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
+        let size = self.frame_size();
+        let Some(b) = self.bounds_for(size) else {
+            return Vec::new();
+        };
+        let scale = size[0] as f64 / b[2];
         vec![DisplayInfo {
             id: 1,
             width_pt: b[2],
@@ -490,17 +516,23 @@ impl Capture for PortalCapture {
 
     fn windows(&self) -> Vec<WindowInfo> {
         match self.target {
-            Some(t) => portal::private_window(&self.session.stream, t, self.frame_size()),
+            Some(t) => portal::private_window(&self.session.stream, t, Some(self.frame_size())),
             None => Vec::new(),
         }
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        if let Some(err) = self.frames.error() {
-            return Err(err);
+        let f = match self.pending.take() {
+            Some(res) => res?,
+            None => self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT)?,
+        };
+        // Private mode, second check after the frame source's own: never send
+        // the picked window while it is undrawn (all black).
+        if self.target.is_some() && !pixels::is_drawn(&f.data, f.width, f.height, f.stride) {
+            return Err(crate::frames::Skip::Undrawn.explain().into());
         }
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
-        let bounds = self.bounds().ok_or("unknown stream size")?;
+        self.last_size = [f.width, f.height];
+        let bounds = self.bounds_for([f.width, f.height]).ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
             width: f.width,
@@ -536,39 +568,45 @@ impl Capture for PortalCapture {
 // ------------------------------------------------------------------ drive-mode input
 
 /// RemoteDesktop portal input for drive mode (the user allowed it in the
-/// compositor's dialog).
+/// compositor's dialog). Tracks what the agent holds and lets go of it on a
+/// stop.
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    /// Private mode: the stream is the picked window, so points are already
+    /// relative to it.
+    private: bool,
     held: Held,
 }
 
 impl RemoteInput {
-    pub fn new(session: Rc<PortalSession>) -> Self {
+    pub fn new(session: Rc<PortalSession>, private: bool) -> Self {
         RemoteInput {
             session,
+            private,
             held: Held::default(),
         }
     }
 
-    fn post_op(&self, op: Op) -> Result<(), String> {
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
+    fn release_with(&mut self, events_for: fn(&Held) -> Vec<PlannedEvent>) -> Result<Vec<String>, String> {
+        let (session, private) = (&self.session, self.private);
+        input::release_with(&mut self.held, events_for, |event| send_event(session, private, event))
+    }
+}
+
+/// Post one planned event through the RemoteDesktop portal.
+fn send_event(s: &PortalSession, private: bool, event: &PlannedEvent) -> Result<(), String> {
+    let handle = ObjectPath::from(&s.handle);
+    let origin = s.stream.origin(private);
+    for op in input::ops(std::slice::from_ref(event))? {
         match op {
             Op::Motion { x, y } => s.notify(
                 "NotifyPointerMotionAbsolute",
-                &(
-                    &handle,
-                    Options::new(),
-                    s.stream.node,
-                    x - origin[0] as f64,
-                    y - origin[1] as f64,
-                ),
-            ),
+                &(&handle, Options::new(), s.stream.node, x - origin[0], y - origin[1]),
+            )?,
             Op::Button { button, press } => s.notify(
                 "NotifyPointerButton",
                 &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-            ),
+            )?,
             Op::Scroll { x_button, count } => {
                 let axis: u32 = if x_button >= 6 { 1 } else { 0 };
                 let steps = if x_button == 4 || x_button == 6 {
@@ -576,52 +614,16 @@ impl RemoteInput {
                 } else {
                     count as i32
                 };
-                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
             }
             Op::Key { keysym, press } => s.notify(
                 "NotifyKeyboardKeysym",
                 &(&handle, Options::new(), keysym as i32, press as u32),
-            ),
-            Op::Sleep { ms } => {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                Ok(())
-            }
+            )?,
+            Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
         }
     }
-
-    fn release_with(&mut self, events_for: fn(&Held) -> Vec<PlannedEvent>) -> Result<Vec<String>, String> {
-        if self.held.is_empty() {
-            return Ok(Vec::new());
-        }
-        let names = self.held.names();
-        let events = events_for(&self.held);
-        let ops = match input::ops(&events) {
-            Ok(ops) => ops,
-            Err(err) => {
-                self.held.clear();
-                return Err(err);
-            }
-        };
-        let mut first_err = None;
-        for op in ops {
-            if let Err(err) = self.post_op(op)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        self.held.clear();
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(names),
-        }
-    }
-}
-
-impl Drop for RemoteInput {
-    fn drop(&mut self) {
-        let _ = self.let_go();
-    }
+    Ok(())
 }
 
 impl Input for RemoteInput {
@@ -638,20 +640,8 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let planned_ops: Vec<(&PlannedEvent, Vec<Op>)> = events
-            .iter()
-            .map(|ev| input::ops(std::slice::from_ref(ev)).map(|ops| (ev, ops)))
-            .collect::<Result<_, _>>()?;
-        for (ev, ops) in planned_ops {
-            for op in ops {
-                if let Err(err) = self.post_op(op) {
-                    let _ = self.let_go();
-                    return Err(err);
-                }
-            }
-            self.held.apply(ev);
-        }
-        Ok("hid-events")
+        let (session, private) = (&self.session, self.private);
+        input::drive_post(&mut self.held, events, |event| send_event(session, private, event))
     }
 
     fn held(&self) -> Vec<String> {

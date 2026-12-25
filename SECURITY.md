@@ -6,6 +6,10 @@ Freefall can see your screen and, in `--live` mode, control your mouse and keybo
 
 Please report privately to the maintainers (open a private security advisory on the repository once it is public). Do not open a public issue for vulnerabilities. We aim to reply within 7 days.
 
+## Official downloads and look-alikes
+
+The only official downloads are the release assets at https://github.com/walidboulanouar/freefall/releases and the install commands in the README. Other repos or sites that use the Freefall name are not maintained by us. Every release file is built in CI (`.github/workflows/release.yml`) and comes with `SHA256SUMS`, an SBOM and a signed build provenance attestation; the installers themselves are not code signed yet. Check a download against `SHA256SUMS` from the releases page before you install it (commands per platform: "Check a download" in the README), and report a look-alike repo or site in an issue.
+
 ## What the project guarantees
 
 - **Disclosure first.** The app streams the whole screen to the model you pick by default and says so on one screen, accepted once, before any frame is sent; the menu bar shows what is sent and to whom while it runs. Private mode sends one app only. The command line injects nothing unless you pass `--live` and confirm at the prompt.

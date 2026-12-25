@@ -195,6 +195,26 @@ pub fn scroll_lines(pixels: i64) -> i64 {
     if lines == 0 { -pixels.signum() } else { -lines }
 }
 
+/// True when a line translates screenshot pixels through a frame mapping.
+/// Keyboard-only and wait lines never read frame coordinates.
+pub fn needs_mapping(line: &Line) -> bool {
+    matches!(
+        line,
+        Line::Move { .. } | Line::Click { .. } | Line::Double { .. } | Line::Drag { .. } | Line::Scroll { .. }
+    )
+}
+
+/// Plan a coordinate-free line without requiring a retained screenshot frame.
+pub fn plan_unmapped(line: &Line) -> Result<Vec<PlannedEvent>, String> {
+    if needs_mapping(line) {
+        return Err("no_frame_mapping".into());
+    }
+    const UNUSED: Mapping = Mapping {
+        region: [0.0, 0.0, 1.0, 1.0],
+        frame: [1, 1],
+    };
+    plan(line, &UNUSED)
+}
 /// Events for a pixel line. Element lines go through accessibility instead.
 pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;
@@ -251,6 +271,25 @@ mod tests {
         region: [100.0, 50.0, 640.0, 400.0],
         frame: [1280, 800],
     };
+    #[test]
+    fn coordinate_free_lines_can_be_planned_without_a_frame() {
+        for line in [
+            r#"type "hello""#,
+            "press win",
+            "hold control",
+            "release control",
+            "wait 10",
+        ] {
+            let parsed = parse(line).unwrap();
+            assert!(!needs_mapping(&parsed), "{line}");
+            assert!(plan_unmapped(&parsed).is_ok(), "{line}");
+        }
+        for line in ["move 1 2", "click 1 2", "double 1 2", "scroll 1 2 0 10"] {
+            let parsed = parse(line).unwrap();
+            assert!(needs_mapping(&parsed), "{line}");
+            assert_eq!(plan_unmapped(&parsed).unwrap_err(), "no_frame_mapping");
+        }
+    }
 
     #[test]
     fn maps_frame_pixels_into_the_region() {
@@ -368,5 +407,24 @@ mod tests {
         assert_eq!(h.keys(), ["shift"]);
         h.clear();
         assert!(h.is_empty() && h.release_events().is_empty());
+    }
+
+    /// `client.state` reports held keys to the brain, whose gate reads them
+    /// by its own key names (control, option, cmd): a key held under another
+    /// spelling is reported under that name, and released under any spelling.
+    #[test]
+    fn held_keys_carry_the_names_the_brain_reads() {
+        let mut h = Held::default();
+        let run = |h: &mut Held, lines: &[&str]| {
+            for line in lines {
+                for e in plan(&parse(line).unwrap(), &MAP).unwrap() {
+                    h.apply(&e);
+                }
+            }
+        };
+        run(&mut h, &["hold ctrl", "hold alt", "hold win"]);
+        assert_eq!(h.names(), ["control", "option", "cmd"]);
+        run(&mut h, &["release control", "release opt", "release command"]);
+        assert!(h.is_empty(), "still held: {:?}", h.names());
     }
 }

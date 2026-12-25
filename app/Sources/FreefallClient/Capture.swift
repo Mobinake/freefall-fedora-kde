@@ -4,7 +4,7 @@ import CoreMedia
 import Foundation
 import FreefallCore
 import ImageIO
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 /// One encoded screen frame, ready for the wire.
@@ -72,6 +72,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
     public var onError: ((String) -> Void)?
+    /// The stream stopped: the system stopped it (its display slept, was
+    /// unplugged or replaced) or the user did (`stoppedByUser`). Not called
+    /// for `stop()`.
+    public var onStop: ((Error) -> Void)?
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
     public var onLog: ((String) -> Void)?
@@ -180,11 +184,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         try await s.startCapture()
         stream = s
         lastRegionCheck = clock.now()
-        queue.async { [self] in
-            snapshotFilter = filter
-            lastCallback = clock.now()
-            if !stopped { startWatchdog() }
-        }
+        beginWatchdog(filter: filter)
         if stopped { stop() }  // stop() raced the asynchronous start
     }
 
@@ -449,7 +449,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 let me = ProcessInfo.processInfo.processIdentifier
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
                 try? await s.updateContentFilter(filter)
-                self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
+                self.setSnapshotFilter(filter)  // quiet-stream snapshots see the same windows
             }
         }
     }
@@ -459,10 +459,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         stopLock.lock()
         _stopped = true
         stopLock.unlock()
-        queue.async { [self] in
-            watchdog?.cancel()
-            watchdog = nil
-        }
+        stopWatchdog()
         let s = stream
         stream = nil
         Task { try? await s?.stopCapture() }
@@ -488,7 +485,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func wireMaskLog() {
         SecureFieldMask.shared.onLog = { [weak self] in self?.onLog?($0) }
     }
-    public static let needsAccessibility = "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is allowed in System Settings > Privacy & Security > Accessibility."
+    public static let needsAccessibility = accessibilityMessage(page: ControlPermission.page())
+
+    /// Names the page that holds the switch on this macOS: Device Control and
+    /// Data Access on 27.0 to 27.2, not Accessibility (public #1582, #1595).
+    static func accessibilityMessage(page: String) -> String {
+        "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is allowed in System Settings > Privacy & Security > \(page)."
+    }
 
     /// Password manager windows on screen now (Quartz points), blacked out
     /// with the password fields. Replaceable in tests.
@@ -538,8 +541,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+    public func stream(_ stream: SCStream, didStopWithError error: Error) { streamStopped(error) }
+
+    /// The system stopped the stream. The session starts a new capture; until
+    /// then the watchdog must not take the dead stream's silence for a quiet
+    /// screen and send pictures of its old display.
+    func streamStopped(_ error: Error) {
+        stopWatchdog()
         onError?("capture stopped: \(error.localizedDescription)")
+        onStop?(error)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -597,12 +607,38 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func beginWatchdog(filter: SCContentFilter) {
+        queue.async { [self] in
+            snapshotFilter = filter
+            lastCallback = clock.now()
+            if !stopped { startWatchdog() }
+        }
+    }
+
+    private func setSnapshotFilter(_ filter: SCContentFilter) {
+        queue.async { self.snapshotFilter = filter }
+    }
+
     func startWatchdog() {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + options.heartbeat, repeating: max(0.1, options.heartbeat / 2))
         t.setEventHandler { [weak self] in self?.quietTick() }
         t.resume()
         watchdog = t
+    }
+
+    /// The user stopped sharing (the menu bar's screen sharing menu), not the
+    /// system. ScreenCaptureKit's own code: never the localized text.
+    static func stoppedByUser(_ error: Error) -> Bool {
+        let e = error as NSError
+        return e.domain == SCStreamError.errorDomain && e.code == SCStreamError.Code.userStopped.rawValue
+    }
+
+    func stopWatchdog() {
+        queue.async { [self] in
+            watchdog?.cancel()
+            watchdog = nil
+        }
     }
 
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:

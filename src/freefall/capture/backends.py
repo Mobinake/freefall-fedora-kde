@@ -15,11 +15,8 @@ import time
 from PIL import Image
 
 from ..types import DisplayGeometry
+from .errors import CaptureError
 from .gate import downscale, fit_size
-
-
-class CaptureError(RuntimeError):
-    pass
 
 
 def _cgimage_to_pil(cgimage) -> Image.Image:

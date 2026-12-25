@@ -57,7 +57,12 @@ def _brain(script, answers=(), confirmations=False, step_done=0.1, **cfg):
         ring=ring,
         executor=Executor(backend, clock, ks),
         gate=SafetyGate(
-            decider, live=True, confirm=confirm, confirmations=confirmations, mode="mutating", platform="macos"
+            decider,
+            live=True,
+            confirm=confirm,
+            confirmations=confirmations,
+            mode="mutating",
+            platform=cfg.get("platform", "macos"),
         ),
         clock=clock,
         killswitch=ks,
@@ -494,6 +499,33 @@ def test_space_in_a_field_named_for_sending_is_not_a_send():
     assert asked == []
 
 
+def test_an_unacknowledged_send_counts_as_sent():
+    """A send the app never acknowledged may have gone out: the next send
+    in a later turn asks as a second send."""
+    from freefall.act.executor import ExecResult
+    from freefall.brain.loop import NO_ACKNOWLEDGEMENT
+
+    brain, backend, asked, _ = _brain([_whatsapp_turn(0), _whatsapp_turn(1)], max_turns=2)
+    brain.stops_on_refused_line = False  # go on to the next turn after the unknown line
+    execute = brain.executor.execute
+    unacknowledged = []
+
+    async def run(cmd, frame):
+        if cmd.verb == "press" and not unacknowledged:
+            unacknowledged.append(cmd.as_written)
+            return ExecResult(cmd, error=NO_ACKNOWLEDGEMENT)
+        return await execute(cmd, frame)
+
+    brain.executor.execute = run
+    asyncio.run(brain.run(WHATSAPP))
+    assert unacknowledged == ["press return"]
+    # The text typed before it is still pending, so the next turn's click on
+    # a chat row is a send too: each asks as a second send after turn 1.
+    assert [line for line, _ in asked][-1] == "press return", asked
+    assert asked and all("sends again" in why and "turn 1" in why for _, why in asked), asked
+    assert _returns(backend) == 0  # the unacknowledged one was not posted here; the next was refused
+
+
 # Verdict.force also marks credentials, signatures and payments,
 # which ask with confirmations off. Only a resend says "not sent again".
 def test_a_refused_payment_is_not_called_a_second_send():
@@ -516,3 +548,464 @@ def test_a_payment_that_sends_again_keeps_the_payment_reason_first():
     assert len(asked) == 2 and asked[0][1].startswith("always asks: payment"), asked
     assert asked[1][1].startswith("always asks: payment") and "sends again" in asked[1][1], asked
     assert "not sent again" in (ks.reason or ""), ks.reason
+
+
+# The prompt tells the model to open apps with the app search (Start,
+# Spotlight) and pages with the address bar. Return there counted as a send in
+# a chat task: the first message asked as a second one, and a no stopped the
+# task with nothing sent.
+OPENERS = [
+    ("windows", "press win"),
+    ("windows", "press ctrl+l"),
+    ("linux", "press win"),
+    ("linux", "press alt+d"),
+    ("macos", "press cmd+space"),
+    ("macos", "press cmd+l"),
+    ("macos", "press cmd+t"),
+]
+APP_SEARCH = {"press win", "press cmd+space"}
+MESSAGE = 'click 640 700\ntype "Running late"\npress return\n'
+LATE = "message Sam on WhatsApp that I am running late"
+
+
+# What the client reports has focus while the app search or an address bar
+# is open: Spotlight's, Start's and a browser's fields are all named Search.
+SEARCH_BOX = {"role": "AXTextField", "label": "Search"}
+UNNAMED_BOX = {"role": "AXTextArea"}
+
+
+def _opener_brain(monkeypatch, platform, script, front="Google Chrome", desktop="GNOME", seen=True):
+    """An address bar is only taken for one when the app in front is known
+    and is no chat app (WhatsApp Web in a browser); the app search needs no
+    app (`front=None`). Either counts only once the brain sees it: with
+    `seen`, focus is reported in a search field while a shortcut has it
+    open, else in an unnamed chat box. `desktop` is XDG_CURRENT_DESKTOP."""
+    brain_host.as_brain_host(monkeypatch, platform)
+    if desktop is None:
+        monkeypatch.delenv("XDG_CURRENT_DESKTOP", raising=False)
+    else:
+        monkeypatch.setenv("XDG_CURRENT_DESKTOP", desktop)
+    out = _brain(script, max_turns=len(script), platform=platform)
+    brain = out[0]
+    brain.frontmost_app = lambda: front
+    brain._focused = lambda: [SEARCH_BOX] if seen and brain._in_opener else [UNNAMED_BOX]
+    return out
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+@pytest.mark.parametrize(
+    "rest",
+    [
+        ['type "whatsapp"\npress return\n'],
+        ['type "whatsapp\\n"\n'],
+        ['press ctrl+a\ntype "whatsapp"\npress return\n'],
+        ['type "whatsapp"\npress down\n', "press return\n"],  # picked a result, looked, then opened it
+    ],
+)
+def test_the_first_message_after_opening_the_app_is_not_a_second_send(monkeypatch, platform, opener, rest):
+    script = [f"{opener}\n{rest[0]}", *rest[1:], MESSAGE]
+    brain, backend, asked, ks = _opener_brain(monkeypatch, platform, script)
+    asyncio.run(brain.run(LATE))
+    assert asked == [] and not ks.stopped
+    assert "Running late" in [e.text for e in backend.posted if e.kind == "unicode"]
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+def test_the_second_message_after_opening_the_app_still_asks(monkeypatch, platform, opener):
+    script = [f'{opener}\ntype "whatsapp"\npress return\n', MESSAGE, 'type "Running late!"\npress return\n']
+    brain, _, asked, _ = _opener_brain(monkeypatch, platform, script)
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 2" in asked[0][1]
+
+
+def test_a_click_on_a_chat_after_opening_the_app_is_not_a_send(monkeypatch):
+    """The app's name typed in Start is no message for the next click to send."""
+    script = ['press win\ntype "whatsapp"\npress return\n', "click 200 200\n", MESSAGE]
+    brain, _, asked, _ = _opener_brain(monkeypatch, "windows", script)
+    asyncio.run(brain.run(LATE))
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "press win\nclick 640 700",  # left Start for the message field
+        "press win\npress escape",
+        "press win\npress win",  # closed it again
+        "press win\npress tab",
+        'press ctrl+l\ntype "x\\t"',
+    ],
+)
+def test_return_after_leaving_the_app_search_is_a_send(monkeypatch, before):
+    turn = f'{before}\ntype "Running late"\npress return\n'
+    brain, _, asked, _ = _opener_brain(monkeypatch, "windows", [turn, turn.replace("late", "later")])
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "sends again" in asked[0][1]
+
+
+@pytest.mark.parametrize(
+    "app, field, keys",
+    [
+        ("Slack", [], "press cmd+l"),  # no address bar in a chat app
+        ("Google Chrome", [{"role": "AXTextArea", "label": "Message Sam"}], "press cmd+l"),
+        ("Google Chrome", [], "press cmd+l\npress cmd+n"),
+    ],
+)
+def test_return_that_may_be_in_a_chat_is_still_a_send(app, field, keys):
+    brain, _, asked, _ = _brain([f'{keys}\ntype "{t}"\npress return\n' for t in ("hi", "hey")], max_turns=2)
+    brain.frontmost_app = lambda: app
+    brain._focused = lambda: field
+    asyncio.run(brain.run("message Sam"))
+    assert len(asked) == 1 and "sends again" in asked[0][1]
+
+
+def test_a_takeover_forgets_the_app_search():
+    """The user may have clicked into a chat before the next turn."""
+    brain, _, asked, _ = _brain(["press cmd+space\n", 'type "hi"\npress return\n', 'type "hey"\npress return\n'])
+    run_turn = brain._turn
+
+    async def turn(n):
+        out = await run_turn(n)
+        if n == 1:
+            brain.interrupt("user input")
+        return out
+
+    brain._turn = turn
+    asyncio.run(brain.run("message Sam"))
+    assert len(asked) == 1 and "already sent in turn 2" in asked[0][1]
+
+
+@pytest.mark.parametrize("platform, opener", [o for o in OPENERS if o[1] in APP_SEARCH])
+def test_the_app_search_needs_no_known_app(monkeypatch, platform, opener):
+    script = [f'{opener}\ntype "whatsapp"\npress return\n', MESSAGE]
+    brain, _, asked, ks = _opener_brain(monkeypatch, platform, script, front=None)
+    asyncio.run(brain.run(LATE))
+    assert asked == [] and not ks.stopped
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+def test_return_in_the_chat_box_after_the_app_search_is_a_send(monkeypatch, platform, opener):
+    """The app search opened WhatsApp in an earlier turn; focus is now in the
+    chat's own box (no click needed). Its Return is a send, and the next
+    message asks, naming that turn."""
+    script = [
+        f'{opener}\ntype "whatsapp"\npress return\n',
+        'type "Running late"\npress return\n',
+        'type "Really late"\npress return\n',
+    ]
+    brain, _, asked, _ = _opener_brain(monkeypatch, platform, script)
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 2" in asked[0][1], asked
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+def test_return_in_a_message_box_counts_even_while_the_app_search_seems_open(monkeypatch, platform, opener):
+    """The shortcut did not open the app search (or focus came back to the
+    chat): the focused field is named for a message, so its Return counts."""
+    turn = f'{opener}\ntype "Running late"\npress return\n'
+    brain, _, asked, _ = _opener_brain(monkeypatch, platform, [turn, turn.replace("late", "later")])
+    brain._focused = lambda: [{"role": "AXTextArea", "label": "Type a message"}]
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+# Fails closed: when the brain cannot tell an address bar or the app search
+# is open, Return counts as a send, as before the fix.
+
+
+@pytest.mark.parametrize("platform, opener", [o for o in OPENERS if o[1] not in APP_SEARCH])
+@pytest.mark.parametrize("front", [None, "", "WhatsApp"])
+def test_an_address_bar_in_an_unknown_or_chat_app_is_a_send(monkeypatch, platform, opener, front):
+    turn = f'{opener}\ntype "Running late"\npress return\n'
+    brain, _, asked, _ = _opener_brain(monkeypatch, platform, [turn, turn.replace("late", "later")], front=front)
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+def test_a_check_that_fails_counts_the_send(monkeypatch, platform, opener):
+    turn = f'{opener}\ntype "Running late"\npress return\n'
+    brain, _, asked, _ = _opener_brain(monkeypatch, platform, [turn, turn.replace("late", "later")])
+
+    def broken(cmd):
+        raise RuntimeError("cannot read the app")
+
+    brain._opener_check = broken
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+def test_an_unknown_platform_counts_the_send(monkeypatch, platform, opener):
+    import freefall.brain.loop as loop
+
+    turn = f'{opener}\ntype "Running late"\npress return\n'
+    brain, _, asked, _ = _opener_brain(monkeypatch, platform, [turn, turn.replace("late", "later")])
+    monkeypatch.setattr(loop, "resolve_platform", lambda p: "plan9")
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+def test_a_line_that_fails_in_the_app_search_ends_it(monkeypatch):
+    """A failed line may have moved focus: the next Return counts."""
+    from freefall.act.executor import ExecResult
+
+    script = [
+        'press win\ntype "x"\nmove 640 400\n',  # the move fails, the turn ends
+        'type "Running late"\npress return\n',
+        'type "Running later"\npress return\n',
+    ]
+    brain, _, asked, _ = _opener_brain(monkeypatch, "windows", script)
+    execute = brain.executor.execute
+
+    async def failing(cmd, frame):
+        if cmd.verb == "move":
+            res = ExecResult(cmd)
+            res.error = "posting failed"
+            return res
+        return await execute(cmd, frame)
+
+    brain.executor.execute = failing
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 2" in asked[0][1], asked
+
+
+# The key alone does not open anything: Super on i3, sway or niri, or
+# cmd+space bound to something other than Spotlight, leaves focus in the chat
+# box (or in Drive, where nothing is named). Return there is a send, as before
+# the fix, so a message already sent asks again.
+
+SENT_FIRST = 'click 640 700\ntype "Running late"\npress return\n'
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+@pytest.mark.parametrize("front", [None, "Google Chrome", "WhatsApp"])
+def test_a_shortcut_that_opened_nothing_still_asks_before_sending_again(monkeypatch, platform, opener, front):
+    script = [SENT_FIRST, f'{opener}\ntype "Running late"\npress return\n']
+    brain, _, asked, ks = _opener_brain(monkeypatch, platform, script, front=front, seen=False)
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked
+
+
+@pytest.mark.parametrize("desktop", ["i3", "sway", "niri", "Hyprland", "XFCE", "", None, "GNOME", "KDE"])
+def test_super_on_linux_with_focus_in_an_unnamed_field_still_asks(monkeypatch, desktop):
+    script = [SENT_FIRST, 'press win\ntype "Running late"\npress return\n']
+    brain, _, asked, ks = _opener_brain(monkeypatch, "linux", script, front=None, desktop=desktop, seen=False)
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked
+
+
+@pytest.mark.parametrize("opener", ["press win", "press cmd+space", "press alt+f2"])
+@pytest.mark.parametrize("desktop", ["i3", "sway", "niri", "", None])
+def test_super_opens_no_launcher_outside_gnome_and_kde(monkeypatch, opener, desktop):
+    """Fails closed: even a search field in focus is not taken for the app
+    search on another desktop, so a click typed after it can still send."""
+    script = [SENT_FIRST, f'{opener}\ntype "Running late"\npress return\n']
+    brain, _, asked, _ = _opener_brain(monkeypatch, "linux", script, front=None, desktop=desktop)
+    brain._focused = lambda: [UNNAMED_BOX]  # the key opened nothing there
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked
+    assert brain._in_opener == ""
+
+
+@pytest.mark.parametrize("desktop", ["GNOME", "KDE", "ubuntu:GNOME", "GNOME-Classic:GNOME", "kde"])
+def test_super_opens_the_launcher_on_gnome_and_kde(monkeypatch, desktop):
+    script = [f'press win\ntype "whatsapp"\npress return\n{MESSAGE}']
+    brain, _, asked, ks = _opener_brain(monkeypatch, "linux", script, front=None, desktop=desktop)
+    asyncio.run(brain.run(LATE))
+    assert asked == [] and not ks.stopped
+
+
+@pytest.mark.parametrize(
+    "platform, opener, launcher",
+    [
+        ("macos", "press cmd+space", "Spotlight"),
+        ("windows", "press win", "SearchHost"),
+        ("windows", "press win", "StartMenuExperienceHost.exe"),
+        ("linux", "press win", "gnome-shell"),
+    ],
+)
+def test_the_launcher_in_front_is_the_app_search(monkeypatch, platform, opener, launcher):
+    """No focus report, but the app in front is the launcher itself."""
+    script = [f'{opener}\ntype "whatsapp"\npress return\n', MESSAGE]
+    brain, _, asked, ks = _opener_brain(monkeypatch, platform, script, seen=False)
+    brain.frontmost_app = lambda: launcher if brain._in_opener else None
+    asyncio.run(brain.run(LATE))
+    assert asked == [] and not ks.stopped
+
+
+@pytest.mark.parametrize("platform, opener", [o for o in OPENERS if o[1] not in APP_SEARCH])
+def test_a_browser_in_front_does_not_show_its_address_bar(monkeypatch, platform, opener):
+    """Only the app search is seen by the app in front: for an address bar
+    the focused field has to be seen."""
+    script = [SENT_FIRST, f'{opener}\ntype "Running late"\npress return\n']
+    brain, _, asked, _ = _opener_brain(monkeypatch, platform, script, seen=False)
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked
+
+
+def test_text_typed_after_a_shortcut_that_opened_nothing_is_kept_for_a_click():
+    """cmd+space bound to something else: the message typed next is still
+    the one a click on an unnamed Send icon may send."""
+    brain, _, asked, _ = _brain([SENT_FIRST, 'press cmd+space\ntype "Running late"\nclick 900 700\n'], max_turns=2)
+    brain._focused = lambda: [UNNAMED_BOX]
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked
+
+
+def test_a_check_for_the_launcher_that_fails_counts_the_send(monkeypatch):
+    script = [SENT_FIRST, 'press cmd+space\ntype "Running late"\npress return\n']
+    import freefall.brain.loop as loop
+
+    brain, _, asked, _ = _opener_brain(monkeypatch, "macos", script, front="Spotlight", seen=False)
+
+    class Broken:
+        def get(self, platform):
+            raise RuntimeError("cannot read the launcher's name")
+
+    monkeypatch.setattr(loop, "APP_SEARCH_APPS", Broken())
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked
+
+
+# An email body (public #2989): a typed line break or a plain Return there is a
+# new line, not a send; the first click on Send never asks about a repeat.
+MAIL_BODY = {"role": "AXTextArea", "title": "Message body"}
+SEND_BUTTON = {"role": "AXButton", "title": "Send"}
+EMAIL = "email Sam that it works"
+
+
+def _mail(turns, front="Mail", body=MAIL_BODY, **cfg):
+    brain, backend, asked, ks = _brain(list(turns), max_turns=len(turns), **cfg)
+    brain.frontmost_app = lambda: front
+    brain._focused = lambda: [body]
+    brain._hit = lambda x, y: SEND_BUTTON if (x, y) == (100, 100) else None
+    asyncio.run(brain.run(EMAIL))
+    return brain, asked
+
+
+@pytest.mark.parametrize("confirmations", [False, True])
+def test_line_breaks_in_an_email_body_are_not_a_send(confirmations):
+    brain, asked = _mail(
+        ['type "Hi Sam,\\n\\nIt works."\n', "click 100 100\n"], answers=(True, True), confirmations=confirmations
+    )
+    assert not [a for a in asked if "sends again" in a[1]], asked
+    assert len(brain._sent) == 1, brain._sent  # the click on Send, once
+
+
+def test_a_gmail_body_in_a_browser_is_an_email_body():
+    gmail = {"role": "AXTextArea", "title": "Message Body"}
+    brain, asked = _mail(['type "Hi Sam,\\nIt works."\n', "click 100 100\n"], front="Google Chrome", body=gmail)
+    assert not [a for a in asked if "sends again" in a[1]], asked
+
+
+def test_a_plain_return_in_an_email_body_is_not_a_send():
+    _, asked = _mail(['type "Hi Sam,"\npress return\ntype "It works."\n', "click 100 100\n"])
+    assert not [a for a in asked if "sends again" in a[1]], asked
+
+
+def test_a_second_send_of_the_email_still_asks():
+    _, asked = _mail(['type "Hi Sam,\\nIt works."\nclick 100 100\n', "click 100 100\n"])
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+def test_cmd_return_in_an_email_body_still_sends():
+    """Gmail, Outlook and Spark send with Cmd+Return from the body."""
+    _, asked = _mail(['type "Hi Sam"\npress cmd+return\n', 'type "again"\npress cmd+return\n'])
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+def test_mails_send_shortcut_counts_as_a_send():
+    """Mail's Cmd+Shift+D twice: the second email asks first (public #2989)."""
+    _, asked = _mail(["press cmd+shift+d\n", 'type "again"\npress cmd+shift+d\n'])
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+def test_cmd_shift_d_outside_a_mail_app_is_no_send():
+    _, asked = _mail(["press cmd+shift+d\n", "press cmd+shift+d\n"], front="Google Chrome", body=UNNAMED_BOX)
+    assert not [a for a in asked if "sends again" in a[1]], asked
+
+
+@pytest.mark.parametrize(
+    "front, box",
+    [
+        ("Slack", {"role": "AXTextArea", "title": "Message #general"}),
+        ("Messages", {"role": "AXTextArea", "title": "iMessage"}),
+        ("Slack", {"role": "AXTextArea", "title": "Message body"}),  # a chat app, whatever the field's name
+        ("Google Chrome", {"role": "AXTextArea", "title": "Chat", "id": "chat-body"}),  # id and help do not count
+        ("Google Chrome", {"role": "AXTextField", "title": "Subject"}),  # a web form's subject may submit it
+        ("Spark", {"role": "AXTextArea", "title": "Comment"}),  # Spark team comments: Return sends
+        ("Thunderbird", {"role": "AXTextArea"}),  # its chat tab: an unnamed area is no body there
+        ("Mail", None),
+    ],
+)
+def test_return_elsewhere_still_counts_as_a_send(front, box):
+    """A chat composer, a one-line field and an unknown focus keep the
+    earlier rule: a typed line break there is a send."""
+    brain, _, asked, _ = _brain(['type "Hi\\n"\n', 'type "again\\n"\n'], max_turns=2)
+    brain.frontmost_app = lambda: front
+    brain._focused = lambda: [box] if box else []
+    asyncio.run(brain.run(EMAIL))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked
+
+
+def test_a_mail_body_check_that_fails_counts_the_send(monkeypatch):
+    import freefall.brain.loop as loop
+
+    class Broken:
+        def search(self, text):
+            raise RuntimeError("cannot read the app name")
+
+        def sub(self, repl, text):
+            raise RuntimeError("cannot read the app name")
+
+    monkeypatch.setattr(loop, "MAIL_APPS", Broken())
+    brain, _, asked, _ = _brain(['type "Hi\\n"\n', 'type "again\\n"\n'], max_turns=2)
+    brain.frontmost_app = lambda: "Mail"
+    brain._focused = lambda: [{"role": "AXTextArea"}]
+    asyncio.run(brain.run(EMAIL))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked
+
+
+@pytest.mark.parametrize(
+    "front, box",
+    [
+        ("Mail", {"role": "AXTextField", "title": "To:"}),
+        ("Mail", {"role": "AXTextField", "title": "Subject"}),
+        ("Mail", {"role": "AXWebArea"}),  # the body, unnamed
+        ("Microsoft Outlook", {"role": "AXTextArea"}),
+        ("Google Chrome", {"role": "AXTextField", "title": "To recipients"}),
+        ("Google Chrome", {"role": "AXTextArea", "label": "Message Body"}),
+    ],
+)
+def test_return_in_an_emails_fields_is_not_a_send(front, box):
+    """Return accepts a recipient, leaves the subject or starts a line; the
+    click on Send after it is the first send (public #2989)."""
+    _, asked = _mail(['type "sam@example.com\\n"\n', "click 100 100\n"], front=front, body=box)
+    assert not [a for a in asked if "sends again" in a[1]], asked
+
+
+def test_shift_return_in_an_email_body_is_not_a_send():
+    _, asked = _mail(['type "Hi Sam,"\npress shift+return\ntype "It works."\n', "click 100 100\n"])
+    assert not [a for a in asked if "sends again" in a[1]], asked
+
+
+def test_held_cmd_shift_then_d_is_mails_send_shortcut():
+    _, asked = _mail(["hold cmd\nhold shift\npress d\nrelease all\n", "press cmd+shift+d\n"])
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+def test_outlooks_alt_s_on_windows_counts_as_a_send(monkeypatch):
+    brain_host.as_brain_host(monkeypatch, "windows")
+    _, asked = _mail(["press alt+s\n", "press alt+s\n"], front="OUTLOOK.EXE", platform="windows")
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
+def test_a_chat_app_the_model_opened_keeps_a_field_named_to_counting():
+    """Private mode may not report the app in front: the app the model opened
+    still rules the mail fields out."""
+    brain, _, asked, _ = _brain(['open "Slack"\ntype "Hi\\n"\n', 'type "again\\n"\n'], max_turns=2)
+    brain.frontmost_app = lambda: None
+    brain._focused = lambda: [{"role": "AXTextField", "title": "To"}]
+    asyncio.run(brain.run(EMAIL))
+    assert len(asked) == 1 and "already sent in turn 1" in asked[0][1], asked

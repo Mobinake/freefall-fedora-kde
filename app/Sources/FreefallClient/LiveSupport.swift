@@ -216,7 +216,9 @@ public final class VoicePlayer {
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
-    var started = false
+    /// Setup, scheduling and flushing never overlap: a node is attached before
+    /// it is connected, and scheduling on it in between crashes.
+    private let lock = NSLock()
     public var onLevel: ((Double) -> Void)?
 
     public init() {}
@@ -230,27 +232,33 @@ public final class VoicePlayer {
         let dst = buf.floatChannelData![0]
         for i in 0..<n { dst[i] = Float(Int16(littleEndian: samples[i])) / 32768 }
         onLevel?(AudioLevel.level(samples))
-        if !started {
+        lock.lock()
+        defer { lock.unlock() }
+        if node.engine == nil {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: format)
+        }
+        // Core Audio can stop the engine after a hardware format change
+        // while leaving its nodes attached and connected.
+        if !engine.isRunning {
+            node.stop()
             do { try engine.start() } catch { return }
-            node.play()
-            started = true
         }
         node.scheduleBuffer(buf)
+        if !node.isPlaying { node.play() }
     }
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
-        guard started else { return }
-        node.stop()
-        node.play()
+        lock.lock()
+        defer { lock.unlock() }
+        if node.engine != nil { node.stop() }
     }
 
     public func stop() {
-        guard started else { return }
-        node.stop()
+        lock.lock()
+        defer { lock.unlock() }
+        if node.engine != nil { node.stop() }
         engine.stop()
-        started = false
     }
 }

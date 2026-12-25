@@ -145,9 +145,10 @@ final class AppState: ObservableObject {
                 session = nil
                 status = .off
                 cancelFirstLook("Stopped: the mode changed.")
-                // Live sends no request that would reconnect: without a new
-                // session its open mic would stream to nothing.
-                if live { connect() }
+                // The mode is fixed per session, so open a new one now. Waiting
+                // for the next request left the app "Not connected", and
+                // Live, which sends none, streaming its open mic to nothing.
+                connect()
             }
         }
     }
@@ -236,7 +237,18 @@ final class AppState: ObservableObject {
     /// No frame is sent before this (connect() waits for it).
     var disclosureAccepted: Bool { consent.covers(shownRecipients) }
     /// Set when something wanted to connect before the disclosure was accepted.
-    @Published var needsDisclosure = false
+    @Published var needsDisclosure = false {
+        didSet { disclosureAskedFor = needsDisclosure ? consent.unaccepted(shownRecipients) : [] }
+    }
+    /// The companies that request named, so another pick in Settings can tell
+    /// a new question from the one already asked.
+    private var disclosureAskedFor: [String] = []
+    /// Settings > Models shows Retry: the brain did not answer, or nothing
+    /// runs because the disclosure was closed without an answer (Retry asks again).
+    var offersRetry: Bool {
+        if case .unreachable = status { return true }
+        return status == .off && needsDisclosure
+    }
     /// Shows the disclosure window (set by the app delegate).
     var showDisclosure: () -> Void = {}
 
@@ -568,6 +580,11 @@ final class AppState: ObservableObject {
     /// Mac). A brain the app did not start can use other companies than the
     /// settings say, so the disclosure names these too (public #1250).
     @Published var brainReportsSpecs: [String] = []
+    /// The connected brain's speech-to-text, when it leaves the Mac.
+    @Published var brainReportsSpeech: String?
+    /// The connected brain runs on this Mac and says no frame or app text
+    /// leaves it (`session.created.screen_local`); nil before it says so.
+    @Published var brainReportsScreenLocal: Bool?
 
     /// True only when the connected brain reported that the voice stays on
     /// this Mac: what the disclosure says, and what drops the Live model's
@@ -593,6 +610,14 @@ final class AppState: ObservableObject {
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs,
                               baseURL: { self.brainBaseURL(vendor: $0) })
+    }
+
+    /// The indicator names the voice alone (`Disclosure.onlyVoiceLeaves`).
+    var onlyVoiceLeaves: Bool {
+        Disclosure.onlyVoiceLeaves(recipients: recipients(includeLive: live), stt: brainReportsSpeech,
+                                   screenLocal: brainReportsScreenLocal, live: live,
+                                   cloudReplies: speechSettings.enabled && speechSettings.engine == .openai,
+                                   baseURL: { self.brainBaseURL(vendor: $0) })
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
@@ -640,7 +665,7 @@ final class AppState: ObservableObject {
     /// The streaming indicator line, while connected.
     var sendingText: String {
         Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                             active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
+                             active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal, voiceOnly: onlyVoiceLeaves)
     }
 
     /// Apps Private mode can share: running apps with a Dock icon, not Freefall.
@@ -679,7 +704,7 @@ final class AppState: ObservableObject {
 
     var menuBarTitle: String {
         Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                                active: menuBarActivity.isActive)
+                                active: menuBarActivity.isActive, voiceOnly: onlyVoiceLeaves)
     }
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.
@@ -753,12 +778,16 @@ final class AppState: ObservableObject {
         session = nil
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
+        brainReportsSpeech = nil
+        brainReportsScreenLocal = nil
         brainReportsDecider = nil
         // Nothing is captured or sent before the user accepted the disclosure.
         // The first look is the one exception: it captures nothing, its brain
         // runs the Demo model with no keys on this Mac (OnboardingFlow.firstLookAllowed).
         guard disclosureAccepted || firstLook else {
             status = .off
+            // No session until the answer: Live must not keep the mic open.
+            if live { endLive(notify: false) }
             needsDisclosure = true
             showDisclosure()
             return
@@ -835,32 +864,49 @@ final class AppState: ObservableObject {
 
     /// A key or the model changed: restart the brain we started so it picks them up.
     func brainSettingsChanged() {
-        // Before the consent (a brain left from the first look), never connect:
-        // connect() would ask for the disclosure, and accepting it would start
-        // a capturing session before the permissions page. Stop the brain; the
-        // first connect after the consent starts it with the chosen model.
-        if !disclosureAccepted && !firstLook {
-            if brainIsRunning() { stopOwnBrain() }
+        // Before the first consent (a brain left from the first look), never
+        // connect: connect() would ask for the disclosure, and accepting it
+        // would start a capturing session before the permissions page. Stop the
+        // brain; the first connect after the consent starts it with the chosen
+        // model. Someone who consented before and now picks a new company goes
+        // on below: connect() asks with that company named and starts nothing
+        // until they accept (public #2050). The first onboarding counts as the
+        // first consent until it is finished: its "What is sent" page accepts
+        // before the permissions page, and going back to pick a new company
+        // must not ask in a window and start a session before that page.
+        let firstConsentPending = consent.accepted == nil || (!onboarded && !disclosureAccepted)
+        if firstConsentPending && !firstLook {
+            if brainIsRunning() { stopOwnBrain {} }
             return
         }
         switch BrainLaunch.settingsChange(brainRunning: brainIsRunning(), sessionOpen: session != nil) {
         case .nothing:
-            return
+            // Nothing runs because the last connect stopped at the disclosure
+            // and got no answer. A pick that changes the question connects
+            // again: back to an accepted company starts the brain, another new
+            // company is asked about. The same one (its key was saved) is not
+            // asked about twice.
+            if needsDisclosure, consent.unaccepted(shownRecipients) != disclosureAskedFor {
+                needsDisclosure = false
+                connect()
+            }
         case .reconnect:
             connect()  // re-apply the effective mode (Demo = dry run)
         case .restart:
-            DispatchQueue.global().async { [self] in
-                brain.stop()
-                DispatchQueue.main.async { self.connect() }
-            }
+            stopOwnBrain { [self] in connect() }
         }
     }
 
     /// Is the brain this app started running; replaced in tests.
     lazy var brainIsRunning: () -> Bool = { [unowned self] in self.brain.running }
-    /// Stops the brain this app started, off the main thread; replaced in tests.
-    lazy var stopOwnBrain: () -> Void = { [unowned self] in
-        DispatchQueue.global().async { self.brain.stop() }
+    /// Stops the brain this app started, off the main thread, then calls
+    /// `done` on the main thread; replaced in tests.
+    lazy var stopOwnBrain: (_ done: @escaping () -> Void) -> Void = { [unowned self] done in
+        let brain = self.brain
+        DispatchQueue.global().async {
+            brain.stop()
+            DispatchQueue.main.async(execute: done)
+        }
     }
 
     /// Applies a provider or model change; replaced in tests to count calls.
@@ -964,6 +1010,11 @@ final class AppState: ObservableObject {
             let stt = created.voice_local == true
                 ? nil : created.stt ?? (reportsJobs ? Disclosure.unknownSpeechSpec : nil)
             self.brainReportsSpecs = [created.provider, created.decider, stt].compactMap { $0 }
+            self.brainReportsSpeech = stt
+            // The brain speaks of its own computer. Only one on this Mac can
+            // say that the screen stays here: a remote one receives the frames.
+            let brainIsHere = BrainLaunch.localEndpoint(s.config.brainURL.absoluteString) != nil
+            self.brainReportsScreenLocal = brainIsHere ? created.screen_local : false
             // The brain sends screen, text or audio to a company the user
             // has not accepted (a hand-started brain with a key in its shell,
             // or a safety checker set outside the config file the app reads):
@@ -1157,7 +1208,7 @@ final class AppState: ObservableObject {
         status = .off
         // No Demo brain stays behind before the consent; after it, the next
         // connect restarts the brain with the chosen model anyway.
-        if !disclosureAccepted && brainIsRunning() { stopOwnBrain() }
+        if !disclosureAccepted && brainIsRunning() { stopOwnBrain {} }
     }
 
     /// Called from task updates; finishes the demo and returns to the chosen mode.

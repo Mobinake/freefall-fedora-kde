@@ -96,9 +96,10 @@ _OFF_SCREEN = "".join(
 )
 _HINGLISH_VERBS = (
     r"bhej(?:o|iye|ein|en|na|do|de)|bhej\s+(?:do|de|dena|dijiye|dein|den)|"
-    r"mitao|mitaiye|mitayein|mitana|mitaa?\s+(?:do|de|dena|dijiye|dein|den)|"
-    rf"{_OFF_SCREEN}(?:hatao|hataiye|hatayein|hatana|hataa?\s+(?:do|de|dena|dijiye|dein|den))|"
+    r"mitao|mitaiye|mitayein|mitana|mitado|mitaa?\s+(?:do|de|dena|dijiye|dein|den)|"
+    rf"{_OFF_SCREEN}(?:hatao|hataiye|hatayein|hatana|hatado|hataa?\s+(?:do|de|dena|dijiye|dein|den))|"
     r"khar(?:i|ee)d(?:o|iye|ein|en|na)|khar(?:i|ee)d\s+(?:lo|lijiye|len|lein|do|dijiye|dein)|"
+    r"chukao|chukaiye|chuka\s+(?:do|de|dena|dijiye|dein|den)|"
     rf"bhugtaa?n|{SORTED_ORDER}order\s+(?:place\s+)?"
     r"(?:karo|kardo|karein|karen|kijiye|karna|kar\s+(?:do|dena|dijiye|dein|den))|"
     r"jama\s+(?:karo|kardo|karein|karen|kijiye|kar\s+(?:do|dijiye|dein|den))"
@@ -109,7 +110,7 @@ RISKY_I18N_PLAIN = re.compile(
     "تحويل الأموال|تحويل الاموال|تحويل المبلغ|تحويل مالي|"
     "كلمة المرور|كلمات المرور|كلمة السر|تسجيل الدخول|إلغاء الاشتراك|الغاء الاشتراك|يرسل|ترسل|"  # ar
     "भेज|हटा|मिटा|डिलीट|खरीद|भुगतान|सबमिट|जमा करें|पासवर्ड|"
-    "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|"  # hi
+    "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|ऑर्डर कर|चुका दो|चुकाओ|जमा कर|"  # hi
     "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
     "發送|刪除|購買|轉帳|密碼|取消訂閱|"  # zh (simplified, traditional)
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
