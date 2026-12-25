@@ -78,6 +78,10 @@ VENDOR_KEY_ENV: dict[str, str] = {
     "deepseek": "DEEPSEEK_API_KEY",
 }
 
+SECRET_KEY_ENV_ALIASES: dict[str, tuple[str, ...]] = {
+    "GEMINI_API_KEY": ("GOOGLE_API_KEY",),
+}
+
 LOCAL_OR_SCRIPTED_VENDORS = frozenset({"fake", "ollama", "lmstudio", "vllm"})
 
 CANONICAL_STATES: tuple[str, ...] = (
@@ -645,6 +649,10 @@ def secret_status(
         file_val = ""
     if file_val:
         return SecretStatus(key_name=key_name, source="file", is_set=True, masked=mask_secret(file_val))
+    for alias in SECRET_KEY_ENV_ALIASES.get(key_name, ()):
+        alias_val = env.get(alias, "").strip()
+        if alias_val:
+            return SecretStatus(key_name=key_name, source="env", is_set=True, masked=mask_secret(alias_val))
     return SecretStatus(key_name=key_name, source="missing", is_set=False, masked="")
 
 

@@ -7,6 +7,7 @@ API key values in error messages.
 
 from __future__ import annotations
 
+import base64
 import http
 import http.client
 import io
@@ -38,8 +39,36 @@ OPENROUTER_DEFAULT_BASE = "https://openrouter.ai/api/v1"
 OPENAI_DEFAULT_BASE = "https://api.openai.com/v1"
 OPENAI_COMPAT_DEFAULT_BASE = "http://localhost:8000/v1"
 WHISPER_LOCAL_DEFAULT_BASE = "http://127.0.0.1:8178/v1"
+GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_DEFAULT_STT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_STT_PROMPT = (
+    "Transcribe this audio verbatim. Return only the spoken words, "
+    "or an empty string if there is no speech."
+)
 
 _BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-+/=]+")
+_GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
+_URL_KEY_RE = re.compile(r"(?i)([?&]key=)[^&\s\"']+")
+_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_STT_LANG_CODE_RE = re.compile(r"^[a-z]{2,3}$")
+_STT_LANGUAGE_NAMES: dict[str, str] = {
+    "en": "English",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+    "ar": "Arabic",
+    "hi": "Hindi",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "ru": "Russian",
+    "it": "Italian",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "tr": "Turkish",
+    "uk": "Ukrainian",
+}
 _STALE_SOCKET_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
@@ -342,6 +371,11 @@ def parse_stt_spec(spec: str) -> tuple[str, str]:
     m = model.strip()
     if v == "whisper-local":
         return "whisper-local", (m or LOCAL_DEFAULT_MODEL)
+    if v == "gemini":
+        cleaned = (m or GEMINI_DEFAULT_STT_MODEL).removeprefix("models/").strip()
+        if not cleaned or not _GEMINI_MODEL_RE.match(cleaned):
+            raise ValueError(f"Invalid Gemini STT model name '{m}'.")
+        return "gemini", cleaned
     if v in ("openrouter", "openai", "openai-compatible"):
         if not sep or not m:
             raise ValueError(f"STT spec '{raw}' requires a model name (e.g. {v}:model).")
@@ -359,6 +393,8 @@ def stt_needs_key(spec: str) -> str | None:
         return "OPENROUTER_API_KEY"
     if vendor == "openai":
         return "OPENAI_API_KEY"
+    if vendor == "gemini":
+        return "GEMINI_API_KEY"
     return None
 
 
@@ -416,13 +452,127 @@ def _validate_remote_base_url(
 
 
 def redact_secret(msg: str, secrets: Iterable[str] = ()) -> str:
-    """Scrub secret values and Bearer tokens from error messages."""
+    """Scrub secret values, Bearer tokens, Google API keys, and query keys from error messages."""
     cleaned = msg or ""
     for secret in secrets:
         if secret and len(secret) >= 4:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _GOOGLE_KEY_RE.sub("[REDACTED]", cleaned)
+    cleaned = _URL_KEY_RE.sub(r"\1[REDACTED]", cleaned)
     return cleaned
+
+
+def _gemini_stt_prompt(language: str) -> str:
+    raw = (language or "").strip().lower().replace("_", "-")
+    if raw in ("", "auto", "detect"):
+        return GEMINI_STT_PROMPT
+    base = raw.split("-", 1)[0]
+    if not _STT_LANG_CODE_RE.match(base):
+        return GEMINI_STT_PROMPT
+    lang_name = _STT_LANGUAGE_NAMES.get(base, base)
+    return f"The speaker uses {lang_name}. {GEMINI_STT_PROMPT}"
+
+
+def _gemini_generation_config(model: str) -> dict[str, object]:
+    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model)
+    major = int(m.group(1)) if m else 2
+    minor = int(m.group(2)) if m and m.group(2) is not None else 0
+    if major >= 4:
+        if any(tag in model for tag in ("live", "image", "tts", "embedding", "decision")):
+            return {"temperature": 0.0, "maxOutputTokens": 512}
+        return {
+            "temperature": 0.0,
+            "maxOutputTokens": 2048,
+            "thinkingConfig": {"thinkingLevel": "low"},
+        }
+    if "flash" in model:
+        if major < 3:
+            return {
+                "temperature": 0.0,
+                "maxOutputTokens": 256,
+                "thinkingConfig": {"thinkingBudget": 0},
+            }
+        if major == 3 and minor >= 8:
+            return {
+                "temperature": 0.0,
+                "maxOutputTokens": 2048,
+                "thinkingConfig": {"thinkingLevel": "low"},
+            }
+        return {
+            "temperature": 0.0,
+            "maxOutputTokens": 256,
+            "thinkingConfig": {"thinkingLevel": "minimal"},
+        }
+    return {"temperature": 0.0, "maxOutputTokens": 512}
+
+
+def verify_gemini_api_key(
+    api_key: str,
+    *,
+    model: str = "",
+    env: Mapping[str, str] | None = None,
+    timeout: float = 10.0,
+) -> tuple[bool, str]:
+    """Verify a Google AI Studio API key using GET /v1beta/models with x-goog-api-key header."""
+    key = (api_key or "").strip()
+    if not key:
+        return False, "Enter a Google AI Studio API key first."
+    environ = os.environ if env is None else env
+    try:
+        base = _validate_remote_base_url(
+            environ.get("FREEFALL_GEMINI_BASE_URL") or GEMINI_DEFAULT_BASE,
+            environ,
+            require_tls=True,
+        )
+    except SttError as exc:
+        return False, redact_secret(str(exc), (key,))
+
+    req = urllib.request.Request(
+        f"{base}/models?pageSize=100",
+        method="GET",
+        headers={"x-goog-api-key": key},
+    )
+    try:
+        data = _open_json(req, timeout=timeout, no_proxy=False, no_redirect=True, secrets=(key,))
+    except SttError as exc:
+        msg = str(exc)
+        msg = msg.replace("Transcription failed", "Google API key check failed", 1)
+        msg = msg.replace("Transcription network error", "Could not reach Gemini API", 1)
+        return False, redact_secret(msg, (key,))
+
+    models = data.get("models")
+    if not isinstance(models, list):
+        return False, "Unexpected response from Gemini API."
+
+    names = {str(item.get("name") or "") for item in models if isinstance(item, dict)}
+    target_model = ""
+    if model.strip():
+        try:
+            vendor, parsed_model = parse_stt_spec(model)
+            if vendor == "gemini":
+                target_model = parsed_model
+        except ValueError:
+            target_model = ""
+
+    if target_model:
+        found = f"models/{target_model}" in names
+        if not found and data.get("nextPageToken"):
+            check_req = urllib.request.Request(
+                f"{base}/models/{target_model}",
+                method="GET",
+                headers={"x-goog-api-key": key},
+            )
+            try:
+                _open_json(check_req, timeout=timeout, no_proxy=False, no_redirect=True, secrets=(key,))
+                found = True
+            except SttError:
+                found = False
+        if found:
+            return True, f"Valid Google API key ({len(models)} models; {target_model} ready)"
+        return True, f"Valid Google API key ({len(models)} models), but '{target_model}' was not found"
+
+    return True, f"Valid Google API key ({len(models)} models available)"
 
 
 def _encode_multipart(
@@ -625,6 +775,66 @@ def transcribe_wav_bytes(
         )
         data = _open_json(req, timeout=timeout, no_proxy=True, no_redirect=True, secrets=())
         return str(data.get("text") or "").strip()
+
+    if vendor == "gemini":
+        api_key = environ.get("GEMINI_API_KEY", "").strip() or environ.get("GOOGLE_API_KEY", "").strip()
+        if not api_key:
+            raise SttError("Missing GEMINI_API_KEY for voice transcription.")
+        base = _validate_remote_base_url(
+            environ.get("FREEFALL_GEMINI_BASE_URL") or GEMINI_DEFAULT_BASE,
+            environ,
+            require_tls=True,
+        )
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "inline_data": {
+                                "mime_type": "audio/wav",
+                                "data": base64.b64encode(wav_bytes).decode("ascii"),
+                            }
+                        },
+                        {"text": _gemini_stt_prompt(lang)},
+                    ],
+                }
+            ],
+            "generationConfig": _gemini_generation_config(model),
+        }
+        req = urllib.request.Request(
+            f"{base}/models/{model}:generateContent",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json",
+            },
+        )
+        data = _open_json(req, timeout=timeout, no_proxy=False, no_redirect=True, secrets=(api_key,))
+        cut = False
+        candidates = data.get("candidates")
+        if isinstance(candidates, list):
+            for cand in candidates:
+                if not isinstance(cand, dict):
+                    continue
+                is_max = cand.get("finishReason") == "MAX_TOKENS"
+                cut = cut or is_max
+                content = cand.get("content")
+                parts = content.get("parts") if isinstance(content, dict) else None
+                if isinstance(parts, list):
+                    text = "".join(
+                        str(part["text"])
+                        for part in parts
+                        if isinstance(part, dict) and part.get("text") and not part.get("thought")
+                    ).strip()
+                    if text:
+                        if is_max:
+                            raise SttError("Gemini cut off the transcription at the output limit.")
+                        return text
+        if cut:
+            raise SttError("Gemini cut off the transcription at the output limit.")
+        return ""
 
     raise ValueError(f"Unsupported STT vendor '{vendor}'.")
 

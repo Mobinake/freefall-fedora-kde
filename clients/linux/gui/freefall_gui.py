@@ -452,6 +452,7 @@ from PySide6.QtGui import (  # noqa: E402
     QKeySequence,
     QPainter,
     QPen,
+    QPixmap,
     QRadialGradient,
     QShortcut,
 )
@@ -489,6 +490,8 @@ import voice_stt  # noqa: E402
 PROVIDER_PRESETS: tuple[str, ...] = (
     "openrouter:deepseek/deepseek-v4.1-flash-1214",
     "openrouter:anthropic/claude-haiku-5.5",
+    "gemini:gemini-3.5-flash-lite",
+    "gemini:gemini-3.8-flash",
     "fake:demo",
 )
 
@@ -500,6 +503,8 @@ DECIDER_PRESETS: tuple[str, ...] = (
 
 STT_PRESETS: tuple[str, ...] = (
     "openrouter:openai/whisper-large-v3-turbo",
+    "gemini:gemini-3.5-flash-lite",
+    "gemini:gemini-3.8-flash",
     "openrouter:openai/gpt-4o-mini-transcribe",
     "openrouter:nvidia/parakeet-tdt-0.6b-v3",
     "openrouter:mistralai/voxtral-mini-transcribe-3-1",
@@ -1328,6 +1333,11 @@ def _settings_icon_paths() -> dict[str, str]:
             '<path d="M2.5 4.25 L6 7.75 L9.5 4.25" stroke="#B4BBC8" stroke-width="1.6" '
             'stroke-linecap="round" stroke-linejoin="round"/></svg>'
         ),
+        "right": (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none">'
+            '<path d="M4.25 2.5 L7.75 6 L4.25 9.5" stroke="#B4BBC8" stroke-width="1.6" '
+            'stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        ),
         "up_sm": (
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" fill="none">'
             '<path d="M2 6.5 L5 3.5 L8 6.5" stroke="#B4BBC8" stroke-width="1.5" '
@@ -1353,21 +1363,133 @@ def _settings_icon_paths() -> dict[str, str]:
     return paths
 
 
+class CollapsibleSection(QFrame):
+    """Compact dark card with clickable chevron header, live summary, and collapsible body."""
+
+    toggled = Signal(bool)
+
+    def __init__(
+        self,
+        title: str,
+        *,
+        expanded: bool = True,
+        icons_map: dict[str, str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("collapsibleSection")
+        self._expanded = bool(expanded)
+        self._summary_full = ""
+        self._icons = icons_map or _settings_icon_paths()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.header_btn = QPushButton()
+        self.header_btn.setObjectName("sectionHeader")
+        self.header_btn.setCheckable(True)
+        self.header_btn.setChecked(self._expanded)
+        self.header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header_btn.setMinimumHeight(34)
+
+        hdr = QHBoxLayout(self.header_btn)
+        hdr.setContentsMargins(10, 6, 10, 6)
+        hdr.setSpacing(7)
+
+        self.chevron_label = QLabel()
+        self.chevron_label.setFixedSize(12, 12)
+        self.chevron_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        self.title_label = QLabel(title)
+        self.title_label.setStyleSheet("font-size: 12px; font-weight: 600; color: #F3F4F7; background: transparent;")
+        self.title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        self.summary_label = QLabel("")
+        self.summary_label.setObjectName("sectionSummary")
+        self.summary_label.setStyleSheet("font-size: 10.5px; color: #9097A6; background: transparent;")
+        self.summary_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.summary_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        hdr.addWidget(self.chevron_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.summary_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        outer.addWidget(self.header_btn)
+
+        self.body = QWidget()
+        self.body.setObjectName("sectionBody")
+        self._body_layout = QVBoxLayout(self.body)
+        self._body_layout.setContentsMargins(10, 4, 10, 10)
+        self._body_layout.setSpacing(6)
+        outer.addWidget(self.body)
+
+        self.header_btn.clicked.connect(self.toggle)
+        self._apply_expanded_state(emit_signal=False)
+
+    def body_layout(self) -> QVBoxLayout:
+        return self._body_layout
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        target = bool(expanded)
+        if target == self._expanded:
+            return
+        self._expanded = target
+        self._apply_expanded_state(emit_signal=True)
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    def set_summary(self, text: str) -> None:
+        self._summary_full = text
+        self._update_summary_elision()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_summary_elision()
+
+    def _update_summary_elision(self) -> None:
+        avail = max(80, self.width() - self.title_label.sizeHint().width() - 56)
+        elided = self.summary_label.fontMetrics().elidedText(
+            self._summary_full, Qt.TextElideMode.ElideRight, avail
+        )
+        self.summary_label.setText(elided)
+        self.summary_label.setToolTip(self._summary_full)
+
+    def _apply_expanded_state(self, *, emit_signal: bool) -> None:
+        self.header_btn.setChecked(self._expanded)
+        self.body.setVisible(self._expanded)
+        icon_path = self._icons["down"] if self._expanded else self._icons["right"]
+        pix = QPixmap(icon_path)
+        if not pix.isNull():
+            self.chevron_label.setPixmap(
+                pix.scaled(12, 12, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            )
+        if emit_signal:
+            self.toggled.emit(self._expanded)
+
+
 class SettingsDialog(QDialog):
-    """Settings modal for provider, decider, voice STT, API key (0600 secrets.env), and max width."""
+    """Compact settings modal with collapsible sections, OpenRouter & Google API keys, and PII."""
+
+    _gemini_verify_done_sig = Signal(int, bool, str)
 
     def __init__(
         self,
         cfg: dict[str, Any],
         *,
         focus_key: bool = False,
+        focus_key_env: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Freefall Settings")
         self.setWindowIcon(icons.app_icon(64))
         self.setModal(True)
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(480)
+        self.setMinimumHeight(320)
         self._saved_config: dict[str, Any] | None = None
         qss_icons = _settings_icon_paths()
         self._pii_padding = config_store.clamp_pii_padding(
@@ -1379,6 +1501,9 @@ class SettingsDialog(QDialog):
         self._pii_last_error = ""
         self._pii_action = ""
         self._pii_closing = False
+        self._gemini_verify_gen = 0
+        self._dialog_closing = False
+        self._gemini_verify_done_sig.connect(self._on_gemini_verify_done)
 
         self.setStyleSheet(
             f"""
@@ -1386,29 +1511,55 @@ class SettingsDialog(QDialog):
                 background-color: #1B1E28;
                 color: #F3F4F7;
             }}
-            QLabel {{ color: #F3F4F7; font-size: 12px; }}
-            QLabel#muted {{ color: #A4A9B5; font-size: 11px; }}
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QWidget#settingsScrollContent {{
+                background: transparent;
+            }}
+            QFrame#collapsibleSection {{
+                background-color: #161922;
+                border: 1px solid rgba(255, 255, 255, 20);
+                border-radius: 9px;
+            }}
+            QPushButton#sectionHeader {{
+                background-color: transparent;
+                border: none;
+                border-radius: 8px;
+                text-align: left;
+                padding: 0px;
+            }}
+            QPushButton#sectionHeader:hover {{
+                background-color: rgba(255, 255, 255, 8);
+            }}
+            QWidget#sectionBody {{
+                background: transparent;
+            }}
+            QLabel {{ color: #F3F4F7; font-size: 11.5px; }}
+            QLabel#fieldLabel {{ color: #D9DDE6; font-size: 11.5px; font-weight: 600; }}
+            QLabel#muted {{ color: #A4A9B5; font-size: 10.5px; }}
             QLabel#errorLabel {{ color: #FF5577; font-size: 11px; }}
             QLineEdit, QSpinBox, QDoubleSpinBox {{
-                background-color: #13161E;
+                background-color: #11141B;
                 color: #F3F4F7;
-                border: 1px solid rgba(255, 255, 255, 34);
-                border-radius: 8px;
-                min-height: 36px;
-                padding: 4px 10px;
-                font-size: 12.5px;
+                border: 1px solid rgba(255, 255, 255, 32);
+                border-radius: 7px;
+                min-height: 30px;
+                padding: 3px 9px;
+                font-size: 12px;
             }}
             QSpinBox::up-button, QSpinBox::down-button,
             QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
-                width: 22px;
+                width: 20px;
                 background: rgba(255, 255, 255, 10);
                 border: none;
             }}
             QSpinBox::up-button, QDoubleSpinBox::up-button {{
-                border-top-right-radius: 7px;
+                border-top-right-radius: 6px;
             }}
             QSpinBox::down-button, QDoubleSpinBox::down-button {{
-                border-bottom-right-radius: 7px;
+                border-bottom-right-radius: 6px;
             }}
             QSpinBox::up-button:hover, QSpinBox::down-button:hover,
             QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
@@ -1416,43 +1567,43 @@ class SettingsDialog(QDialog):
             }}
             QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
                 image: url("{qss_icons['up_sm']}");
-                width: 10px;
-                height: 10px;
+                width: 9px;
+                height: 9px;
             }}
             QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
                 image: url("{qss_icons['down_sm']}");
-                width: 10px;
-                height: 10px;
+                width: 9px;
+                height: 9px;
             }}
             QComboBox {{
-                background-color: #13161E;
+                background-color: #11141B;
                 color: #F3F4F7;
-                border: 1px solid rgba(255, 255, 255, 34);
-                border-radius: 8px;
-                min-height: 36px;
-                padding: 2px 30px 2px 10px;
-                font-size: 12.5px;
+                border: 1px solid rgba(255, 255, 255, 32);
+                border-radius: 7px;
+                min-height: 30px;
+                padding: 2px 26px 2px 9px;
+                font-size: 12px;
             }}
             QComboBox QLineEdit {{
                 padding: 0px 2px;
                 margin: 0px;
                 border: none;
                 background: transparent;
-                min-height: 24px;
-                font-size: 12.5px;
+                min-height: 22px;
+                font-size: 12px;
                 color: #F3F4F7;
             }}
             QComboBox::drop-down {{
                 subcontrol-origin: padding;
                 subcontrol-position: top right;
-                width: 28px;
+                width: 24px;
                 border: none;
                 background: transparent;
             }}
             QComboBox::down-arrow {{
                 image: url("{qss_icons['down']}");
-                width: 12px;
-                height: 12px;
+                width: 11px;
+                height: 11px;
             }}
             QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
                 border: 1px solid rgba(255, 114, 70, 190);
@@ -1466,22 +1617,22 @@ class SettingsDialog(QDialog):
                 outline: none;
             }}
             QComboBox QAbstractItemView::item {{
-                min-height: 28px;
-                padding: 4px 8px;
+                min-height: 26px;
+                padding: 3px 8px;
             }}
             QCheckBox {{
                 color: #B4BBC8;
-                font-size: 12px;
-                spacing: 8px;
-                min-height: 24px;
-                padding: 2px 0px;
+                font-size: 11.5px;
+                spacing: 7px;
+                min-height: 20px;
+                padding: 1px 0px;
             }}
             QCheckBox::indicator {{
-                width: 16px;
-                height: 16px;
+                width: 15px;
+                height: 15px;
                 border-radius: 4px;
                 border: 1px solid rgba(255, 255, 255, 65);
-                background-color: #13161E;
+                background-color: #11141B;
             }}
             QCheckBox::indicator:checked {{
                 background-color: #FF7246;
@@ -1496,8 +1647,8 @@ class SettingsDialog(QDialog):
                 background-color: #FF7246;
                 color: #FFFFFF;
                 border: none;
-                border-radius: 8px;
-                padding: 7px 16px;
+                border-radius: 7px;
+                padding: 6px 15px;
                 font-size: 12px;
                 font-weight: 600;
             }}
@@ -1506,83 +1657,112 @@ class SettingsDialog(QDialog):
                 background-color: rgba(255, 255, 255, 18);
                 color: #F3F4F7;
                 border: 1px solid rgba(255, 255, 255, 28);
-                border-radius: 8px;
-                padding: 7px 14px;
-                font-size: 12px;
+                border-radius: 7px;
+                padding: 5px 12px;
+                font-size: 11.5px;
             }}
             QPushButton#secondary:hover {{ background-color: rgba(255, 255, 255, 30); }}
+            QPushButton#secondary:disabled {{
+                color: #7D8494;
+                background-color: rgba(255, 255, 255, 9);
+                border-color: rgba(255, 255, 255, 14);
+            }}
             """
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(8)
 
         header = QHBoxLayout()
         logo = QLabel()
-        logo.setPixmap(icons.app_pixmap(22))
+        logo.setPixmap(icons.app_pixmap(20))
         title = QLabel("Freefall Settings")
-        title.setStyleSheet("font-size: 15px; font-weight: 600;")
+        title.setStyleSheet("font-size: 14.5px; font-weight: 600;")
         header.addWidget(logo)
         header.addSpacing(6)
         header.addWidget(title)
         header.addStretch()
         root.addLayout(header)
 
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll_content = QWidget()
+        scroll_content.setObjectName("settingsScrollContent")
+        self._sections_layout = QVBoxLayout(scroll_content)
+        self._sections_layout.setContentsMargins(0, 0, 2, 0)
+        self._sections_layout.setSpacing(7)
+        self._scroll.setWidget(scroll_content)
+        root.addWidget(self._scroll, 1)
+
+        try:
+            saved_secrets = config_store.read_secrets()
+        except (OSError, ValueError):
+            saved_secrets = {}
+
+        # Section 1: Models & Safety (collapsed by default)
+        self.models_section = CollapsibleSection("Models & Safety", expanded=False, icons_map=qss_icons)
+        models_body = self.models_section.body_layout()
         prov_lbl = QLabel("Model Provider")
-        prov_lbl.setStyleSheet("font-weight: 600;")
+        prov_lbl.setObjectName("fieldLabel")
         self.provider_box = QComboBox()
         self.provider_box.setEditable(True)
         for preset in PROVIDER_PRESETS:
             self.provider_box.addItem(preset)
         self.provider_box.setCurrentText(str(cfg.get("provider", config_store.DEFAULT_PROVIDER)))
-        root.addWidget(prov_lbl)
-        root.addWidget(self.provider_box)
+        models_body.addWidget(prov_lbl)
+        models_body.addWidget(self.provider_box)
 
         dec_lbl = QLabel("Safety Decider")
-        dec_lbl.setStyleSheet("font-weight: 600;")
+        dec_lbl.setObjectName("fieldLabel")
         self.decider_box = QComboBox()
         self.decider_box.setEditable(True)
         for preset in DECIDER_PRESETS:
             self.decider_box.addItem(preset)
         self.decider_box.setCurrentText(str(cfg.get("decider", config_store.DEFAULT_DECIDER)))
-        root.addWidget(dec_lbl)
-        root.addWidget(self.decider_box)
+        models_body.addWidget(dec_lbl)
+        models_body.addWidget(self.decider_box)
+        self._sections_layout.addWidget(self.models_section)
 
+        # Section 2: Voice (STT & TTS) (collapsed by default for compact layout)
+        self.voice_section = CollapsibleSection("Voice (STT & TTS)", expanded=False, icons_map=qss_icons)
+        voice_body = self.voice_section.body_layout()
         stt_lbl = QLabel("Voice Input (STT Model)")
-        stt_lbl.setStyleSheet("font-weight: 600;")
+        stt_lbl.setObjectName("fieldLabel")
         self.stt_box = QComboBox()
         self.stt_box.setEditable(True)
         for preset in STT_PRESETS:
             self.stt_box.addItem(preset)
         self.stt_box.setCurrentText(str(cfg.get("stt", config_store.DEFAULT_STT)))
-        root.addWidget(stt_lbl)
-        root.addWidget(self.stt_box)
+        voice_body.addWidget(stt_lbl)
+        voice_body.addWidget(self.stt_box)
 
         lang_row = QHBoxLayout()
         lang_lbl = QLabel("Voice Language")
-        lang_lbl.setStyleSheet("font-weight: 600;")
+        lang_lbl.setObjectName("fieldLabel")
         self.stt_lang_box = QComboBox()
         for code, label in STT_LANGUAGES:
             self.stt_lang_box.addItem(label, code)
         cur_lang = str(cfg.get("stt_language", config_store.DEFAULT_STT_LANGUAGE)).strip()
         lang_idx = self.stt_lang_box.findData(cur_lang)
         self.stt_lang_box.setCurrentIndex(lang_idx if lang_idx >= 0 else 0)
-        self.stt_lang_box.setMinimumWidth(190)
+        self.stt_lang_box.setMinimumWidth(175)
         lang_row.addWidget(lang_lbl)
         lang_row.addStretch()
         lang_row.addWidget(self.stt_lang_box)
-        root.addLayout(lang_row)
+        voice_body.addLayout(lang_row)
 
         tts_lbl = QLabel("Spoken Replies (TTS Engine)")
-        tts_lbl.setStyleSheet("font-weight: 600;")
+        tts_lbl.setObjectName("fieldLabel")
         self.tts_box = QComboBox()
         self.tts_box.setEditable(True)
         for preset in config_store.TTS_PRESETS:
             self.tts_box.addItem(preset)
         self.tts_box.setCurrentText(str(cfg.get("tts", config_store.DEFAULT_TTS)))
-        root.addWidget(tts_lbl)
-        root.addWidget(self.tts_box)
+        voice_body.addWidget(tts_lbl)
+        voice_body.addWidget(self.tts_box)
 
         tts_opts_row = QHBoxLayout()
         self.tts_enabled_cb = QCheckBox("Speak replies automatically (TTS)")
@@ -1595,7 +1775,7 @@ class SettingsDialog(QDialog):
         self.tts_rate_spin.setValue(
             config_store.clamp_tts_rate(cfg.get("tts_rate", config_store.DEFAULT_TTS_RATE))
         )
-        self.tts_rate_spin.setMinimumWidth(112)
+        self.tts_rate_spin.setMinimumWidth(98)
         self.tts_rate_spin.setToolTip("Speech playback speed")
         tts_speed_lbl = QLabel("Speed")
         tts_speed_lbl.setObjectName("muted")
@@ -1603,10 +1783,15 @@ class SettingsDialog(QDialog):
         tts_opts_row.addStretch()
         tts_opts_row.addWidget(tts_speed_lbl)
         tts_opts_row.addWidget(self.tts_rate_spin)
-        root.addLayout(tts_opts_row)
+        voice_body.addLayout(tts_opts_row)
+        self._sections_layout.addWidget(self.voice_section)
+
+        # Section 3: API Keys (expanded by default)
+        self.keys_section = CollapsibleSection("API Keys", expanded=True, icons_map=qss_icons)
+        keys_body = self.keys_section.body_layout()
 
         key_lbl = QLabel("OpenRouter API Key")
-        key_lbl.setStyleSheet("font-weight: 600;")
+        key_lbl.setObjectName("fieldLabel")
         self.key_input = QLineEdit()
         self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
         status = config_store.secret_status("OPENROUTER_API_KEY")
@@ -1616,33 +1801,74 @@ class SettingsDialog(QDialog):
             self.key_input.setPlaceholderText(f"Using environment ({status.masked})")
         else:
             self.key_input.setPlaceholderText("sk-or-v1-...")
+        self.remove_key_cb = QCheckBox("Remove saved OpenRouter API key")
+        self.remove_key_cb.setEnabled(bool(saved_secrets.get("OPENROUTER_API_KEY")))
+        self.remove_key_cb.toggled.connect(self._on_remove_toggled)
+        keys_body.addWidget(key_lbl)
+        keys_body.addWidget(self.key_input)
+        keys_body.addWidget(self.remove_key_cb)
+
+        keys_divider = QFrame()
+        keys_divider.setFixedHeight(1)
+        keys_divider.setStyleSheet("background-color: rgba(255, 255, 255, 18); border: none;")
+        keys_body.addWidget(keys_divider)
+
+        gemini_lbl = QLabel("Google AI Studio (Gemini) API Key")
+        gemini_lbl.setObjectName("fieldLabel")
+        gemini_row = QHBoxLayout()
+        gemini_row.setSpacing(6)
+        self.gemini_key_input = QLineEdit()
+        self.gemini_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        gemini_status = config_store.secret_status("GEMINI_API_KEY")
+        if gemini_status.source == "file":
+            self.gemini_key_input.setPlaceholderText(f"Saved ({gemini_status.masked}) — leave blank to keep")
+        elif gemini_status.source == "env":
+            self.gemini_key_input.setPlaceholderText(f"Using environment ({gemini_status.masked})")
+        else:
+            self.gemini_key_input.setPlaceholderText("AIza...")
+        self.verify_gemini_btn = QPushButton("Verify")
+        self.verify_gemini_btn.setObjectName("secondary")
+        self.verify_gemini_btn.setFixedWidth(78)
+        self.verify_gemini_btn.setToolTip(
+            "Verify key via GET /v1beta/models using x-goog-api-key header"
+        )
+        self.verify_gemini_btn.clicked.connect(self._on_verify_gemini_key)
+        gemini_row.addWidget(self.gemini_key_input, 1)
+        gemini_row.addWidget(self.verify_gemini_btn)
+
+        self.gemini_verify_label = QLabel("")
+        self.gemini_verify_label.setObjectName("muted")
+        self.gemini_verify_label.setWordWrap(True)
+        self.gemini_verify_label.setVisible(False)
+
+        self.remove_gemini_key_cb = QCheckBox("Remove saved Google API key")
+        self.remove_gemini_key_cb.setEnabled(bool(saved_secrets.get("GEMINI_API_KEY")))
+        self.remove_gemini_key_cb.toggled.connect(self._on_remove_gemini_toggled)
+
         key_hint = QLabel(
-            "Stored in ~/.config/freefall/secrets.env with mode 0600 (never passed on argv)."
+            "Stored in ~/.config/freefall/secrets.env (mode 0600, never passed on argv)."
         )
         key_hint.setObjectName("muted")
         key_hint.setWordWrap(True)
 
-        self.remove_key_cb = QCheckBox("Remove saved OpenRouter API key")
-        file_has_key = False
-        try:
-            file_has_key = bool(config_store.read_secrets().get("OPENROUTER_API_KEY"))
-        except (OSError, ValueError):
-            file_has_key = False
-        self.remove_key_cb.setEnabled(file_has_key)
-        self.remove_key_cb.toggled.connect(self._on_remove_toggled)
+        keys_body.addWidget(gemini_lbl)
+        keys_body.addLayout(gemini_row)
+        keys_body.addWidget(self.gemini_verify_label)
+        keys_body.addWidget(self.remove_gemini_key_cb)
+        keys_body.addWidget(key_hint)
+        self._sections_layout.addWidget(self.keys_section)
 
-        root.addWidget(key_lbl)
-        root.addWidget(self.key_input)
-        root.addWidget(key_hint)
-        root.addWidget(self.remove_key_cb)
+        # Section 4: Display & Privacy (collapsed by default)
+        self.privacy_section = CollapsibleSection("Display & Privacy", expanded=False, icons_map=qss_icons)
+        privacy_body = self.privacy_section.body_layout()
 
         width_row = QHBoxLayout()
         width_lbl = QLabel("Max Screenshot Width")
-        width_lbl.setStyleSheet("font-weight: 600;")
-        width_hint = QLabel("1280 for faster models, 1920 default")
+        width_lbl.setObjectName("fieldLabel")
+        width_hint = QLabel("1280 faster, 1920 default")
         width_hint.setObjectName("muted")
         width_col = QVBoxLayout()
-        width_col.setSpacing(2)
+        width_col.setSpacing(1)
         width_col.addWidget(width_lbl)
         width_col.addWidget(width_hint)
 
@@ -1651,30 +1877,29 @@ class SettingsDialog(QDialog):
         self.max_width_spin.setSingleStep(64)
         self.max_width_spin.setSuffix(" px")
         self.max_width_spin.setValue(config_store.clamp_max_width(cfg.get("max_width", 1920)))
-        self.max_width_spin.setMinimumWidth(130)
+        self.max_width_spin.setMinimumWidth(116)
         width_row.addLayout(width_col)
         width_row.addStretch()
         width_row.addWidget(self.max_width_spin)
-        root.addLayout(width_row)
+        privacy_body.addLayout(width_row)
 
-        # Local PII redaction
         pii_divider = QFrame()
         pii_divider.setFixedHeight(1)
-        pii_divider.setStyleSheet("background-color: rgba(255, 255, 255, 22); border: none;")
-        root.addWidget(pii_divider)
+        pii_divider.setStyleSheet("background-color: rgba(255, 255, 255, 18); border: none;")
+        privacy_body.addWidget(pii_divider)
 
         pii_lbl = QLabel("Local PII Redaction")
-        pii_lbl.setStyleSheet("font-weight: 600;")
-        root.addWidget(pii_lbl)
+        pii_lbl.setObjectName("fieldLabel")
+        privacy_body.addWidget(pii_lbl)
 
         self.pii_checkbox = QCheckBox(
             "Redact sensitive info (PII) locally before sending screenshots"
         )
-        self.pii_checkbox.setStyleSheet("color: #F3F4F7; font-size: 12px; spacing: 6px;")
+        self.pii_checkbox.setStyleSheet("color: #F3F4F7; font-size: 11.5px; spacing: 6px;")
         self.pii_checkbox.setChecked(
             config_store.normalize_pii_redaction(cfg.get("pii_redaction")) == "on"
         )
-        root.addWidget(self.pii_checkbox)
+        privacy_body.addWidget(self.pii_checkbox)
 
         self.pii_model_box = QComboBox()
         self.pii_model_box.setEditable(True)
@@ -1687,7 +1912,7 @@ class SettingsDialog(QDialog):
         else:
             self.pii_model_box.setCurrentText(cur_pii_model or config_store.DEFAULT_PII_MODEL)
         self.pii_model_box.currentTextChanged.connect(lambda _text: self._refresh_pii_status())
-        root.addWidget(self.pii_model_box)
+        privacy_body.addWidget(self.pii_model_box)
 
         pii_ctrl_row = QHBoxLayout()
         pii_ctrl_row.setSpacing(8)
@@ -1700,7 +1925,7 @@ class SettingsDialog(QDialog):
         self.pii_threshold_spin.setValue(
             min(1.00, max(0.01, config_store.clamp_pii_threshold(cfg.get("pii_redaction_threshold"))))
         )
-        self.pii_threshold_spin.setFixedWidth(84)
+        self.pii_threshold_spin.setFixedWidth(82)
         self.pii_status_label = QLabel("")
         self.pii_status_label.setObjectName("muted")
         self.pii_status_label.setWordWrap(True)
@@ -1711,7 +1936,7 @@ class SettingsDialog(QDialog):
         pii_ctrl_row.addWidget(self.pii_threshold_spin)
         pii_ctrl_row.addWidget(self.pii_status_label, 1)
         pii_ctrl_row.addWidget(self.pii_model_btn)
-        root.addLayout(pii_ctrl_row)
+        privacy_body.addLayout(pii_ctrl_row)
 
         self.pii_license_label = QLabel(
             "Model: screenpipe/pii-image-redactor (CC BY-NC 4.0, non-commercial; "
@@ -1719,7 +1944,9 @@ class SettingsDialog(QDialog):
         )
         self.pii_license_label.setObjectName("muted")
         self.pii_license_label.setWordWrap(True)
-        root.addWidget(self.pii_license_label)
+        privacy_body.addWidget(self.pii_license_label)
+        self._sections_layout.addWidget(self.privacy_section)
+        self._sections_layout.addStretch(1)
 
         self._refresh_pii_status()
 
@@ -1742,16 +1969,149 @@ class SettingsDialog(QDialog):
         buttons.addWidget(save_btn)
         root.addLayout(buttons)
 
-        if focus_key:
-            self.key_input.setFocus()
+        for section in (
+            self.models_section,
+            self.voice_section,
+            self.keys_section,
+            self.privacy_section,
+        ):
+            section.toggled.connect(lambda _exp: self._refit_dialog_height())
 
-        self.adjustSize()
-        self.setMinimumHeight(self.sizeHint().height())
+        self.provider_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
+        self.decider_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
+        self.stt_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
+        self.stt_lang_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
+        self.tts_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
+        self.key_input.textChanged.connect(lambda _t: self._refresh_section_summaries())
+        self.remove_key_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
+        self.gemini_key_input.textChanged.connect(lambda _t: self._refresh_section_summaries())
+        self.remove_gemini_key_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
+        self.max_width_spin.valueChanged.connect(lambda _v: self._refresh_section_summaries())
+        self.pii_checkbox.toggled.connect(lambda _c: self._refresh_section_summaries())
+
+        if focus_key:
+            self.keys_section.set_expanded(True)
+            if focus_key_env == "GEMINI_API_KEY":
+                self.gemini_key_input.setFocus()
+            else:
+                self.key_input.setFocus()
+
+        self._refresh_section_summaries()
+        self._refit_dialog_height()
 
     def _on_remove_toggled(self, checked: bool) -> None:
         self.key_input.setEnabled(not checked)
         if checked:
             self.key_input.clear()
+
+    def _on_remove_gemini_toggled(self, checked: bool) -> None:
+        self.gemini_key_input.setEnabled(not checked)
+        if checked:
+            self._gemini_verify_gen += 1
+            self.verify_gemini_btn.setEnabled(True)
+            self.verify_gemini_btn.setText("Verify")
+            self.gemini_key_input.clear()
+            self.gemini_verify_label.setVisible(False)
+
+    def _refresh_section_summaries(self) -> None:
+        prov = config_store.short_model_name(self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER)
+        dec = config_store.short_model_name(self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER)
+        self.models_section.set_summary(f"{prov} · {dec}")
+
+        stt = config_store.short_model_name(self.stt_box.currentText().strip() or "off")
+        lang = str(self.stt_lang_box.currentData() or "").strip() or "auto"
+        tts = config_store.short_model_name(self.tts_box.currentText().strip() or "off")
+        self.voice_section.set_summary(f"{stt} ({lang}) · {tts}")
+
+        or_ready = not self.remove_key_cb.isChecked() and (
+            bool(self.key_input.text().strip()) or config_store.secret_status("OPENROUTER_API_KEY").is_set
+        )
+        gm_ready = not self.remove_gemini_key_cb.isChecked() and (
+            bool(self.gemini_key_input.text().strip()) or config_store.secret_status("GEMINI_API_KEY").is_set
+        )
+        self.keys_section.set_summary(
+            f"OpenRouter {'✓' if or_ready else '—'} · Google {'✓' if gm_ready else '—'}"
+        )
+
+        pii_state = "On" if self.pii_checkbox.isChecked() else "Off"
+        self.privacy_section.set_summary(f"{self.max_width_spin.value()} px · PII {pii_state}")
+
+    def _refit_dialog_height(self) -> None:
+        content = self._scroll.widget()
+        if content is not None:
+            content.adjustSize()
+        self._sections_layout.activate()
+        content_h = self._sections_layout.sizeHint().height()
+        # Reserve fixed dialog chrome (header, margins, error label if visible, buttons).
+        chrome_h = 110 + (self.error_label.sizeHint().height() + 8 if self.error_label.isVisible() else 0)
+        desired_h = content_h + chrome_h
+        max_h = 740
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail_h = screen.availableGeometry().height()
+            max_h = min(740, max(380, int(avail_h * 0.86)))
+        target_h = max(320, min(desired_h, max_h))
+        self.resize(max(self.width(), self.minimumWidth()), target_h)
+
+    def _candidate_gemini_key(self) -> str:
+        entered = self.gemini_key_input.text().strip()
+        if entered:
+            return entered
+        if self.remove_gemini_key_cb.isChecked():
+            return ""
+        env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if env_key:
+            return env_key
+        try:
+            file_val = config_store.read_secrets().get("GEMINI_API_KEY", "").strip()
+            if file_val:
+                return file_val
+        except (OSError, ValueError):
+            pass
+        return os.environ.get("GOOGLE_API_KEY", "").strip()
+
+    def _on_verify_gemini_key(self) -> None:
+        key = self._candidate_gemini_key()
+        if not key:
+            self.gemini_verify_label.setStyleSheet("color: #FF5577; font-size: 10.5px;")
+            self.gemini_verify_label.setText("Enter a Google AI Studio API key first.")
+            self.gemini_verify_label.setVisible(True)
+            self._refit_dialog_height()
+            return
+        self._gemini_verify_gen += 1
+        gen = self._gemini_verify_gen
+        model_spec = self.stt_box.currentText().strip()
+        self.verify_gemini_btn.setEnabled(False)
+        self.verify_gemini_btn.setText("Checking…")
+        self.gemini_verify_label.setStyleSheet("color: #A4A9B5; font-size: 10.5px;")
+        self.gemini_verify_label.setText("Checking key with Google AI Studio...")
+        self.gemini_verify_label.setVisible(True)
+        self._refit_dialog_height()
+
+        def _worker() -> None:
+            try:
+                ok, msg = voice_stt.verify_gemini_api_key(key, model=model_spec, timeout=10.0)
+            except Exception as exc:
+                ok, msg = False, voice_stt.redact_secret(f"Google API key check failed: {exc}", (key,))
+            if self._dialog_closing:
+                return
+            try:
+                self._gemini_verify_done_sig.emit(gen, bool(ok), str(msg))
+            except RuntimeError:
+                return
+
+        threading.Thread(target=_worker, name="freefall-gemini-verify", daemon=True).start()
+
+    def _on_gemini_verify_done(self, gen: int, ok: bool, message: str) -> None:
+        if self._dialog_closing or gen != self._gemini_verify_gen:
+            return
+        self.verify_gemini_btn.setEnabled(True)
+        self.verify_gemini_btn.setText("Verify")
+        color = "#4ADE80" if ok else "#FF5577"
+        self.gemini_verify_label.setStyleSheet(f"color: {color}; font-size: 10.5px;")
+        self.gemini_verify_label.setText(message)
+        self.gemini_verify_label.setVisible(True)
+        self._refit_dialog_height()
 
     def _selected_pii_model(self) -> str:
         text = self.pii_model_box.currentText().strip()
@@ -1899,10 +2259,14 @@ class SettingsDialog(QDialog):
         self._cleanup_pii_proc()
 
     def done(self, result: int) -> None:
+        self._dialog_closing = True
+        self._gemini_verify_gen += 1
         self._stop_pii_process()
         super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._dialog_closing = True
+        self._gemini_verify_gen += 1
         self._stop_pii_process()
         super().closeEvent(event)
 
@@ -1919,6 +2283,16 @@ class SettingsDialog(QDialog):
         pii_model = self._selected_pii_model()
         pii_threshold = round(float(self.pii_threshold_spin.value()), 2)
         new_key = self.key_input.text().strip()
+        new_gemini_key = self.gemini_key_input.text().strip()
+        secret_updates: dict[str, str | None] = {}
+        if self.remove_key_cb.isChecked():
+            secret_updates["OPENROUTER_API_KEY"] = None
+        elif new_key:
+            secret_updates["OPENROUTER_API_KEY"] = new_key
+        if self.remove_gemini_key_cb.isChecked():
+            secret_updates["GEMINI_API_KEY"] = None
+        elif new_gemini_key:
+            secret_updates["GEMINI_API_KEY"] = new_gemini_key
         try:
             config_store.write_config(
                 provider,
@@ -1934,13 +2308,12 @@ class SettingsDialog(QDialog):
                 pii_redaction_threshold=pii_threshold,
                 pii_redaction_padding=self._pii_padding,
             )
-            if self.remove_key_cb.isChecked():
-                config_store.write_secrets({"OPENROUTER_API_KEY": None})
-            elif new_key:
-                config_store.write_secrets({"OPENROUTER_API_KEY": new_key})
+            if secret_updates:
+                config_store.write_secrets(secret_updates)
         except (OSError, ValueError) as exc:
             self.error_label.setText(f"Could not save settings: {exc}")
             self.error_label.setVisible(True)
+            self._refit_dialog_height()
             return
         self._saved_config = {
             "provider": provider,
@@ -2668,7 +3041,9 @@ class FreefallWindow(QWidget):
             "}"
             "QPushButton:hover { background-color: #FFC959; }"
         )
-        set_key_btn.clicked.connect(lambda: self.open_settings(focus_key=True))
+        set_key_btn.clicked.connect(
+            lambda: self.open_settings(focus_key=True, focus_key_env=getattr(self, "_missing_key_env", None))
+        )
         kb.addWidget(kb_icon, 0, Qt.AlignmentFlag.AlignTop)
         kb.addWidget(self.key_banner_label, 1)
         kb.addWidget(set_key_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -3378,17 +3753,20 @@ class FreefallWindow(QWidget):
     def _active_pii_padding(self) -> int:
         return config_store.clamp_pii_padding(self._cfg.get("pii_redaction_padding"))
     def _refresh_key_banner(self) -> None:
+        self._missing_key_env: str | None = None
         if self._fake_mode:
             self.key_banner.setVisible(False)
             return
         provider = self._active_provider()
         ok, key_name = config_store.has_key_for_provider(provider)
         if not ok and key_name:
+            self._missing_key_env = key_name
             self.key_banner_label.setText(f"{key_name} is not set for {config_store.short_model_name(provider)}.")
             self.key_banner.setVisible(True)
             return
         stt_key = voice_stt.stt_needs_key(self._active_stt())
         if stt_key and not config_store.secret_status(stt_key).is_set:
+            self._missing_key_env = stt_key
             self.key_banner_label.setText(f"{stt_key} is not set for voice input.")
             self.key_banner.setVisible(True)
             return
@@ -4051,7 +4429,7 @@ class FreefallWindow(QWidget):
         if key_name and not config_store.secret_status(key_name).is_set:
             self._refresh_key_banner()
             self.set_expanded(True)
-            self.open_settings(focus_key=True)
+            self.open_settings(focus_key=True, focus_key_env=key_name)
             return
         try:
             self._speaker.stop()
@@ -4376,7 +4754,7 @@ class FreefallWindow(QWidget):
             if not ok and key_name:
                 self._refresh_key_banner()
                 self.set_expanded(True)
-                self.open_settings(focus_key=True)
+                self.open_settings(focus_key=True, focus_key_env=key_name)
                 return
 
         stt_spec = self._active_stt()
@@ -4385,7 +4763,7 @@ class FreefallWindow(QWidget):
             if stt_key and not config_store.secret_status(stt_key).is_set:
                 self._refresh_key_banner()
                 self.set_expanded(True)
-                self.open_settings(focus_key=True)
+                self.open_settings(focus_key=True, focus_key_env=stt_key)
                 return
 
         capture_cmd = live_voice.find_live_capture_cmd()
@@ -5137,8 +5515,13 @@ class FreefallWindow(QWidget):
         self._refit()
 
     # ---- Settings ----
-    def open_settings(self, *, focus_key: bool = False) -> None:
-        dlg = SettingsDialog(self._cfg, focus_key=focus_key, parent=self)
+    def open_settings(self, *, focus_key: bool = False, focus_key_env: str | None = None) -> None:
+        dlg = SettingsDialog(
+            self._cfg,
+            focus_key=focus_key,
+            focus_key_env=focus_key_env,
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             saved = dlg.saved_config()
             if saved is not None:
@@ -5210,7 +5593,7 @@ class FreefallWindow(QWidget):
             if not ok and key_name:
                 self._refresh_key_banner()
                 self.set_expanded(True)
-                self.open_settings(focus_key=True)
+                self.open_settings(focus_key=True, focus_key_env=key_name)
                 return
 
         backend = _find_freefall_backend()

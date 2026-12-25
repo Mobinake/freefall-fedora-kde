@@ -59,7 +59,7 @@ class _ScriptedSttServer:
             def log_message(self, format: str, *args) -> None:  # noqa: A002
                 return
 
-            def do_POST(self) -> None:  # noqa: N802
+            def _reply(self) -> None:
                 length = int(self.headers.get("Content-Length") or "0")
                 body = self.rfile.read(length) if length > 0 else b""
                 headers = {k.lower(): v for k, v in self.headers.items()}
@@ -93,6 +93,12 @@ class _ScriptedSttServer:
                         self.send_header(key, val)
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._reply()
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._reply()
 
         return _Handler
 
@@ -215,6 +221,237 @@ class VoiceSttLoopbackHttpTests(unittest.TestCase):
                 secrets=("secret-123",),
             )
         self.assertIn("HTTP 400", str(ctx.exception))
+
+
+class GeminiSttAndKeyVerifyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        voice_stt._HTTP_POOL.close_all()
+        self.server = _ScriptedSttServer()
+        self.server.start()
+        self.wav = _make_wav_bytes()
+
+    def tearDown(self) -> None:
+        self.server.close()
+
+    def test_parse_stt_spec_and_key_requirement(self) -> None:
+        self.assertEqual(voice_stt.parse_stt_spec("gemini"), ("gemini", "gemini-3.5-flash-lite"))
+        self.assertEqual(
+            voice_stt.parse_stt_spec("gemini:gemini-3.5-flash-lite"),
+            ("gemini", "gemini-3.5-flash-lite"),
+        )
+        self.assertEqual(
+            voice_stt.parse_stt_spec("gemini:models/gemini-3.8-flash"),
+            ("gemini", "gemini-3.8-flash"),
+        )
+        self.assertEqual(voice_stt.stt_needs_key("gemini:gemini-3.5-flash-lite"), "GEMINI_API_KEY")
+        for bad in (
+            "gemini:../foo",
+            "gemini:a/b",
+            "gemini:foo?bar=1",
+            "gemini:.",
+            "gemini:..",
+            "gemini:models/..",
+            "gemini:-leading",
+        ):
+            with self.subTest(spec=bad):
+                with self.assertRaises(ValueError):
+                    voice_stt.parse_stt_spec(bad)
+
+    def test_gemini_generation_config_by_version(self) -> None:
+        self.assertEqual(
+            voice_stt._gemini_generation_config("gemini-2.5-flash"),
+            {
+                "temperature": 0.0,
+                "maxOutputTokens": 256,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        )
+        self.assertEqual(
+            voice_stt._gemini_generation_config("gemini-3.5-flash-lite"),
+            {
+                "temperature": 0.0,
+                "maxOutputTokens": 256,
+                "thinkingConfig": {"thinkingLevel": "minimal"},
+            },
+        )
+        self.assertEqual(
+            voice_stt._gemini_generation_config("gemini-3.8-flash"),
+            {
+                "temperature": 0.0,
+                "maxOutputTokens": 2048,
+                "thinkingConfig": {"thinkingLevel": "low"},
+            },
+        )
+
+    def test_gemini_transcribe_uses_header_filters_thoughts_and_uses_language(self) -> None:
+        key = "AIzaSyTestGeminiKey1234567890abcdef"
+        self.server.queue(
+            200,
+            "OK",
+            {
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"text": "internal thought", "thought": True},
+                                {"text": "hola mundo"},
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+        text = voice_stt.transcribe_wav_bytes(
+            self.wav,
+            "gemini:gemini-3.5-flash-lite",
+            language="es-AR",
+            env={
+                "GEMINI_API_KEY": key,
+                "FREEFALL_GEMINI_BASE_URL": self.server.base_url,
+                "FREEFALL_ALLOW_CLEARTEXT_BASE_URL": "1",
+            },
+        )
+        self.assertEqual(text, "hola mundo")
+        method, path, headers, body = self.server.requests[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(path, "/v1/models/gemini-3.5-flash-lite:generateContent")
+        self.assertNotIn("key=", path)
+        self.assertEqual(headers.get("x-goog-api-key"), key)
+        payload = json.loads(body.decode("utf-8"))
+        parts = payload["contents"][0]["parts"]
+        self.assertEqual(parts[0]["inline_data"]["mime_type"], "audio/wav")
+        self.assertIn("Spanish", parts[1]["text"])
+        self.assertEqual(payload["generationConfig"]["thinkingConfig"], {"thinkingLevel": "minimal"})
+
+    def test_gemini_transcribe_falls_back_to_google_api_key_and_rejects_missing(self) -> None:
+        key = "AIzaSyFallbackGoogleKey1234567890xyz"
+        self.server.queue(
+            200,
+            "OK",
+            {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]},
+        )
+        text = voice_stt.transcribe_wav_bytes(
+            self.wav,
+            "gemini:gemini-3.5-flash-lite",
+            env={
+                "GEMINI_API_KEY": "   ",
+                "GOOGLE_API_KEY": key,
+                "FREEFALL_GEMINI_BASE_URL": self.server.base_url,
+                "FREEFALL_ALLOW_CLEARTEXT_BASE_URL": "1",
+            },
+        )
+        self.assertEqual(text, "ok")
+        self.assertEqual(self.server.requests[0][2].get("x-goog-api-key"), key)
+
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_wav_bytes(self.wav, "gemini:gemini-3.5-flash-lite", env={})
+
+    def test_gemini_transcribe_raises_on_max_tokens_and_redacts_errors(self) -> None:
+        key = "AIzaSySensitiveKeyValue998877665544"
+        env = {
+            "GEMINI_API_KEY": key,
+            "FREEFALL_GEMINI_BASE_URL": self.server.base_url,
+            "FREEFALL_ALLOW_CLEARTEXT_BASE_URL": "1",
+        }
+        self.server.queue(
+            200,
+            "OK",
+            {
+                "candidates": [
+                    {"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "delete the"}]}}
+                ]
+            },
+        )
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_wav_bytes(self.wav, "gemini:gemini-3.5-flash-lite", env=env)
+
+        self.server.queue(
+            200,
+            "OK",
+            {
+                "candidates": [
+                    {"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "plan", "thought": True}]}}
+                ]
+            },
+        )
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_wav_bytes(self.wav, "gemini:gemini-3.5-flash-lite", env=env)
+
+        self.server.queue(
+            403,
+            "Forbidden",
+            {"error": {"message": f"API key not valid: {key} ?key={key}"}},
+        )
+        with self.assertRaises(voice_stt.SttError) as ctx:
+            voice_stt.transcribe_wav_bytes(self.wav, "gemini:gemini-3.5-flash-lite", env=env)
+        self.assertNotIn(key, str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_gemini_transcribe_refuses_cleartext_non_loopback_url(self) -> None:
+        with self.assertRaises(voice_stt.SttError):
+            voice_stt.transcribe_wav_bytes(
+                self.wav,
+                "gemini:gemini-3.5-flash-lite",
+                env={
+                    "GEMINI_API_KEY": "AIzaSyRefusedCleartext1234567890abcd",
+                    "FREEFALL_GEMINI_BASE_URL": "http://example.com/v1beta",
+                },
+            )
+
+    def test_verify_gemini_api_key_flow(self) -> None:
+        ok, msg = voice_stt.verify_gemini_api_key("")
+        self.assertFalse(ok)
+        self.assertIn("Enter", msg)
+
+        key = "AIzaSyVerifyMeKey1234567890abcdefgh"
+        env = {
+            "FREEFALL_GEMINI_BASE_URL": self.server.base_url,
+            "FREEFALL_ALLOW_CLEARTEXT_BASE_URL": "1",
+        }
+
+        # Valid + target model in first page
+        self.server.queue(
+            200,
+            "OK",
+            {"models": [{"name": "models/gemini-3.5-flash-lite"}, {"name": "models/gemini-3.8-flash"}]},
+        )
+        ok, msg = voice_stt.verify_gemini_api_key(key, model="gemini:gemini-3.5-flash-lite", env=env)
+        self.assertTrue(ok)
+        self.assertIn("gemini-3.5-flash-lite ready", msg)
+        method, path, headers, _body = self.server.requests[-1]
+        self.assertEqual(method, "GET")
+        self.assertEqual(path, "/v1/models?pageSize=100")
+        self.assertNotIn("key=", path)
+        self.assertEqual(headers.get("x-goog-api-key"), key)
+
+        # Target model missing in page 1, found via single GET on nextPageToken
+        self.server.queue(
+            200,
+            "OK",
+            {"models": [{"name": "models/other"}], "nextPageToken": "tok-2"},
+        )
+        self.server.queue(200, "OK", {"name": "models/gemini-3.8-flash"})
+        ok, msg = voice_stt.verify_gemini_api_key(key, model="gemini:gemini-3.8-flash", env=env)
+        self.assertTrue(ok)
+        self.assertIn("gemini-3.8-flash ready", msg)
+        self.assertEqual(self.server.requests[-1][1], "/v1/models/gemini-3.8-flash")
+
+        # Invalid key (400) redacts key
+        self.server.queue(400, "Bad Request", {"error": {"message": f"Invalid key {key}"}})
+        ok, msg = voice_stt.verify_gemini_api_key(key, env=env)
+        self.assertFalse(ok)
+        self.assertIn("Google API key check failed", msg)
+        self.assertNotIn(key, msg)
+        self.assertIn("[REDACTED]", msg)
+
+        # Cleartext non-loopback URL is refused
+        ok, msg = voice_stt.verify_gemini_api_key(
+            key,
+            env={"FREEFALL_GEMINI_BASE_URL": "http://example.com/v1beta"},
+        )
+        self.assertFalse(ok)
+        self.assertIn("cleartext", msg.lower())
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import stat
 import struct
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 import urllib.error
@@ -1509,6 +1510,117 @@ class PiiGuiWidgetTests(unittest.TestCase):
             win._refresh_status_display()
             self.assertTrue(win.pii_pill_badge.isHidden())
             self.assertTrue(win.pii_popover_badge.isHidden())
+
+    def test_gemini_secret_status_alias_and_provider_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secrets_path = Path(tmp) / "secrets.env"
+            st = config_store.secret_status(
+                "GEMINI_API_KEY",
+                secrets_path=secrets_path,
+                environ={"GOOGLE_API_KEY": "AIzaSyAliasEnvKey1234567890abcd"},
+            )
+            self.assertTrue(st.is_set)
+            self.assertEqual(st.source, "env")
+            self.assertEqual(st.masked, "…abcd")
+
+            config_store.write_secrets({"GEMINI_API_KEY": "AIzaSyFileKey1234567890file"}, secrets_path)
+            st_file = config_store.secret_status(
+                "GEMINI_API_KEY",
+                secrets_path=secrets_path,
+                environ={"GOOGLE_API_KEY": "AIzaSyAliasEnvKey1234567890abcd"},
+            )
+            self.assertEqual(st_file.source, "file")
+            self.assertEqual(st_file.masked, "…file")
+
+            st_env = config_store.secret_status(
+                "GEMINI_API_KEY",
+                secrets_path=secrets_path,
+                environ={
+                    "GEMINI_API_KEY": "AIzaSyDirectEnv1234567890direct",
+                    "GOOGLE_API_KEY": "AIzaSyAliasEnvKey1234567890abcd",
+                },
+            )
+            self.assertEqual(st_env.source, "env")
+            self.assertEqual(st_env.masked, "…rect")
+
+            ok, key_name = config_store.has_key_for_provider(
+                "gemini:gemini-3.5-flash-lite",
+                secrets_path=secrets_path,
+                environ={"GOOGLE_API_KEY": "AIzaSyAliasEnvKey1234567890abcd"},
+            )
+            self.assertTrue(ok)
+            self.assertEqual(key_name, "GEMINI_API_KEY")
+
+    def test_settings_dialog_collapsible_sections_and_gemini_key_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            secrets_path = Path(tmp) / "secrets.env"
+            config_store.write_secrets({"OPENROUTER_API_KEY": "sk-or-keep-1234"}, secrets_path)
+            cfg = {
+                "provider": config_store.DEFAULT_PROVIDER,
+                "decider": config_store.DEFAULT_DECIDER,
+                "max_width": 1920,
+                "stt": "gemini:gemini-3.5-flash-lite",
+                "stt_language": "es",
+            }
+            with (
+                mock.patch.object(config_store, "default_config_path", return_value=cfg_path),
+                mock.patch.object(config_store, "default_secrets_path", return_value=secrets_path),
+            ):
+                dlg = freefall_gui.SettingsDialog(cfg, focus_key=True, focus_key_env="GEMINI_API_KEY")
+                self.addCleanup(dlg.close)
+
+                self.assertFalse(dlg.models_section.is_expanded())
+                self.assertFalse(dlg.voice_section.is_expanded())
+                self.assertTrue(dlg.keys_section.is_expanded())
+                self.assertFalse(dlg.privacy_section.is_expanded())
+                self.assertLess(dlg.height(), 560)
+
+                dlg.models_section.toggle()
+                self.assertTrue(dlg.models_section.is_expanded())
+                dlg.provider_box.setCurrentText("gemini:gemini-3.8-flash")
+                self.assertIn("gemini-3.8-flash", dlg.models_section.summary_label.text())
+
+                dlg.gemini_key_input.setText("AIzaSySavedGeminiKey1234567890xy")
+                from PySide6.QtWidgets import QApplication
+                with mock.patch(
+                    "voice_stt.verify_gemini_api_key",
+                    return_value=(True, "Valid Google API key (42 models; gemini-3.5-flash-lite ready)"),
+                ) as verify_mock:
+                    dlg._on_verify_gemini_key()
+                    for _ in range(50):
+                        if dlg.verify_gemini_btn.isEnabled():
+                            break
+                        QApplication.processEvents()
+                        time.sleep(0.01)
+                    verify_mock.assert_called_once()
+                    self.assertIn("Valid Google API key", dlg.gemini_verify_label.text())
+                    self.assertFalse(dlg.gemini_verify_label.isHidden())
+
+                dlg._on_save()
+                saved_secrets = config_store.read_secrets(secrets_path)
+                self.assertEqual(saved_secrets.get("OPENROUTER_API_KEY"), "sk-or-keep-1234")
+                self.assertEqual(saved_secrets.get("GEMINI_API_KEY"), "AIzaSySavedGeminiKey1234567890xy")
+
+                # Verify blank input checks saved key & follows env > file > alias precedence
+                dlg2 = freefall_gui.SettingsDialog(cfg)
+                self.addCleanup(dlg2.close)
+                self.assertTrue(dlg2.remove_gemini_key_cb.isEnabled())
+                with mock.patch.dict(os.environ, {"GOOGLE_API_KEY": "AIzaSyAliasShouldLose1234567890"}):
+                    self.assertEqual(dlg2._candidate_gemini_key(), "AIzaSySavedGeminiKey1234567890xy")
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GEMINI_API_KEY": "AIzaSyEnvShouldWin1234567890zz",
+                        "GOOGLE_API_KEY": "AIzaSyAliasShouldLose1234567890",
+                    },
+                ):
+                    self.assertEqual(dlg2._candidate_gemini_key(), "AIzaSyEnvShouldWin1234567890zz")
+                dlg2.remove_gemini_key_cb.setChecked(True)
+                dlg2._on_save()
+                after_remove = config_store.read_secrets(secrets_path)
+                self.assertEqual(after_remove.get("OPENROUTER_API_KEY"), "sk-or-keep-1234")
+                self.assertNotIn("GEMINI_API_KEY", after_remove)
 
 
 if __name__ == "__main__":
