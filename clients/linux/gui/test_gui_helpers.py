@@ -696,6 +696,30 @@ class PiiConfigAndHelpersTests(unittest.TestCase):
         self.assertEqual(env_existing["FREEFALL_PII_REDACTION_THRESHOLD"], "0.70")
         self.assertEqual(env_existing["FREEFALL_PII_REDACTION_PADDING"], "8")
 
+    def test_pii_redaction_aliases_and_padding_upper_bound_match_brain(self) -> None:
+        self.cfg_dir.mkdir(parents=True, mode=0o700)
+        for truthy in ('"true"', '"yes"', '"1"', "true"):
+            self.cfg_path.write_text(f"pii_redaction = {truthy}\n", encoding="utf-8")
+            cfg = config_store.read_config(self.cfg_path)
+            self.assertEqual(cfg["pii_redaction"], "on", f"failed for {truthy}")
+            env = config_store.build_child_env(
+                {"PATH": "/usr/bin"},
+                config_path=self.cfg_path,
+                secrets_path=self.sec_path,
+            )
+            self.assertEqual(env["FREEFALL_PII_REDACTION"], "on", f"failed env for {truthy}")
+
+        self.assertEqual(config_store.normalize_pii_redaction(False), "off")
+        self.assertEqual(config_store.normalize_pii_redaction("0"), "off")
+        self.assertEqual(config_store.clamp_pii_padding(500), 256)
+        self.cfg_path.write_text("pii_redaction_padding = 500\n", encoding="utf-8")
+        env_pad = config_store.build_child_env(
+            {"PATH": "/usr/bin"},
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+        )
+        self.assertEqual(env_pad["FREEFALL_PII_REDACTION_PADDING"], "256")
+
     def test_pii_model_installed_catalog_and_custom_path(self) -> None:
         self.assertFalse(config_store.pii_model_installed("rfdetr:v11", models_dir=self.models_dir))
         target_dir = self.models_dir / "pii-image-redactor"

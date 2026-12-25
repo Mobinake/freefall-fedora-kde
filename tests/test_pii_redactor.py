@@ -473,3 +473,51 @@ def test_local_pii_redactor_caches_model_and_preload_never_raises(
     assert not thread.is_alive()
 
 
+def test_symlinks_rejected_by_installed_problem_and_install(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(pii_redactor, "runtime_available", lambda: True)
+
+    real_file = tmp_path / "real.onnx"
+    real_file.write_bytes(b"weights")
+    link_file = tmp_path / "link.onnx"
+    link_file.symlink_to(real_file)
+
+    assert not pii_redactor.installed(str(link_file))
+    err = pii_redactor.problem(str(link_file))
+    assert err is not None and "symlink" in err.lower()
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    models_root = tmp_path / "models"
+    models_root.mkdir(parents=True, exist_ok=True)
+    (models_root / "pii-image-redactor").symlink_to(real_dir)
+    with pytest.raises(pii_redactor.PiiRedactionError, match="symlink"):
+        pii_redactor.install("rfdetr:v11")
+
+
+def test_detect_rejects_invalid_threshold_and_malformed_outputs() -> None:
+    sess = _FakeSession(
+        np.zeros((1, 1, 4), dtype=np.float32),
+        np.full((1, 1, 12), -10.0, dtype=np.float32),
+    )
+    model = pii_redactor.OnnxPiiModel(session=sess)
+    img = Image.new("RGB", (10, 10))
+    for bad in (float("nan"), float("inf"), 0.0, -0.1, 1.5, True):
+        with pytest.raises(pii_redactor.PiiRedactionError, match="threshold"):
+            model.detect(img, threshold=bad)
+
+    class _BadOutputSession:
+        def get_inputs(self):
+            return [_FakeInput("input", [1, 3, 512, 512], "tensor(float)")]
+
+        def run(self, _outputs, _feed):
+            return [[], []]
+
+    bad_model = pii_redactor.OnnxPiiModel(session=_BadOutputSession())
+    with pytest.raises(pii_redactor.PiiRedactionError, match="Malformed"):
+        bad_model.detect(img)
+
+

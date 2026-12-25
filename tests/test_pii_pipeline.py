@@ -380,6 +380,44 @@ def test_session_media_sync_fail_closed_sets_error():
         s.tasks.close()
 
 
+def test_session_media_async_redactor_swap_mid_await_never_caches_stale_frame():
+    from freefall.capture.pii_redactor import RedactionResult
+    from freefall.server.session import Session
+
+    s = Session(Config(log_sessions=False, jpeg_quality=95))
+    try:
+        raw = _solid_jpeg()
+        r2 = _FakeRedactor(box=(10, 10, 30, 30))
+
+        class _SwappingPassthroughRedactor:
+            model_spec = "rfdetr:v11"
+            threshold = 0.5
+            padding = 0
+
+            def redact_jpeg(self, jpeg_bytes, *, quality=70):
+                # Simulate config/redactor swap happening while this call runs in a worker thread.
+                s.pii_redactor = r2
+                return jpeg_bytes, RedactionResult(boxes=(), elapsed_ms=1.0, model=self.model_spec)
+
+        s.pii_redactor = _SwappingPassthroughRedactor()
+        asyncio.run(s.receive(_packet(1, raw)))
+        assert r2.jpeg_calls == 1
+        first = s.ring.newest()
+        assert first is not None
+        assert first.jpeg != raw
+        assert max(_decode_rgb(first.jpeg).getpixel((20, 20))) < 5
+
+        # Identical heartbeat must reuse R2's redacted frame (never R1's raw passthrough).
+        asyncio.run(s.receive(_packet(2, raw)))
+        assert r2.jpeg_calls == 1
+        latest = s.ring.newest()
+        assert latest is not None
+        assert latest.jpeg == first.jpeg
+        assert latest.jpeg != raw
+    finally:
+        s.tasks.close()
+
+
 def test_cli_pii_model_status_and_runtime_missing(monkeypatch, capsys):
     from freefall.capture import pii_redactor
     from freefall.cli import main

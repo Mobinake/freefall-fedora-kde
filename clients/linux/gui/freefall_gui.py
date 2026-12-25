@@ -830,11 +830,11 @@ class SettingsDialog(QDialog):
         thr_lbl = QLabel("Confidence")
         thr_lbl.setObjectName("muted")
         self.pii_threshold_spin = QDoubleSpinBox()
-        self.pii_threshold_spin.setRange(0.10, 0.90)
+        self.pii_threshold_spin.setRange(0.01, 1.00)
         self.pii_threshold_spin.setSingleStep(0.05)
         self.pii_threshold_spin.setDecimals(2)
         self.pii_threshold_spin.setValue(
-            min(0.90, max(0.10, config_store.clamp_pii_threshold(cfg.get("pii_redaction_threshold"))))
+            min(1.00, max(0.01, config_store.clamp_pii_threshold(cfg.get("pii_redaction_threshold"))))
         )
         self.pii_threshold_spin.setFixedWidth(84)
         self.pii_status_label = QLabel("")

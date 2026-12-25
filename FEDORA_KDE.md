@@ -63,7 +63,7 @@ Based on upstream `main` (`9c4912d`):
 15. **`local_platform()` returns `"linux"` (`platforms.py`):** Stops defaulting Linux to macOS shortcuts, safety rules, and prompts.
 16. **Native Linux `freefall doctor` (`cli.py`):** Checks `WAYLAND_DISPLAY`/`DISPLAY`, `libpipewire-0.3.so.0`, `xdg-desktop-portal` + KDE backend, AT-SPI/D-Bus, and local PII redaction readiness without importing Quartz, calling `/usr/bin/defaults`, or printing `x-apple.systempreferences:` links.
 17. **Linux guards & shortcuts (`cli.py`, `brain/prompt.py`, `live/agent.py`, `providers/gemini_computer_use.py`, `point/wire.py`):** Uses `px` units and `ctrl+a` on Linux, rejects `freefall run --live` immediately before prompting (pointing to `freefall-linux` / AppImage), guards `bench live`, and reports `ss -tlnp` on Linux `EADDRINUSE`.
-18. **Local on-device PII image redaction (`pii-redact`):** Runs [`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor) locally via ONNX Runtime after screen capture and before frames enter the brain ring or reach any planner, decider, Live, or MCP model. `build-appimage.sh` bundles the `[pii-redact]` extra (`onnxruntime` + `numpy`) inside the standalone CPython `3.12.16` AppImage.
+18. **Local on-device PII image redaction (`pii-redact`):** Runs [`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor) locally via ONNX Runtime after screen capture and before frames enter the brain ring or reach any planner, decider, Live, or MCP model. `build-appimage.sh` bundles the `[pii-redact]` extra (`onnxruntime` + `numpy`) alongside `pillow==13.0.0` (already in base dependencies) inside the standalone CPython `3.12.16` AppImage.
 
 ## Local On-Device PII Redaction
 
@@ -75,7 +75,7 @@ Based on upstream `main` (`9c4912d`):
 ```bash
 # Download and verify the model (or configure it from GUI Settings)
 ./.scratch/appimage/Freefall-x86_64.AppImage pii-model install rfdetr:v11
-# Optional higher-coverage variant
+# Compact fp16-weights variant (~57 MB, 512x512 fp32 input)
 ./.scratch/appimage/Freefall-x86_64.AppImage pii-model install rfdetr:v38
 
 # Check status and readiness (also reported by doctor)

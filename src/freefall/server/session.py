@@ -615,13 +615,24 @@ class Session:
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
             return None
-        return w, h, cached
+        return w, h, cached, pii_key
 
     def _commit_screen_frame(
-        self, raw_payload: bytes, out_payload: bytes, w: int, h: int, pii_meta: dict, ts: float, seq: int
+        self,
+        raw_payload: bytes,
+        out_payload: bytes,
+        w: int,
+        h: int,
+        pii_meta: dict,
+        ts: float,
+        seq: int,
+        pii_key: tuple | None,
     ) -> None:
-        if self.cfg.ring_size:
-            self._validated_jpeg = (raw_payload, out_payload, w, h, dict(pii_meta), self._pii_cache_key())
+        if self.cfg.ring_size and self._pii_cache_key() == pii_key:
+            self._validated_jpeg = (raw_payload, out_payload, w, h, dict(pii_meta), pii_key)
+        else:
+            # why: never store output from a stale redactor under a changed redactor's cache key.
+            self._validated_jpeg = None
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
         meta.update(pii_meta)
@@ -649,8 +660,9 @@ class Session:
         msg = self._record_pii_error(exc)
         if not self._pii_error_sent:
             self._pii_error_sent = True
-            log(f"pii redaction failed: {redact(msg)}")
-            await self.emit("error", code="pii_redaction", message=msg)
+            safe_msg = redact(msg)
+            log(f"pii redaction failed: {safe_msg}")
+            await self.emit("error", code="pii_redaction", message=safe_msg)
         await self.live_stop()
         await self.stop(False)
 
@@ -662,12 +674,13 @@ class Session:
         checked = self._validate_and_guard_frame(raw_payload)
         if checked is None:
             return
-        w, h, cached = checked
+        w, h, cached, pii_key = checked
+        redactor = self.pii_redactor
         if cached is not None:
             out_payload, pii_meta = cached
-        elif self.pii_redactor is not None:
+        elif redactor is not None:
             try:
-                out_payload, pii_res = self.pii_redactor.redact_jpeg(raw_payload, quality=self.cfg.jpeg_quality)
+                out_payload, pii_res = redactor.redact_jpeg(raw_payload, quality=self.cfg.jpeg_quality)
             except Exception as exc:
                 # why: fail-closed — never cache or push unredacted frames on redaction failure.
                 self._record_pii_error(exc)
@@ -684,7 +697,7 @@ class Session:
             }
         else:
             out_payload, pii_meta = raw_payload, {}
-        self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq)
+        self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
 
     async def media_async(self, msg):
         parsed = self._parse_media(msg)
@@ -694,26 +707,40 @@ class Session:
         checked = self._validate_and_guard_frame(raw_payload)
         if checked is None:
             return
-        w, h, cached = checked
+        w, h, cached, pii_key = checked
         if cached is not None:
             out_payload, pii_meta = cached
-        elif self.pii_redactor is not None:
+            self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
+            return
+
+        # Re-run once if self.pii_redactor changes mid-await so a stale output
+        # from the previous redactor is never committed or cached under the new key.
+        for _attempt in range(2):
+            redactor = self.pii_redactor
+            pii_key = self._pii_cache_key()
+            if redactor is None:
+                out_payload, pii_meta = raw_payload, {}
+                break
             try:
                 out_payload, pii_res = await asyncio.to_thread(
-                    self.pii_redactor.redact_jpeg, raw_payload, quality=self.cfg.jpeg_quality
+                    redactor.redact_jpeg, raw_payload, quality=self.cfg.jpeg_quality
                 )
             except Exception as exc:
                 # why: fail-closed — never cache or push unredacted frames on redaction failure.
                 await self._handle_pii_failure(exc)
                 return
-            pii_meta = {
-                "pii_redacted": True,
-                "pii_boxes": len(pii_res.boxes),
-                "pii_ms": round(pii_res.elapsed_ms, 1),
-            }
+            if self._pii_cache_key() == pii_key:
+                pii_meta = {
+                    "pii_redacted": True,
+                    "pii_boxes": len(pii_res.boxes),
+                    "pii_ms": round(pii_res.elapsed_ms, 1),
+                }
+                break
         else:
-            out_payload, pii_meta = raw_payload, {}
-        self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq)
+            # why: redactor changed repeatedly during inference; drop rather than commit stale frame.
+            self._validated_jpeg = None
+            return
+        self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)

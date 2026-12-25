@@ -26,6 +26,7 @@ DEFAULT_PII_REDACTION = "off"
 DEFAULT_PII_MODEL = "rfdetr:v11"
 DEFAULT_PII_THRESHOLD = 0.30
 DEFAULT_PII_PADDING = 0
+PII_PADDING_MAX = 256
 PII_MODEL_FOLDER = "pii-image-redactor"
 # Catalog entries match src/freefall/capture/pii_redactor.py (spec, label, filename, expected_size).
 PII_MODEL_CHOICES: tuple[tuple[str, str, str, int], ...] = (
@@ -227,7 +228,9 @@ def clamp_max_width(value: Any) -> int:
 
 
 def normalize_pii_redaction(value: Any) -> str:
-    if isinstance(value, str) and value.strip().lower() == "on":
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, str) and value.strip().lower() in {"on", "true", "yes", "1"}:
         return "on"
     return "off"
 
@@ -251,7 +254,7 @@ def clamp_pii_padding(value: Any) -> int:
         parsed = int(value)
     except (TypeError, ValueError):
         return DEFAULT_PII_PADDING
-    return max(0, parsed)
+    return max(0, min(PII_PADDING_MAX, parsed))
 
 
 def default_models_dir() -> Path:

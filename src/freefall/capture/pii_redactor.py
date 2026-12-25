@@ -141,7 +141,7 @@ def python_supported() -> bool:
 
 def _regular_file_size(path: Path) -> int | None:
     try:
-        st = path.stat()
+        st = os.lstat(path)
     except OSError:
         return None
     if not stat.S_ISREG(st.st_mode):
@@ -179,12 +179,17 @@ def problem(spec: str = DEFAULT_MODEL) -> str | None:
             return f"The PII redaction model {spec} is not installed. Run: freefall pii-model install {spec}"
         return None
     path = resolve_model_path(spec)
-    if not path.exists():
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
         return f"The PII redaction model file is missing: {path}"
-    if path.is_dir():
+    except OSError as exc:
+        return f"Cannot inspect the PII redaction model path {path}: {exc.strerror or exc}"
+    if stat.S_ISLNK(st.st_mode):
+        return f"The PII redaction model path must be a regular file (symlinks are not allowed): {path}"
+    if stat.S_ISDIR(st.st_mode):
         return f"The PII redaction model path is a directory, not a file: {path}"
-    size = _regular_file_size(path)
-    if size is None or size <= 0:
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
         return f"The PII redaction model path is not a non-empty regular file: {path}"
     return None
 
@@ -221,10 +226,16 @@ def install(
     model = MODELS[spec]
     target = resolve_model_path(spec)
     folder = target.parent
+    if folder.is_symlink():
+        raise PiiRedactionError(f"Refusing to install PII model into symlinked folder: {folder}")
     try:
         folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise PiiRedactionError(f"Cannot create the PII model folder: {exc.strerror or exc}") from exc
+    if folder.is_symlink():
+        raise PiiRedactionError(f"Refusing to install PII model into symlinked folder: {folder}")
+    if target.is_symlink():
+        raise PiiRedactionError(f"Refusing to overwrite symlinked PII model path: {target}")
 
     if _file_matches(target, model.size, model.sha256):
         progress(1.0)
@@ -382,6 +393,15 @@ class OnnxPiiModel:
         if width <= 0 or height <= 0:
             return []
 
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or not math.isfinite(threshold)
+            or not (0.0 < float(threshold) <= 1.0)
+        ):
+            raise PiiRedactionError(f"Invalid PII threshold: {threshold!r} (expected a finite number in (0.0, 1.0]).")
+        thr = float(threshold)
+
         pad = max(0, int(padding))
         resized = rgb.resize((self.input_width, self.input_height), PILImage.Resampling.BILINEAR)
         arr = np.asarray(resized, dtype=np.float32)
@@ -399,8 +419,13 @@ class OnnxPiiModel:
         if not outputs or len(outputs) < 2:
             raise PiiRedactionError(f"PII ONNX model returned {len(outputs) if outputs else 0} outputs; expected 2.")
 
-        boxes = np.asarray(outputs[0][0], dtype=np.float32)
-        logits = np.asarray(outputs[1][0], dtype=np.float32)
+        try:
+            raw_boxes = outputs[0][0]
+            raw_logits = outputs[1][0]
+            boxes = np.asarray(raw_boxes, dtype=np.float32)
+            logits = np.asarray(raw_logits, dtype=np.float32)
+        except (IndexError, TypeError, ValueError) as exc:
+            raise PiiRedactionError(f"Malformed PII ONNX output structure: {exc}") from exc
         if boxes.ndim != 2 or boxes.shape[1] != 4 or logits.ndim != 2 or logits.shape[0] != boxes.shape[0]:
             raise PiiRedactionError(f"Unexpected PII model output shapes: boxes={boxes.shape}, logits={logits.shape}")
         num_classes = len(CLASSES)
@@ -417,7 +442,7 @@ class OnnxPiiModel:
         best_score = probs.max(axis=1)
 
         detections: list[Detection] = []
-        for idx in np.flatnonzero(best_score >= threshold):
+        for idx in np.flatnonzero(best_score >= thr):
             cx, cy, bw, bh = float(boxes[idx, 0]), float(boxes[idx, 1]), float(boxes[idx, 2]), float(boxes[idx, 3])
             if not all(math.isfinite(v) for v in (cx, cy, bw, bh)) or bw <= 0.0 or bh <= 0.0:
                 continue
