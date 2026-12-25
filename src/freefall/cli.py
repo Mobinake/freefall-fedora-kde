@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import errno
 import json
+import math
 import os
 import shutil
 import socket
@@ -98,6 +99,10 @@ def _config_from_args(args) -> Config:
         "stt_language": getattr(args, "stt_language", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
+        "pii_redaction": getattr(args, "pii_redaction", None),
+        "pii_redaction_model": getattr(args, "pii_model", None),
+        "pii_redaction_threshold": getattr(args, "pii_threshold", None),
+        "pii_redaction_padding": getattr(args, "pii_padding", None),
     }
     extra = {"app_provider": args.app_provider} if getattr(args, "app_provider", None) else {}
     cfg = load_config(getattr(args, "config", None), overrides, **extra)
@@ -865,6 +870,31 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     )
 
 
+def pii_redaction_check(cfg: Config) -> tuple[str, str | None]:
+    """(status line, fix or None) for local on-device PII screenshot redaction."""
+    from .capture import pii_redactor
+
+    rt = "ready" if pii_redactor.runtime_available() else "missing"
+    wt = "installed" if pii_redactor.installed(cfg.pii_redaction_model) else "missing"
+    if cfg.pii_redaction != "on":
+        return (
+            f"off (model={cfg.pii_redaction_model}, runtime {rt}, weights {wt}; "
+            "enable with FREEFALL_PII_REDACTION=on or --pii-redaction on)",
+            None,
+        )
+    issue = pii_redactor.problem(cfg.pii_redaction_model)
+    if issue is None:
+        return (
+            f"on (model={cfg.pii_redaction_model}, runtime {rt}, weights {wt}, "
+            f"threshold={cfg.pii_redaction_threshold}, padding={cfg.pii_redaction_padding})",
+            None,
+        )
+    return (
+        f"on, NOT READY (model={cfg.pii_redaction_model}, runtime {rt}, weights {wt})",
+        issue,
+    )
+
+
 def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
     """(status line, fix or None) for "Use my ChatGPT plan". Runs only
     `codex login status` and reports its category: never a token, never the
@@ -997,6 +1027,8 @@ def cmd_doctor(args) -> int:
     print_report(f"Pointer lane: {point_line}", rest="  ")
     voice_line, voice_fix = voice_check(cfg)
     print_report(f"Voice (speech-to-text): {voice_line}", rest="  ")
+    pii_line, pii_fix = pii_redaction_check(cfg)
+    print_report(f"PII redaction (local): {pii_line}", rest="  ")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print_report(f"ChatGPT plan: {plan_line}", rest="  ")
     print_report(f"Agent CLIs signed in on {THIS_COMPUTER} (their own status command only):")
@@ -1022,6 +1054,8 @@ def cmd_doctor(args) -> int:
         fixes.append(point_fix)
     if voice_fix:
         fixes.append(voice_fix)
+    if pii_fix:
+        fixes.append(pii_fix)
     if plan_fix:
         fixes.append(plan_fix)
     for note in doctor_notes(cfg):
@@ -1120,6 +1154,15 @@ async def _run_async(args, cfg: Config) -> int:
         call_soon(executor.release_all)
 
     ring = FrameRing(cfg.ring_size)
+    pii_redactor_inst = None
+    if cfg.pii_redaction == "on":
+        from .capture.pii_redactor import LocalPiiRedactor
+
+        pii_redactor_inst = LocalPiiRedactor(
+            cfg.pii_redaction_model,
+            threshold=cfg.pii_redaction_threshold,
+            padding=cfg.pii_redaction_padding,
+        )
     capturer = Capturer(
         backend,
         display,
@@ -1130,6 +1173,7 @@ async def _run_async(args, cfg: Config) -> int:
         jpeg_quality=cfg.jpeg_quality,
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
         on_capture_lost=capture_lost,
+        pii_redactor=pii_redactor_inst,
     )
     unit = "pt" if sys.platform == "darwin" else "px"
     out(
@@ -1413,6 +1457,12 @@ def cmd_run(args) -> int:
         if local_speech.is_local(cfg.stt) and (why := local_speech.problem(cfg.stt)):
             print(f"error: {why}", file=sys.stderr)
             return 2
+    if cfg.pii_redaction == "on":
+        from .capture import pii_redactor
+
+        if why := pii_redactor.problem(cfg.pii_redaction_model):
+            print(f"error: {why}", file=sys.stderr)
+            return 2
     if args.live:
         if split_spec(cfg.provider)[0] == "fake":
             print(
@@ -1651,8 +1701,34 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
 
+    def add_pii_flags(sp):
+        sp.add_argument(
+            "--pii-redaction",
+            choices=["on", "off"],
+            default=None,
+            help="local on-device PII screenshot redaction (on | off)",
+        )
+        sp.add_argument(
+            "--pii-model",
+            default=None,
+            help="local PII model spec (e.g. rfdetr:v11, rfdetr:v38) or .onnx path",
+        )
+        sp.add_argument(
+            "--pii-threshold",
+            type=float,
+            default=None,
+            help="local PII detection confidence threshold in (0.0, 1.0]",
+        )
+        sp.add_argument(
+            "--pii-padding",
+            type=int,
+            default=None,
+            help="extra black-box padding in pixels around each detected PII region (0-256)",
+        )
+
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
+    add_pii_flags(r)
     r.add_argument("--provider", help="vendor:model, e.g. openrouter:anthropic/claude-haiku-5.5")
     r.add_argument(
         "--decider",
@@ -1749,6 +1825,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="use a hosted safety checker or speech-to-text only when you named it (config file, "
         "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt), never just because its key is set",
     )
+    add_pii_flags(serve)
     serve.set_defaults(func=cmd_serve)
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
@@ -1759,6 +1836,21 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
     )
     speech.set_defaults(func=cmd_speech_model)
+    pii = sub.add_parser(
+        "pii-model", help="on-device PII screenshot redaction: download, check, remove, locate or test-redact"
+    )
+    pii.add_argument("action", choices=["install", "status", "remove", "path", "redact"])
+    pii.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="model spec/path (install/remove/path) or input image path (redact)",
+    )
+    pii.add_argument("--out", help="output image path (for redact)")
+    pii.add_argument("--model", help="model spec or local .onnx path (for redact)")
+    pii.add_argument("--threshold", type=float, help="confidence threshold in (0.0, 1.0] (for redact)")
+    pii.add_argument("--padding", type=int, help="extra padding in pixels around detected boxes (for redact)")
+    pii.set_defaults(func=cmd_pii_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -2022,6 +2114,14 @@ def cmd_serve(args):
         if why := local_speech.problem(cfg.stt):
             print(f"note: push to talk will not work yet. {why}", flush=True)
         local_speech.preload(cfg.stt)
+    if cfg.pii_redaction == "on":
+        from .capture import pii_redactor
+
+        if why := pii_redactor.problem(cfg.pii_redaction_model):
+            print(
+                f"note: local PII redaction is enabled but not ready (frames will be blocked fail-closed). {why}",
+                flush=True,
+            )
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
@@ -2118,6 +2218,99 @@ def cmd_speech_model(args):
             raise local_speech.LocalSpeechError(local_speech.NO_RUNTIME)
         local_speech.install(args.model, progress)
     except local_speech.LocalSpeechError as exc:
+        print(f"error {exc}", flush=True)
+        return 1
+    print("ready", flush=True)
+    return 0
+
+
+def cmd_pii_model(args):
+    """Manage or invoke the local on-device PII screenshot redaction model."""
+    import signal
+    import threading
+
+    from .capture import pii_redactor
+
+    if args.action == "status":
+        runtime = pii_redactor.runtime_available()
+        if not runtime:
+            print("needs-runtime", flush=True)
+        for spec in pii_redactor.MODELS:
+            print(spec, "ready" if runtime and pii_redactor.installed(spec) else "missing", flush=True)
+        return 0
+
+    if args.action == "path":
+        model = args.target or pii_redactor.DEFAULT_MODEL
+        try:
+            print(pii_redactor.resolve_model_path(model), flush=True)
+        except pii_redactor.PiiRedactionError as exc:
+            print(f"error {exc}", flush=True)
+            return 1
+        return 0
+
+    if args.action == "remove":
+        model = args.target or pii_redactor.DEFAULT_MODEL
+        try:
+            pii_redactor.remove(model)
+        except pii_redactor.PiiRedactionError as exc:
+            print(f"error {exc}", flush=True)
+            return 1
+        print("missing", flush=True)
+        return 0
+
+    if args.action == "redact":
+        if not args.target:
+            print("error redact requires an input image path", flush=True)
+            return 2
+        if not args.out:
+            print("error redact requires --out <output_image>", flush=True)
+            return 2
+        model = args.model or pii_redactor.DEFAULT_MODEL
+        threshold = pii_redactor.DEFAULT_THRESHOLD if args.threshold is None else args.threshold
+        padding = pii_redactor.DEFAULT_PADDING if args.padding is None else args.padding
+        if not math.isfinite(threshold) or not (0.0 < threshold <= 1.0):
+            print(f"error threshold must be in (0.0, 1.0], got {threshold!r}", flush=True)
+            return 2
+        if not (0 <= padding <= 256):
+            print(f"error padding must be between 0 and 256, got {padding!r}", flush=True)
+            return 2
+        try:
+            from PIL import Image
+
+            in_path = Path(args.target).expanduser()
+            out_path = Path(args.out).expanduser()
+            with Image.open(in_path) as opened:
+                opened.load()
+                img = opened.copy()
+            redactor = pii_redactor.LocalPiiRedactor(model, threshold=threshold, padding=padding)
+            out_img, res = redactor.redact_image(img)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_img.save(out_path)
+        except (pii_redactor.PiiRedactionError, OSError, ValueError) as exc:
+            print(f"error {exc}", flush=True)
+            return 1
+        print(f"redacted {len(res.boxes)} region(s) in {res.elapsed_ms:.1f} ms -> {out_path}", flush=True)
+        return 0
+
+    model = args.target or pii_redactor.DEFAULT_MODEL
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    shown = -1
+
+    def progress(p):
+        nonlocal shown
+        if int(p * 100) > shown:
+            shown = int(p * 100)
+            print(f"progress {p:.2f}", flush=True)
+
+    try:
+        if not pii_redactor.runtime_available():
+            raise pii_redactor.PiiRedactionError(
+                pii_redactor.problem(model)
+                or "Local PII redaction runtime is missing (requires onnxruntime, numpy, and Pillow)."
+            )
+        pii_redactor.install(model, progress)
+    except pii_redactor.PiiRedactionError as exc:
         print(f"error {exc}", flush=True)
         return 1
     print("ready", flush=True)

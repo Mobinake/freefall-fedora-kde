@@ -5,6 +5,26 @@
 
 This fork provides a working **Freefall** build (Rust Linux client `freefall-linux` + bundled Python brain via `AppImage`) tuned and hardened for **Fedora Linux 45 (KDE Plasma Desktop Edition)** with Wayland, PipeWire, and `xdg-desktop-portal-kde`.
 
+## Fork Overview vs Upstream (`walidboulanouar/freefall`)
+
+| Area | Upstream (`walidboulanouar/freefall`) | This Fork (`Mobinake/freefall-fedora-kde`) |
+|---|---|---|
+| Primary target | macOS-first; Windows and Linux in preview | Tuned and hardened for **Fedora 45, KDE Plasma 6.8, Wayland, PipeWire 1.6, `xdg-desktop-portal-kde`** |
+| Linux capture & portals | Basic Linux preview path | DMA-BUF `mapoffset`/bounds safety, `SPA_PARAM_Buffers` negotiation, stream-loss recovery, `Session::Closed` handling, restore-token and symlink hardening |
+| Brain platform behavior | Defaults Linux to several macOS shortcuts/prompts | `local_platform()` returns `"linux"`, `px` / `ctrl+a` shortcuts, macOS-only paths guarded, native Linux `freefall doctor` |
+| Packaging | Standard preview Linux AppImage | `build-appimage.sh` + `AppRun` bundling standalone CPython `3.12.16` and pinned ONNX Runtime (`[pii-redact]` extra) |
+| Sponsor promo | Includes third-party sponsor banner | Removed |
+
+### Extra Features Included in This Fork
+
+- **Local on-device PII image redaction ([`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor)):** ONNX Runtime redaction between screen capture and model dispatch (solid opaque black `(0, 0, 0)` boxes across 12 categories, fail-closed when enabled, SHA-256 verified on-demand download, `freefall doctor` check, CC BY-NC 4.0 weights not bundled).
+- **Native floating PySide6 desktop GUI (`clients/linux/gui/`):** dark-glass buddy pill, command popover, `Dry-run | Background | Guide | Fake` mode pills, click-only confirmation countdown pill, consent banner, `0600` secrets storage, and KDE system tray.
+- **Built-in voice input & OpenRouter / local Whisper STT:** `pw-record` / `arecord` capture, `openrouter:openai/whisper-large-v3-turbo`, `openai:`, `openai-compatible:`, and loopback-only `whisper-local`.
+- **Searchable installed applications picker:** live-filtering `.desktop` and Flatpak picker with theme icons and `/proc` running indicators for Private mode.
+- **Official icon, KDE desktop launcher & native `Meta+Esc` GlobalShortcuts:** `freefall.svg` + `ai.freefall.app.desktop` for KWin.
+- **Real-time `--events-json` & fail-closed `--confirm-stdin`:** structured JSONL events and interactive confirmation/consent control in `freefall-linux`.
+- **Native Linux `freefall doctor`:** checks Wayland/X11, PipeWire, `xdg-desktop-portal-kde`, AT-SPI, and local PII redaction readiness.
+
 ## Tested Environment (Exact Components)
 
 - **OS:** Fedora Linux 45 (KDE Plasma Desktop Edition)
@@ -50,8 +70,30 @@ Based on upstream `main` (`9c4912d`):
 
 ### Python Brain & CLI
 18. **`local_platform()` returns `"linux"` (`platforms.py`):** Stops defaulting Linux to macOS shortcuts, safety rules, and prompts.
-19. **Native Linux `freefall doctor` (`cli.py`):** Checks `WAYLAND_DISPLAY`/`DISPLAY`, `libpipewire-0.3.so.0`, `xdg-desktop-portal` + KDE backend, and AT-SPI/D-Bus without importing Quartz, calling `/usr/bin/defaults`, or printing `x-apple.systempreferences:` links.
+19. **Native Linux `freefall doctor` (`cli.py`):** Checks `WAYLAND_DISPLAY`/`DISPLAY`, `libpipewire-0.3.so.0`, `xdg-desktop-portal` + KDE backend, AT-SPI/D-Bus, and local PII redaction readiness without importing Quartz, calling `/usr/bin/defaults`, or printing `x-apple.systempreferences:` links.
 20. **Linux guards, shortcuts & conversational `say`-only replies (`cli.py`, `brain/prompt.py`, `live/agent.py`, `providers/gemini_computer_use.py`, `point/wire.py`):** Uses `px` units and `ctrl+a` on Linux, rejects `freefall run --live` immediately before prompting (pointing to `freefall-linux` / AppImage), guards `bench live`, reports `ss -tlnp` on Linux `EADDRINUSE`, and instructs `SYSTEM_PROMPT` to answer greetings/conversational speech with `say "..."` only (no `done`) so voice replies complete cleanly without `unverified` failures.
+21. **Local on-device PII image redaction (`pii-redact`):** Runs [`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor) locally via ONNX Runtime after screen capture and before frames enter the brain ring or reach any planner, decider, Live, or MCP model. `build-appimage.sh` bundles the `[pii-redact]` extra (`onnxruntime` + `numpy`) alongside `pillow==13.0.0` (already in base dependencies) inside the standalone CPython `3.12.16` AppImage.
+
+## Local On-Device PII Redaction
+
+- **Models:** `rfdetr:v11` and `rfdetr:v38` from [`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor) (downloaded on demand with SHA-256 verification; never bundled).
+- **License:** model weights carry **CC BY-NC 4.0** (non-commercial use only); RF-DETR base architecture is Apache 2.0.
+- **Redaction behavior:** covers 12 PII categories with irreversible solid opaque black rectangles (`(0, 0, 0)`), runs strictly on-device with zero cloud calls, and is **fail-closed** when enabled (frames are blocked rather than sent unredacted if the model is missing, corrupted, or fails to run).
+- **Setup & diagnostics:**
+
+```bash
+# Download and verify the model (or configure it from GUI Settings)
+./.scratch/appimage/Freefall-x86_64.AppImage pii-model install rfdetr:v11
+# Compact fp16-weights variant (~57 MB, 512x512 fp32 input)
+./.scratch/appimage/Freefall-x86_64.AppImage pii-model install rfdetr:v38
+
+# Check status and readiness (also reported by doctor)
+./.scratch/appimage/Freefall-x86_64.AppImage pii-model status
+./.scratch/appimage/Freefall-x86_64.AppImage doctor
+
+# Enable redaction for a run
+FREEFALL_PII_REDACTION=on ./.scratch/appimage/Freefall-x86_64.AppImage --text "describe what is on screen"
+```
 
 > The minimal, zero-overlap subset of fixes (items 1 partial + 7) is kept separately on branch [`fix/wayland-restore-stopfile-stream-loss`](https://github.com/Mobinake/freefall-fedora-kde/tree/fix/wayland-restore-stopfile-stream-loss) for upstream PR [`#2960`](https://github.com/walidboulanouar/freefall/pull/2960).
 

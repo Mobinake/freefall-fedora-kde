@@ -114,7 +114,7 @@ tar -xzf "$(fetch "$PYTHON")" -C "$APPDIR"   # extracts python/
 
 echo "4/6 brain and its pinned dependencies (wheels only)"
 "$APPDIR/python/bin/python3" -I -m pip install --disable-pip-version-check --no-cache-dir --no-compile \
-  --only-binary ':all:' --no-binary freefall "$ROOT"
+  --only-binary ':all:' --no-binary freefall "$ROOT[pii-redact]"
 # No microphone package, no tests, no caches in the image.
 find "$APPDIR/python" -name '__pycache__' -type d -prune -exec rm -rf {} +
 # pip records where a local project came from (direct_url.json holds the

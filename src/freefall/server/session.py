@@ -299,7 +299,19 @@ class Session:
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
-        self._validated_jpeg: tuple[bytes, int, int] | None = None
+        self._validated_jpeg: tuple[bytes, bytes, int, int, dict, tuple | None] | None = None
+        self.pii_redactor = None
+        self.pii_redaction_error: str | None = None
+        self._pii_error_sent: bool = False
+        if getattr(cfg, "pii_redaction", "off") == "on":
+            from ..capture.pii_redactor import LocalPiiRedactor
+
+            self.pii_redactor = LocalPiiRedactor(
+                cfg.pii_redaction_model,
+                threshold=cfg.pii_redaction_threshold,
+                padding=cfg.pii_redaction_padding,
+            )
+            self.pii_redactor.preload()
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
@@ -563,7 +575,18 @@ class Session:
         except Exception as exc:
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
-    def media(self, msg):
+    def _pii_cache_key(self):
+        redactor = self.pii_redactor
+        if redactor is None:
+            return None
+        return (
+            redactor,
+            getattr(redactor, "model_spec", ""),
+            getattr(redactor, "threshold", 0.0),
+            getattr(redactor, "padding", 0),
+        )
+
+    def _parse_media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
@@ -572,33 +595,38 @@ class Session:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
             self.live.feed_audio(payload)
-            return
+            return None
         if kind == 2:
             if len(payload) % 2:
                 self.drop_audio()
                 raise ValueError("invalid PCM16")
             if self.audio_overflow:
-                return  # past the cap: dropped until input.audio.end, which says so
+                return None  # past the cap: dropped until input.audio.end, which says so
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
                 # Not an invalid event: the user just talked long. Nothing of
                 # this recording is transcribed or sent anywhere.
                 self.drop_audio()
                 self.audio_overflow = True
-                return
+                return None
             self.audio.extend(payload)
             self.feed_early(payload)
-            return
+            return None
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
-        # An exact heartbeat can share the last accepted JPEG and its decoded
-        # dimensions. The privacy mask and observation time can still change.
-        payload = bytes(payload)
+        return ts, seq, bytes(payload)
+
+    def _validate_and_guard_frame(self, raw_payload: bytes):
+        # An exact heartbeat can share the last accepted JPEG, its dimensions,
+        # and its already-redacted output when the active redactor matches.
+        # The privacy mask and observation time can still change.
         previous = self._validated_jpeg
-        if previous is not None and payload == previous[0]:
-            payload, w, h = previous
+        pii_key = self._pii_cache_key()
+        if previous is not None and raw_payload == previous[0]:
+            w, h = previous[2], previous[3]
+            cached = (previous[1], dict(previous[4])) if previous[5] == pii_key else None
         else:
             try:
-                image = Image.open(BytesIO(payload), formats=["JPEG"])
+                image = Image.open(BytesIO(raw_payload), formats=["JPEG"])
             except Image.DecompressionBombError as exc:
                 raise ValueError("frame too large") from exc
             with image as im:
@@ -606,10 +634,11 @@ class Session:
                     raise ValueError("frame too large")
                 im.load()
                 w, h = im.size
-        if self.frame_guard is not None and not self.frame_guard(payload):
-            # Dropped before the ring, so no model ever sees it. A tripped
-            # guard ends Live and any task at once; a frame of a new size
-            # (the capture region changed) needs fresh window rects.
+            cached = None
+        if self.frame_guard is not None and not self.frame_guard(raw_payload):
+            # Dropped before redaction and the ring, so no model ever sees it.
+            # A tripped guard ends Live and any task at once; a frame of a new
+            # size (the capture region changed) needs fresh window rects.
             g = self.frame_guard
             work = None
             if g.tripped and not self.guard_stopped:
@@ -622,24 +651,133 @@ class Session:
                     self.guard_refresh = asyncio.get_running_loop().create_task(work)
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
-            return
-        if self.cfg.ring_size:
-            self._validated_jpeg = (payload, w, h)
+            return None
+        return w, h, cached, pii_key
+
+    def _commit_screen_frame(
+        self,
+        raw_payload: bytes,
+        out_payload: bytes,
+        w: int,
+        h: int,
+        pii_meta: dict,
+        ts: float,
+        seq: int,
+        pii_key: tuple | None,
+    ) -> None:
+        if self.cfg.ring_size and self._pii_cache_key() == pii_key:
+            self._validated_jpeg = (raw_payload, out_payload, w, h, dict(pii_meta), pii_key)
+        else:
+            # why: never store output from a stale redactor under a changed redactor's cache key.
+            self._validated_jpeg = None
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
+        meta.update(pii_meta)
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         self.ring.push(
             Frame(
-                payload,
+                out_payload,
                 w,
                 h,
                 self.clock.now(),
-                changed=not prev or prev.jpeg != payload,
+                changed=not prev or prev.jpeg != out_payload,
                 meta=meta,
             ),
             seq=seq,
         )
+
+    def _record_pii_error(self, exc: BaseException) -> str:
+        msg = str(exc) or type(exc).__name__
+        self.pii_redaction_error = msg
+        self.last_error = f"pii redaction failed: {msg}"[:300]
+        return msg
+
+    async def _handle_pii_failure(self, exc: BaseException) -> None:
+        msg = self._record_pii_error(exc)
+        if not self._pii_error_sent:
+            self._pii_error_sent = True
+            safe_msg = redact(msg)
+            log(f"pii redaction failed: {safe_msg}")
+            await self.emit("error", code="pii_redaction", message=safe_msg)
+        await self.live_stop()
+        await self.stop(False)
+
+    def media(self, msg):
+        parsed = self._parse_media(msg)
+        if parsed is None:
+            return
+        ts, seq, raw_payload = parsed
+        checked = self._validate_and_guard_frame(raw_payload)
+        if checked is None:
+            return
+        w, h, cached, pii_key = checked
+        redactor = self.pii_redactor
+        if cached is not None:
+            out_payload, pii_meta = cached
+        elif redactor is not None:
+            try:
+                out_payload, pii_res = redactor.redact_jpeg(raw_payload, quality=self.cfg.jpeg_quality)
+            except Exception as exc:
+                # why: fail-closed — never cache or push unredacted frames on redaction failure.
+                self._record_pii_error(exc)
+                work = self._handle_pii_failure(exc)
+                try:
+                    asyncio.get_running_loop().create_task(work)
+                except RuntimeError:
+                    work.close()  # no event loop (unit tests)
+                return
+            pii_meta = {
+                "pii_redacted": True,
+                "pii_boxes": len(pii_res.boxes),
+                "pii_ms": round(pii_res.elapsed_ms, 1),
+            }
+        else:
+            out_payload, pii_meta = raw_payload, {}
+        self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
+
+    async def media_async(self, msg):
+        parsed = self._parse_media(msg)
+        if parsed is None:
+            return
+        ts, seq, raw_payload = parsed
+        checked = self._validate_and_guard_frame(raw_payload)
+        if checked is None:
+            return
+        w, h, cached, pii_key = checked
+        if cached is not None:
+            out_payload, pii_meta = cached
+            self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
+            return
+
+        # Re-run once if self.pii_redactor changes mid-await so a stale output
+        # from the previous redactor is never committed or cached under the new key.
+        for _attempt in range(2):
+            redactor = self.pii_redactor
+            pii_key = self._pii_cache_key()
+            if redactor is None:
+                out_payload, pii_meta = raw_payload, {}
+                break
+            try:
+                out_payload, pii_res = await asyncio.to_thread(
+                    redactor.redact_jpeg, raw_payload, quality=self.cfg.jpeg_quality
+                )
+            except Exception as exc:
+                # why: fail-closed — never cache or push unredacted frames on redaction failure.
+                await self._handle_pii_failure(exc)
+                return
+            if self._pii_cache_key() == pii_key:
+                pii_meta = {
+                    "pii_redacted": True,
+                    "pii_boxes": len(pii_res.boxes),
+                    "pii_ms": round(pii_res.elapsed_ms, 1),
+                }
+                break
+        else:
+            # why: redactor changed repeatedly during inference; drop rather than commit stale frame.
+            self._validated_jpeg = None
+            return
+        self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -800,7 +938,7 @@ class Session:
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
-            self.media(msg)
+            await self.media_async(msg)
             return
         event = json.loads(msg)
         d = event["data"]
@@ -1905,6 +2043,7 @@ class Session:
                 max_edge=self.cfg.max_edge,
                 jpeg_quality=self.cfg.jpeg_quality,
                 gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
+                pii_redactor=self.pii_redactor,
             ).start()
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from PIL import Image
 
@@ -31,6 +31,7 @@ class Capturer:
         gate: ChangeGate | None = None,
         on_frame: Callable[[Frame], None] | None = None,
         on_capture_lost: Callable[[], None] | None = None,
+        pii_redactor: Any | None = None,
     ):
         self.backend = backend
         self.display = display
@@ -42,9 +43,18 @@ class Capturer:
         self.gate = gate or ChangeGate()
         self.on_frame = on_frame
         self.on_capture_lost = on_capture_lost
+        self.pii_redactor = pii_redactor
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
+        self.stats = {
+            "grabs": 0,
+            "kept": 0,
+            "errors": 0,
+            "grab_ms": 0.0,
+            "encode_ms": 0.0,
+            "pii_ms": 0.0,
+            "pii_boxes": 0,
+        }
         self.last_error: str | None = None
 
     def capture_once(self) -> Frame | None:
@@ -62,9 +72,21 @@ class Capturer:
             if newest is not None:
                 newest.meta["verified_t"] = t
             return None
+        pii_meta: dict[str, Any] = {}
+        if self.pii_redactor is not None:
+            # why: fail-closed — let redaction errors propagate so unredacted pixels never reach encode or ring.
+            img, pii_res = self.pii_redactor.redact_image(img)
+            pii_ms = round(pii_res.elapsed_ms, 1)
+            pii_boxes = len(pii_res.boxes)
+            self.stats["pii_ms"] = pii_ms
+            self.stats["pii_boxes"] = pii_boxes
+            pii_meta = {"pii_redacted": True, "pii_boxes": pii_boxes, "pii_ms": pii_ms}
+        t_encode = time.monotonic()
         jpeg = encode_jpeg(img, self.jpeg_quality)
-        self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
+        self.stats["encode_ms"] = round((time.monotonic() - t_encode) * 1000, 1)
         self.stats["kept"] += 1
+        meta = {"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name}
+        meta.update(pii_meta)
         frame = Frame(
             jpeg=jpeg,
             width=img.width,
@@ -73,7 +95,7 @@ class Capturer:
             display=self.display,
             changed=changed,
             diff=round(score, 2),
-            meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name},
+            meta=meta,
         )
         self.ring.push(frame)
         if self.on_frame:

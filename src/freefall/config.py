@@ -117,6 +117,12 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Which display is captured, and the frame guard's allowed box.
         "display",
         "pointer_guard_box",
+        # Local on-device PII screenshot redaction: a cloned repo must never
+        # disable, weaken, or redirect the redaction model.
+        "pii_redaction",
+        "pii_redaction_model",
+        "pii_redaction_threshold",
+        "pii_redaction_padding",
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
         "app_notes",
@@ -198,6 +204,11 @@ class Config:
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
     exclude_bundle_ids: list[str] = field(default_factory=list)
+    # Local on-device PII screenshot redaction (capture/pii_redactor.py).
+    pii_redaction: str = "off"  # "off" | "on"
+    pii_redaction_model: str = "rfdetr:v11"  # catalog spec or local .onnx path
+    pii_redaction_threshold: float = 0.30
+    pii_redaction_padding: int = 0
 
     # brain
     # 0: the mode's default, DRIVE_MAX_TURNS in Drive (and a live terminal
@@ -673,6 +684,33 @@ def load_config(
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    pii_mode = str(cfg.pii_redaction).strip().lower()
+    if pii_mode in ("on", "true", "1", "yes"):
+        cfg.pii_redaction = "on"
+    elif pii_mode in ("off", "false", "0", "no"):
+        cfg.pii_redaction = "off"
+    else:
+        raise ConfigError(
+            f"pii_redaction must be on or off, not {cfg.pii_redaction!r} "
+            "(check --pii-redaction, FREEFALL_PII_REDACTION or the config file)"
+        )
+    pii_model = str(cfg.pii_redaction_model).strip()
+    if not pii_model:
+        raise ConfigError(
+            "pii_redaction_model cannot be blank "
+            "(check --pii-model, FREEFALL_PII_REDACTION_MODEL or the config file)"
+        )
+    cfg.pii_redaction_model = pii_model
+    if not math.isfinite(cfg.pii_redaction_threshold) or not (0.0 < cfg.pii_redaction_threshold <= 1.0):
+        raise ConfigError(
+            f"pii_redaction_threshold must be in (0.0, 1.0], got {cfg.pii_redaction_threshold!r} "
+            "(check --pii-threshold, FREEFALL_PII_REDACTION_THRESHOLD or the config file)"
+        )
+    if not (0 <= cfg.pii_redaction_padding <= 256):
+        raise ConfigError(
+            f"pii_redaction_padding must be between 0 and 256, got {cfg.pii_redaction_padding!r} "
+            "(check --pii-padding, FREEFALL_PII_REDACTION_PADDING or the config file)"
+        )
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local

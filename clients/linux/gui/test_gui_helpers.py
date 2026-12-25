@@ -1221,5 +1221,295 @@ class UniversalTtsAndSettingsTests(unittest.TestCase):
                     os.environ["XDG_CONFIG_HOME"] = old_cfg_home
 
 
+class PiiConfigAndHelpersTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.cfg_dir = self.base / "freefall"
+        self.cfg_path = self.cfg_dir / "config.toml"
+        self.sec_path = self.cfg_dir / "secrets.env"
+        self.models_dir = self.base / "models"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_read_config_pii_defaults_when_missing(self) -> None:
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertEqual(cfg["pii_redaction"], "off")
+        self.assertEqual(cfg["pii_redaction_model"], "rfdetr:v11")
+        self.assertAlmostEqual(cfg["pii_redaction_threshold"], 0.30)
+        self.assertEqual(cfg["pii_redaction_padding"], 0)
+
+    def test_write_and_read_config_pii_round_trip_preserves_existing_keys(self) -> None:
+        self.cfg_dir.mkdir(parents=True, mode=0o700)
+        self.cfg_path.write_text(
+            '# user comment\n'
+            'provider = "openrouter:old/model"\n'
+            'custom_flag = true\n',
+            encoding="utf-8",
+        )
+        config_store.write_config(
+            "openrouter:deepseek/deepseek-v4.1-flash-1214",
+            "local",
+            1280,
+            self.cfg_path,
+            pii_redaction="on",
+            pii_redaction_model="rfdetr:v38",
+            pii_redaction_threshold=0.45,
+            pii_redaction_padding=4,
+        )
+        raw = self.cfg_path.read_text(encoding="utf-8")
+        self.assertIn("# user comment", raw)
+        self.assertIn("custom_flag = true", raw)
+
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertEqual(cfg["pii_redaction"], "on")
+        self.assertEqual(cfg["pii_redaction_model"], "rfdetr:v38")
+        self.assertAlmostEqual(cfg["pii_redaction_threshold"], 0.45)
+        self.assertEqual(cfg["pii_redaction_padding"], 4)
+
+        # Updating unrelated keys preserves existing PII values.
+        config_store.write_config(
+            "openrouter:anthropic/claude-haiku-5.5",
+            "local",
+            1600,
+            self.cfg_path,
+        )
+        cfg2 = config_store.read_config(self.cfg_path)
+        self.assertEqual(cfg2["pii_redaction"], "on")
+        self.assertEqual(cfg2["pii_redaction_model"], "rfdetr:v38")
+        self.assertAlmostEqual(cfg2["pii_redaction_threshold"], 0.45)
+        self.assertEqual(cfg2["pii_redaction_padding"], 4)
+
+    def test_read_config_normalizes_invalid_pii_values(self) -> None:
+        self.cfg_dir.mkdir(parents=True, mode=0o700)
+        self.cfg_path.write_text(
+            'pii_redaction = "maybe"\n'
+            'pii_redaction_model = "   "\n'
+            "pii_redaction_threshold = 2.5\n"
+            "pii_redaction_padding = -3\n",
+            encoding="utf-8",
+        )
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertEqual(cfg["pii_redaction"], "off")
+        self.assertEqual(cfg["pii_redaction_model"], "rfdetr:v11")
+        self.assertAlmostEqual(cfg["pii_redaction_threshold"], 1.0)
+        self.assertEqual(cfg["pii_redaction_padding"], 0)
+
+    def test_build_child_env_propagates_pii_from_config_and_overrides(self) -> None:
+        config_store.write_config(
+            "fake:demo",
+            "local",
+            1280,
+            self.cfg_path,
+            pii_redaction="on",
+            pii_redaction_model="rfdetr:v38",
+            pii_redaction_threshold=0.50,
+            pii_redaction_padding=6,
+        )
+        env = config_store.build_child_env(
+            {"PATH": "/usr/bin"},
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+        )
+        self.assertEqual(env["FREEFALL_PII_REDACTION"], "on")
+        self.assertEqual(env["FREEFALL_PII_REDACTION_MODEL"], "rfdetr:v38")
+        self.assertEqual(env["FREEFALL_PII_REDACTION_THRESHOLD"], "0.50")
+        self.assertEqual(env["FREEFALL_PII_REDACTION_PADDING"], "6")
+
+        env_override = config_store.build_child_env(
+            {"PATH": "/usr/bin"},
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+            pii_redaction="off",
+            pii_redaction_model="rfdetr:v11",
+            pii_redaction_threshold=0.35,
+            pii_redaction_padding=2,
+        )
+        self.assertEqual(env_override["FREEFALL_PII_REDACTION"], "off")
+        self.assertEqual(env_override["FREEFALL_PII_REDACTION_MODEL"], "rfdetr:v11")
+        self.assertEqual(env_override["FREEFALL_PII_REDACTION_THRESHOLD"], "0.35")
+        self.assertEqual(env_override["FREEFALL_PII_REDACTION_PADDING"], "2")
+
+        # Existing explicit env vars win when no override args are supplied.
+        env_existing = config_store.build_child_env(
+            {
+                "PATH": "/usr/bin",
+                "FREEFALL_PII_REDACTION": "off",
+                "FREEFALL_PII_REDACTION_MODEL": "rfdetr:v11",
+                "FREEFALL_PII_REDACTION_THRESHOLD": "0.70",
+                "FREEFALL_PII_REDACTION_PADDING": "8",
+            },
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+        )
+        self.assertEqual(env_existing["FREEFALL_PII_REDACTION"], "off")
+        self.assertEqual(env_existing["FREEFALL_PII_REDACTION_MODEL"], "rfdetr:v11")
+        self.assertEqual(env_existing["FREEFALL_PII_REDACTION_THRESHOLD"], "0.70")
+        self.assertEqual(env_existing["FREEFALL_PII_REDACTION_PADDING"], "8")
+
+    def test_pii_redaction_aliases_and_padding_upper_bound_match_brain(self) -> None:
+        self.cfg_dir.mkdir(parents=True, mode=0o700)
+        for truthy in ('"true"', '"yes"', '"1"', "true"):
+            self.cfg_path.write_text(f"pii_redaction = {truthy}\n", encoding="utf-8")
+            cfg = config_store.read_config(self.cfg_path)
+            self.assertEqual(cfg["pii_redaction"], "on", f"failed for {truthy}")
+            env = config_store.build_child_env(
+                {"PATH": "/usr/bin"},
+                config_path=self.cfg_path,
+                secrets_path=self.sec_path,
+            )
+            self.assertEqual(env["FREEFALL_PII_REDACTION"], "on", f"failed env for {truthy}")
+
+        self.assertEqual(config_store.normalize_pii_redaction(False), "off")
+        self.assertEqual(config_store.normalize_pii_redaction("0"), "off")
+        self.assertEqual(config_store.clamp_pii_padding(500), 256)
+        self.cfg_path.write_text("pii_redaction_padding = 500\n", encoding="utf-8")
+        env_pad = config_store.build_child_env(
+            {"PATH": "/usr/bin"},
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+        )
+        self.assertEqual(env_pad["FREEFALL_PII_REDACTION_PADDING"], "256")
+
+    def test_pii_model_installed_catalog_and_custom_path(self) -> None:
+        self.assertFalse(config_store.pii_model_installed("rfdetr:v11", models_dir=self.models_dir))
+        target_dir = self.models_dir / "pii-image-redactor"
+        target_dir.mkdir(parents=True)
+        model_file = target_dir / "rfdetr_v38.onnx"
+        model_file.write_bytes(b"x" * 100)
+        self.assertFalse(config_store.pii_model_installed("rfdetr:v38", models_dir=self.models_dir))
+        os.truncate(model_file, 59870201)
+        self.assertTrue(config_store.pii_model_installed("rfdetr:v38", models_dir=self.models_dir))
+
+        # Custom local .onnx path
+        custom = self.base / "custom.onnx"
+        self.assertFalse(config_store.pii_model_installed(str(custom), models_dir=self.models_dir))
+        custom.write_bytes(b"")
+        self.assertFalse(config_store.pii_model_installed(str(custom), models_dir=self.models_dir))
+        custom.write_bytes(b"onnx-data")
+        self.assertTrue(config_store.pii_model_installed(str(custom), models_dir=self.models_dir))
+
+    def test_parse_pii_model_status(self) -> None:
+        needs_rt, models = config_store.parse_pii_model_status(
+            "needs-runtime\nrfdetr:v11 missing\nrfdetr:v38 ready\n"
+        )
+        self.assertTrue(needs_rt)
+        self.assertEqual(models, {"rfdetr:v11": "missing", "rfdetr:v38": "ready"})
+
+        needs_rt2, models2 = config_store.parse_pii_model_status(
+            "rfdetr:v11 ready\n\n# ignored\nnoise\nrfdetr:v38 missing\n"
+        )
+        self.assertFalse(needs_rt2)
+        self.assertEqual(models2, {"rfdetr:v11": "ready", "rfdetr:v38": "missing"})
+
+
+try:
+    from PySide6.QtWidgets import QApplication
+
+    import freefall_gui
+
+    _HAS_PYSIDE6 = True
+except ImportError:
+    _HAS_PYSIDE6 = False
+
+
+@unittest.skipUnless(_HAS_PYSIDE6, "PySide6 not installed")
+class PiiGuiWidgetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("FREEFALL_DISABLE_GLOBAL_HOTKEY", "1")
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_settings_dialog_has_pii_controls_and_saves_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg = {
+                "provider": config_store.DEFAULT_PROVIDER,
+                "decider": config_store.DEFAULT_DECIDER,
+                "max_width": 1920,
+                "stt": config_store.DEFAULT_STT,
+                "stt_language": "",
+                "pii_redaction": "off",
+                "pii_redaction_model": "rfdetr:v11",
+                "pii_redaction_threshold": 0.30,
+                "pii_redaction_padding": 4,
+            }
+            dlg = freefall_gui.SettingsDialog(cfg)
+            self.addCleanup(dlg.close)
+
+            self.assertFalse(dlg.pii_checkbox.isChecked())
+            self.assertEqual(dlg._selected_pii_model(), "rfdetr:v11")
+            self.assertAlmostEqual(dlg.pii_threshold_spin.value(), 0.30)
+            self.assertIn("CC BY-NC 4.0", dlg.pii_license_label.text())
+            self.assertNotIn("@", dlg.pii_license_label.text())
+
+            dlg.pii_checkbox.setChecked(True)
+            v38_idx = dlg.pii_model_box.findData("rfdetr:v38")
+            self.assertGreaterEqual(v38_idx, 0)
+            dlg.pii_model_box.setCurrentIndex(v38_idx)
+            dlg.pii_threshold_spin.setValue(0.45)
+
+            with mock.patch.object(config_store, "default_config_path", return_value=cfg_path):
+                dlg._on_save()
+
+            saved = dlg.saved_config()
+            self.assertIsNotNone(saved)
+            assert saved is not None
+            self.assertEqual(saved["pii_redaction"], "on")
+            self.assertEqual(saved["pii_redaction_model"], "rfdetr:v38")
+            self.assertAlmostEqual(saved["pii_redaction_threshold"], 0.45)
+            self.assertEqual(saved["pii_redaction_padding"], 4)
+
+            reloaded = config_store.read_config(cfg_path)
+            self.assertEqual(reloaded["pii_redaction"], "on")
+            self.assertEqual(reloaded["pii_redaction_model"], "rfdetr:v38")
+            self.assertAlmostEqual(reloaded["pii_redaction_threshold"], 0.45)
+            self.assertEqual(reloaded["pii_redaction_padding"], 4)
+
+    def test_settings_dialog_parses_pii_model_process_output(self) -> None:
+        dlg = freefall_gui.SettingsDialog({"pii_redaction": "off", "pii_redaction_model": "rfdetr:v11"})
+        self.addCleanup(dlg.close)
+
+        dlg._handle_pii_output_line("progress 0.42")
+        self.assertIn("42%", dlg.pii_status_label.text())
+        dlg._handle_pii_output_line("needs-runtime")
+        self.assertIn("runtime", dlg.pii_status_label.text().lower())
+        dlg._handle_pii_output_line("error checksum mismatch")
+        self.assertIn("checksum mismatch", dlg.pii_status_label.text())
+        dlg._handle_pii_output_line("ready")
+        self.assertIn("Installed", dlg.pii_status_label.text())
+        dlg._handle_pii_output_line("missing")
+        self.assertIn("Not downloaded", dlg.pii_status_label.text())
+
+    def test_buddy_window_shows_pii_badge_when_enabled(self) -> None:
+        with mock.patch.object(
+            config_store,
+            "read_config",
+            return_value={
+                "provider": "fake:demo",
+                "decider": "local",
+                "max_width": 1280,
+                "stt": "off",
+                "stt_language": "",
+                "pii_redaction": "on",
+                "pii_redaction_model": "rfdetr:v11",
+                "pii_redaction_threshold": 0.30,
+                "pii_redaction_padding": 0,
+            },
+        ):
+            win = freefall_gui.FreefallWindow(fake_default=True, start_expanded=True)
+            self.addCleanup(win.close)
+            self.assertFalse(win.pii_pill_badge.isHidden())
+            self.assertIn("PII Shield ON", win.pii_pill_badge.toolTip())
+            self.assertFalse(win.pii_popover_badge.isHidden())
+
+            win._cfg["pii_redaction"] = "off"
+            win._refresh_status_display()
+            self.assertTrue(win.pii_pill_badge.isHidden())
+            self.assertTrue(win.pii_popover_badge.isHidden())
+
+
 if __name__ == "__main__":
     unittest.main()
