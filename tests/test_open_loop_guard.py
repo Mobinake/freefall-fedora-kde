@@ -362,3 +362,24 @@ def test_dispatch_parses_rust_open_observed_payload(line, observed, expected_kin
     res = asyncio.run(go())
     assert res.opened_kind == expected_kind
     assert res.opened_app == expected_app
+
+
+def test_open_same_target_capped_per_task_even_after_mutating_clicks(monkeypatch):
+    brain, provider, executor = _drive_open_brain(
+        [
+            'open "Dolphin"\n',
+            "click 100 100\n",
+            'open "Dolphin"\n',
+            "click 100 100\n",
+            'open "Dolphin"\n',
+            'done "Opened Dolphin"\n',
+        ],
+        monkeypatch,
+        move=True,
+        max_turns=8,
+    )
+    result = asyncio.run(brain.run("open Dolphin and enter Documentos"))
+    assert result.status == "done"
+    assert _opens(executor) == ['open "Dolphin"', 'open "Dolphin"']
+    assert any("press alt+tab" in c["messages"][1].content.lower() for c in provider.calls[5:])
+    assert not any("in turn none" in c["messages"][1].content.lower() for c in provider.calls[5:])

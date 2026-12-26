@@ -169,6 +169,16 @@ DRIVE_OPENED = (
     "done if opening it was the task."
 )
 OPEN_GUARD_TURNS = 2
+MAX_SAME_OPEN_PER_TASK = 2
+MOVED_REPEAT_WARN = 10
+_PASTE_COMBOS = (
+    frozenset(("control", "v")),
+    frozenset(("control", "shift", "v")),
+    frozenset(("cmd", "v")),
+    frozenset(("cmd", "shift", "v")),
+    frozenset(("ctrl", "v")),
+    frozenset(("ctrl", "shift", "v")),
+)
 
 
 def _norm_open_target(text: str) -> str:
@@ -923,6 +933,7 @@ class Brain:
         self._last_turn_open: str | None = None
         self._open_blocked: list[str] = []
         self._open_blocked_turns = 0
+        self._open_counts: dict[str, int] = {}
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -933,8 +944,12 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._moved_repeat_streak = 0
         self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
+        self._replan_streak = 0  # consecutive turns interrupted by needs_replan
+        self._replan_window_sig: tuple[object, int, int] | None = None
+        self._turn_replanned = False
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
@@ -983,10 +998,28 @@ class Brain:
         self._last_turn_open = None
         self._open_blocked_turns = 0
 
+    def _window_sig(self, f: Frame | None) -> tuple[object, int, int] | None:
+        if f is None:
+            return None
+        wins = f.meta.get("windows")
+        if isinstance(wins, list):
+            wins = tuple(str(w) for w in wins)
+        return (wins, f.width, f.height)
+
+    def _reset_replan_if_window_changed(self, f: Frame | None) -> None:
+        if self._replan_window_sig is None:
+            self._replan_streak = 0
+            return
+        if self._window_sig(f) != self._replan_window_sig:
+            self._replan_streak = 0
+            self._replan_window_sig = None
+
     def _is_duplicate_open(self, cmd: Command) -> bool:
         if cmd.verb != "open":
             return False
         norm = _norm_open_target(cmd.args["text"])
+        if self._open_counts.get(norm, 0) >= MAX_SAME_OPEN_PER_TASK:
+            return True
         if norm == self._last_turn_open:
             return True
         return (
@@ -1003,6 +1036,9 @@ class Brain:
         if not clean:
             return ""
         self._reset_open_guard()
+        self._open_counts.clear()
+        self._replan_streak = 0
+        self._replan_window_sig = None
         # why: prevent an in-flight `open` from restoring the guard after live steer resets it.
         self._steer_epoch += 1
         self._steer_updates.append(clean)
@@ -1961,10 +1997,15 @@ class Brain:
             timing.extra["open_skipped"] = True
             self._open_blocked.append(cmd.as_written)
             self.confirmed.append(f"{cmd.as_written} (skipped: already launched)")
+            norm = _norm_open_target(cmd.args["text"])
+            if self._last_open_turn is not None:
+                when = f"in turn {self._last_open_turn}"
+            else:
+                when = f"{self._open_counts.get(norm, MAX_SAME_OPEN_PER_TASK)} times in this task"
             self.feedback.append(
-                f"{cmd.as_written} was skipped because it was already launched in turn {self._last_open_turn}. "
-                "Do not call open again for the same target; write done if opening it was the task, or take "
-                "a different action."
+                f"{cmd.as_written} was skipped because it was already launched {when}. "
+                "Do not call open again for the same target; write done if opening it was the task, or if the "
+                "window may be behind another app switch to it with press alt+tab or by clicking its taskbar icon."
             )
             self.print(f"  SKIPPED {cmd.raw}: duplicate open")
             self._log("open_skipped", line=cmd.raw, turn=self._turn_no, last_open_turn=self._last_open_turn)
@@ -2255,6 +2296,7 @@ class Brain:
                 self._last_open_turn = self._turn_no
                 self._last_turn_open = norm
                 self._open_blocked_turns = 0
+                self._open_counts[norm] = self._open_counts.get(norm, 0) + 1
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
                 self._opened = None
@@ -2841,6 +2883,9 @@ class Brain:
             self._turn_typed = True
             text = cmd.args.get("text", "")
             self._turn_submits = has_line_break(text) or "\t" in text or "\x19" in text
+        elif cmd.verb == "press" and frozenset(cmd.args.get("keys", ())) in _PASTE_COMBOS:
+            # why: pasting appends text and moves the screen just like typing, so repeated paste is not progress.
+            self._turn_typed = True
         elif self._turn_typed and cmd.verb == "press" and (RETURN_KEYS | {"tab"}) & set(cmd.args.get("keys", ())):
             self._turn_submits = True
         if self._repeat_streak < 1:
@@ -3222,9 +3267,10 @@ class Brain:
         done = self._done_summary is not None
         if self._open_blocked and len(self._open_blocked) == len(acts):
             self._open_blocked_turns += 1
+            same_prev = self._prev_actions == acts
             self._prev_actions = list(acts)
             self._prev_done = done
-            if self._open_blocked_turns >= 2:
+            if self._open_blocked_turns >= 2 or (self._repeat_streak >= 1 and same_prev):
                 result.status = "stuck"
                 result.error = ("skipped repeated open: " + "; ".join(self._open_blocked))[:300]
                 result.stuck_reason = (
@@ -3241,8 +3287,16 @@ class Brain:
             not moved or (self._prev_done and done) or drawn_only or open_only or self._retyped
         ):
             self._repeat_streak += 1
+            self._moved_repeat_streak = 0
+        elif acts == self._prev_actions:
+            # why: an unrelated animating window (monitor/video/clock) keeps `moved` True,
+            # so identical actions still need a ceiling before burning all turns.
+            self._moved_repeat_streak += 1
+            if self._moved_repeat_streak >= MOVED_REPEAT_WARN:
+                self._repeat_streak = 1
         else:
             self._repeat_streak = 0
+            self._moved_repeat_streak = 0
         self._prev_actions = list(acts)
         self._prev_done = done
         if len(self._repeat_blocked) == len(acts):
@@ -3289,7 +3343,8 @@ class Brain:
             checked_seq = f.seq
             if self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
-            if self._already_changing(f) and await self._same_elements(f, base):
+            already_changing = self._already_changing(f)
+            if already_changing and await self._same_elements(f, base):
                 # The area that changed was already changing (a video, a
                 # ticker) and accessibility sees nothing new: the plan still
                 # holds, and no frame goes to a model. A change in a new area
@@ -3299,13 +3354,30 @@ class Brain:
                 self.replans_skipped += 1
                 self._log("replan_skipped", frame_seq=f.seq, why="same elements, area already changing")
                 continue
+            if (
+                self._replan_streak >= 1
+                and base is not None
+                and self._window_sig(f) in (self._window_sig(base), self._replan_window_sig)
+                and (already_changing or f.meta.get("changed_rect") is None)
+            ):
+                # why: avoid livelocking on continuous video/animation when the client
+                # omits changed_rect (or element tables) or only the same area moves.
+                self.replans_skipped += 1
+                self._log("replan_skipped", frame_seq=f.seq, why="consecutive replan on unchanged window/size")
+                continue
             plan = "; ".join(self.confirmed[-6:]) or self.task
+            steer_epoch = self._steer_epoch
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
             )
+            if self._steer_event.is_set() or self._steer_epoch != steer_epoch:
+                return
             if answers and (answers[0].probability or 0) >= 0.6:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
+                self._replan_streak += 1
+                self._replan_window_sig = self._window_sig(base)
+                self._turn_replanned = True
                 self.interrupt("needs_replan")
                 return
 
@@ -3673,6 +3745,11 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         self._effective_max_turns = max(self._effective_max_turns, self.cfg.max_turns)
         self._reset_open_guard()
+        self._open_counts.clear()
+        self._moved_repeat_streak = 0
+        self._replan_streak = 0
+        self._replan_window_sig = None
+        self._turn_replanned = False
         result = RunResult("max_turns")
         turn = 0
         self._retry_zoom = None
@@ -3737,6 +3814,7 @@ class Brain:
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
+            self._turn_replanned = False
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)
@@ -3826,6 +3904,8 @@ class Brain:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = blip_retried = False
+            if not self._turn_replanned and n > 0 and not self.interrupted.is_set():
+                self._reset_replan_if_window_changed(self.ring.newest())
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"

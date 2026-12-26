@@ -237,3 +237,23 @@ def test_y_and_return_with_no_screen_change_is_still_stuck():
     brain.frontmost_app = lambda: "Terminal"
     result = asyncio.run(brain.run("run the installer and accept every prompt"))
     assert result.status == "stuck" and result.turns == 3
+
+
+@pytest.mark.parametrize("combo", ["ctrl+v", "ctrl+shift+v", "cmd+v"])
+def test_repeated_paste_combo_triggers_repeat_guard_even_when_screen_moves(combo):
+    brain, provider, backend, _ = _live(f"press {combo}\n", decider=NO_OPINION, max_turns=6)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("paste the URL into Kate"))
+    assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
+    assert sum(e.kind == "key_down" and e.key == "v" for e in backend.posted) == 2
+    assert "exactly the same actions" in provider.calls[2]["messages"][1].content
+
+
+def test_identical_actions_with_moving_background_eventually_warn_and_stop():
+    brain, provider, backend, _ = _live("scroll 500 250 0 -600\n", decider=NO_OPINION, max_turns=16)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("scroll to the top of the page"))
+    assert result.status == "stuck" and result.turns == 12
+    assert sum(e.kind == "scroll" for e in backend.posted) == 11
+    assert "exactly the same actions" in provider.calls[11]["messages"][1].content
+    assert not any("exactly the same actions" in c["messages"][1].content for c in provider.calls[:11])
