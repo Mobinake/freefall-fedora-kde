@@ -182,8 +182,11 @@ class GeminiTranscription:
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
         }
         t0 = time.perf_counter()
+        # why: gemini-transcribe-live-* models accept BidiGenerateContent WebSockets only;
+        # route one-shot brain REST calls to gemini-transcribe-1 instead of failing HTTP 400.
+        rest_model = "gemini-transcribe-1" if "transcribe-live" in self.model.lower() else self.model
         resp = await client(self.base_url).post(
-            f"{self.base_url}/models/{self.model}:generateContent",
+            f"{self.base_url}/models/{rest_model}:generateContent",
             headers={"x-goog-api-key": self._key, "content-type": "application/json"},
             json=payload,
             timeout=httpx.Timeout(30.0),

@@ -49,6 +49,50 @@ _SILENCE_HALLUCINATIONS = frozenset(
     }
 )
 
+_NON_SPEECH_TAG_RE = re.compile(r"^\s*[\[\(<][^\]\)>]+[\]\)>]\s*$")
+
+_FILLER_NOISE_PHRASES = frozenset(
+    {
+        "eh",
+        "ehh",
+        "uh",
+        "uhh",
+        "um",
+        "umm",
+        "mm",
+        "mmm",
+        "hmm",
+        "hm",
+        "ah",
+        "ahh",
+        "oh",
+        "ohh",
+        "aja",
+        "jaja",
+        "jajaja",
+        "haha",
+        "hahaha",
+        "jeje",
+        "este",
+        "bueno",
+        "pues",
+        "okey",
+        "okay",
+        "ok",
+        "vale",
+        "ya",
+        "si",
+        "no",
+        "oye",
+        "che",
+        "mira",
+        "hola",
+        "gracias",
+        "thank you",
+        "you",
+    }
+)
+
 _STOP_COMMANDS = frozenset(
     {
         "stop",
@@ -213,6 +257,62 @@ def _normalize_words(text: str) -> list[str]:
 
 
 DC_OFFSET_REJECT_THRESHOLD = 0.25
+_HPF_ALPHA = 0.955  # ~120 Hz first-order high-pass at 16 kHz
+
+
+def _rms_to_db(rms: float) -> float:
+    return 20.0 * math.log10(max(rms, 1e-6))
+
+
+def _highpass_samples(samples: array.array, prev_x: float, prev_y: float) -> tuple[list[float], float, float]:
+    """Apply first-order ~120 Hz high-pass filter to attenuate AC/fan rumble and DC drift."""
+    inv_scale = 1.0 / 32768.0
+    out: list[float] = []
+    px = prev_x
+    py = prev_y
+    alpha = _HPF_ALPHA
+    for raw in samples:
+        x = raw * inv_scale
+        y = alpha * (py + x - px)
+        out.append(y)
+        px = x
+        py = y
+    return out, px, py
+
+
+def _zcr_of_floats(vals: list[float]) -> float:
+    """Return zero-crossing rate in [0.0, 1.0] across a filtered frame."""
+    n = len(vals)
+    if n < 2:
+        return 0.0
+    crossings = 0
+    prev_pos = vals[0] >= 0.0
+    for v in vals[1:]:
+        pos = v >= 0.0
+        if pos != prev_pos:
+            crossings += 1
+            prev_pos = pos
+    return crossings / (n - 1)
+
+
+def pcm_zcr(frame: bytes) -> float:
+    """Return zero-crossing rate in [0.0, 1.0] for AC-centered little-endian PCM16 audio."""
+    usable = len(frame) - (len(frame) % SAMPLE_WIDTH)
+    if usable < SAMPLE_WIDTH * 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(frame[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    mean = sum(samples) / len(samples)
+    crossings = 0
+    prev_pos = (samples[0] - mean) >= 0.0
+    for s in samples[1:]:
+        pos = (s - mean) >= 0.0
+        if pos != prev_pos:
+            crossings += 1
+            prev_pos = pos
+    return crossings / (len(samples) - 1)
 
 
 def pcm_stats(frame: bytes) -> tuple[float, float]:
@@ -256,19 +356,19 @@ def pcm_to_wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
 
 @dataclass(frozen=True)
 class VadConfig:
-    """Tuning parameters for the fast adaptive energy-based VAD state machine."""
+    """Tuning parameters for the fast adaptive energy + speech-likeness VAD state machine."""
 
     min_speech_rms: float = 0.012
     speech_ratio: float = 2.8
-    echo_min_rms: float = 0.06
-    echo_ratio: float = 5.0
+    echo_min_rms: float = 0.22
+    echo_ratio: float = 6.0
     noise_alpha: float = 0.05
     noise_floor_init: float = 0.006
     noise_floor_min: float = 0.002
     noise_floor_max: float = 0.08
     pre_roll_frames: int = 10
-    onset_frames: int = 2
-    silence_frames: int = 24
+    onset_frames: int = 3
+    silence_frames: int = 38
     min_speech_frames: int = 7
     max_utterance_frames: int = 833
     interim_min_speech_frames: int = 15
@@ -276,6 +376,15 @@ class VadConfig:
     interim_interval_frames: int = 50
     warmup_frames: int = 14
     dc_cooldown_frames: int = 4
+    echo_cooldown_frames: int = 12
+    noise_escape_frames: int = 25
+    noise_escape_db: float = 10.0
+    noise_steady_db: float = 6.0
+    flat_noise_escape_frames: int = 40
+    flat_noise_steady_db: float = 4.5
+    zcr_min: float = 0.012
+    zcr_max: float = 0.45
+    zcr_gate_enabled: bool = True
     frame_ms: int = FRAME_MS
 
 
@@ -290,10 +399,13 @@ class VadEvent:
     peak_rms: float
     speech_ms: int
     interim_pcm: bytes | None = None
+    stream_pcm: bytes | None = None
+    zcr: float = 0.0
+    speech_discarded: bool = False
 
 
 class VadStateMachine:
-    """Adaptive energy VAD with pre-roll, click rejection, echo gating, and interim snapshots."""
+    """Adaptive high-pass + ZCR-gated VAD with pre-roll, steady-noise escape, echo tail, and streaming hooks."""
 
     def __init__(self, config: VadConfig | None = None) -> None:
         self.config = config if config is not None else VadConfig()
@@ -303,6 +415,7 @@ class VadStateMachine:
         )
         self._muted = False
         self._echo_suppressed = False
+        self._echo_cooldown_remaining = 0
         self._pre_roll: collections.deque[bytes] = collections.deque(maxlen=max(0, self.config.pre_roll_frames))
         self._onset_buf: list[bytes] = []
         self._onset_peak = 0.0
@@ -316,6 +429,14 @@ class VadStateMachine:
         self._interim_sent_on_pause = False
         self._warmup_remaining = max(0, self.config.warmup_frames)
         self._dc_cooldown_remaining = 0
+        self._hpf_prev_x = 0.0
+        self._hpf_prev_y = 0.0
+        self._steady_frames = 0
+        self._steady_lo_db = 0.0
+        self._steady_hi_db = 0.0
+        self._flat_frames = 0
+        self._flat_lo_db = 0.0
+        self._flat_hi_db = 0.0
 
     @property
     def muted(self) -> bool:
@@ -323,7 +444,7 @@ class VadStateMachine:
 
     @property
     def echo_suppressed(self) -> bool:
-        return self._echo_suppressed
+        return self._echo_suppressed or self._echo_cooldown_remaining > 0
 
     @property
     def speaking(self) -> bool:
@@ -331,7 +452,7 @@ class VadStateMachine:
 
     def threshold(self) -> float:
         cfg = self.config
-        if self._echo_suppressed:
+        if self.echo_suppressed:
             return max(cfg.echo_min_rms, self.noise_floor * cfg.echo_ratio)
         return max(cfg.min_speech_rms, self.noise_floor * cfg.speech_ratio)
 
@@ -349,6 +470,15 @@ class VadStateMachine:
         self._interim_sent_on_pause = False
         self._warmup_remaining = max(0, self.config.warmup_frames)
         self._dc_cooldown_remaining = 0
+        self._echo_cooldown_remaining = 0
+        self._hpf_prev_x = 0.0
+        self._hpf_prev_y = 0.0
+        self._steady_frames = 0
+        self._steady_lo_db = 0.0
+        self._steady_hi_db = 0.0
+        self._flat_frames = 0
+        self._flat_lo_db = 0.0
+        self._flat_hi_db = 0.0
 
     def set_muted(self, muted: bool) -> None:
         flag = bool(muted)
@@ -357,12 +487,59 @@ class VadStateMachine:
             self.reset()
 
     def set_echo_suppressed(self, suppressed: bool) -> None:
-        self._echo_suppressed = bool(suppressed)
+        flag = bool(suppressed)
+        if self._echo_suppressed and not flag:
+            # why: hold echo gating briefly after speaker output/chime ends so room reverb
+            # never triggers a false speech onset.
+            self._echo_cooldown_remaining = max(0, self.config.echo_cooldown_frames)
+        elif flag:
+            self._echo_cooldown_remaining = 0
+        self._echo_suppressed = flag
 
     def _update_noise_floor(self, level: float) -> None:
         cfg = self.config
         updated = (1.0 - cfg.noise_alpha) * self.noise_floor + cfg.noise_alpha * level
         self.noise_floor = max(cfg.noise_floor_min, min(cfg.noise_floor_max, updated))
+
+    def _update_steady_noise(self, level: float, active: bool) -> bool:
+        cfg = self.config
+        if not active:
+            # Silence neither breaks nor advances steady-noise tracking; hangover handles silence.
+            return False
+        db = _rms_to_db(level)
+        # why: stationary fan/pink noise that opens an utterance stays flat near peak_db (never
+        # dropping 10 dB below peak), so track a flat-envelope run independently of peak_db.
+        if cfg.flat_noise_escape_frames > 0:
+            flo = min(self._flat_lo_db, db) if self._flat_frames else db
+            fhi = max(self._flat_hi_db, db) if self._flat_frames else db
+            if self._flat_frames and (fhi - flo) <= cfg.flat_noise_steady_db:
+                self._flat_lo_db = flo
+                self._flat_hi_db = fhi
+                self._flat_frames += 1
+            else:
+                self._flat_lo_db = db
+                self._flat_hi_db = db
+                self._flat_frames = 1
+            if self._flat_frames >= cfg.flat_noise_escape_frames:
+                self._steady_hi_db = max(self._steady_hi_db, fhi) if self._steady_frames else fhi
+                return True
+        if cfg.noise_escape_frames <= 0:
+            return False
+        peak_db = _rms_to_db(self._peak_rms)
+        if db > peak_db - cfg.noise_escape_db:
+            self._steady_frames = 0
+            return False
+        lo = min(self._steady_lo_db, db) if self._steady_frames else db
+        hi = max(self._steady_hi_db, db) if self._steady_frames else db
+        if self._steady_frames and (hi - lo) <= cfg.noise_steady_db:
+            self._steady_lo_db = lo
+            self._steady_hi_db = hi
+            self._steady_frames += 1
+        else:
+            self._steady_lo_db = db
+            self._steady_hi_db = db
+            self._steady_frames = 1
+        return self._steady_frames >= cfg.noise_escape_frames
 
     def _finalize_utterance(self) -> tuple[bytes | None, float, int]:
         cfg = self.config
@@ -377,6 +554,12 @@ class VadStateMachine:
         self._frames_since_interim = 0
         self._last_interim_active_frames = 0
         self._interim_sent_on_pause = False
+        self._steady_frames = 0
+        self._steady_lo_db = 0.0
+        self._steady_hi_db = 0.0
+        self._flat_frames = 0
+        self._flat_lo_db = 0.0
+        self._flat_hi_db = 0.0
         return pcm, peak, speech_ms
 
     def _should_emit_interim(self) -> bool:
@@ -385,7 +568,7 @@ class VadStateMachine:
             return False
         if self._active_frames <= self._last_interim_active_frames:
             return False
-        if self._echo_suppressed and self._peak_rms < cfg.echo_min_rms:
+        if self.echo_suppressed and self._peak_rms < cfg.echo_min_rms:
             return False
         pause_hit = (
             cfg.interim_pause_frames > 0
@@ -398,6 +581,30 @@ class VadStateMachine:
         )
         return pause_hit or interval_hit
 
+    def _frame_features(self, frame: bytes) -> tuple[float, float, float]:
+        """Return (hpf_rms, raw_mean, zcr) for little-endian PCM16 audio."""
+        usable = len(frame) - (len(frame) % SAMPLE_WIDTH)
+        if usable <= 0:
+            return (0.0, 0.0, 0.0)
+        samples = array.array("h")
+        samples.frombytes(frame[:usable])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        count = len(samples)
+        if count == 0:
+            return (0.0, 0.0, 0.0)
+        mean = sum(samples) * (1.0 / 32768.0) / count
+        filtered, self._hpf_prev_x, self._hpf_prev_y = _highpass_samples(
+            samples, self._hpf_prev_x, self._hpf_prev_y
+        )
+        rms = math.sqrt(sum(v * v for v in filtered) / count)
+        if rms < 0.0:
+            rms = 0.0
+        elif rms > 1.0:
+            rms = 1.0
+        zcr = _zcr_of_floats(filtered)
+        return (rms, mean, zcr)
+
     def feed(self, frame: bytes) -> VadEvent:
         if self._muted:
             return VadEvent(
@@ -408,10 +615,14 @@ class VadStateMachine:
                 peak_rms=0.0,
                 speech_ms=0,
                 interim_pcm=None,
+                stream_pcm=None,
+                zcr=0.0,
             )
 
         cfg = self.config
-        ac_rms, mean = pcm_stats(frame)
+        if not self._echo_suppressed and self._echo_cooldown_remaining > 0:
+            self._echo_cooldown_remaining -= 1
+        ac_rms, mean, zcr = self._frame_features(frame)
         # why: reject hardware DC-rail pops and suspend-wake zero-crossing swings
         # so they neither trigger false speech onset nor poison the noise floor.
         dc_saturated = abs(mean) > DC_OFFSET_REJECT_THRESHOLD
@@ -429,6 +640,8 @@ class VadStateMachine:
                 peak_rms=0.0,
                 speech_ms=0,
                 interim_pcm=None,
+                stream_pcm=None,
+                zcr=0.0,
             )
 
         if dc_saturated:
@@ -441,10 +654,13 @@ class VadStateMachine:
             blanked = False
 
         level = 0.0 if blanked else ac_rms
-        active = level >= self.threshold()
+        speech_band = (not cfg.zcr_gate_enabled) or (cfg.zcr_min <= zcr <= cfg.zcr_max)
+        active = (level >= self.threshold()) and speech_band
         speech_started = False
         utterance_pcm: bytes | None = None
         interim_pcm: bytes | None = None
+        stream_pcm: bytes | None = None
+        speech_discarded = False
         emitted_peak = 0.0
         emitted_ms = 0
 
@@ -461,9 +677,11 @@ class VadStateMachine:
                     self._speaking = True
                     speech_started = True
                     self._utterance = [*self._pre_roll, *self._onset_buf]
+                    stream_pcm = b"".join(self._utterance)
                     self._active_frames = len(self._onset_buf)
                     self._frames_since_interim = len(self._onset_buf)
                     self._silence_frames = 0
+                    self._steady_frames = 0
                     self._peak_rms = self._onset_peak
                     self._last_interim_active_frames = 0
                     self._interim_sent_on_pause = False
@@ -472,6 +690,7 @@ class VadStateMachine:
                     self._onset_peak = 0.0
                     if len(self._utterance) >= cfg.max_utterance_frames:
                         utterance_pcm, emitted_peak, emitted_ms = self._finalize_utterance()
+                        speech_discarded = utterance_pcm is None
             else:
                 if self._onset_buf:
                     for prev in self._onset_buf:
@@ -479,10 +698,13 @@ class VadStateMachine:
                     self._onset_buf.clear()
                     self._onset_peak = 0.0
                 self._pre_roll.append(frame)
-                if not self._echo_suppressed:
+                # why: only adapt the ambient floor on speech-band frames so broadband hiss or 60 Hz hum
+                # rejected by the ZCR gate cannot inflate noise_floor and deafen the VAD.
+                if not self.echo_suppressed and speech_band:
                     self._update_noise_floor(level)
         else:
             self._utterance.append(frame)
+            stream_pcm = frame
             self._frames_since_interim += 1
             if level > self._peak_rms:
                 self._peak_rms = level
@@ -493,11 +715,21 @@ class VadStateMachine:
             else:
                 self._silence_frames += 1
 
+            escaped = self._update_steady_noise(level, active)
+            if escaped:
+                steady_hi_rms = 10.0 ** (self._steady_hi_db / 20.0)
+                self.noise_floor = max(
+                    self.noise_floor,
+                    min(cfg.noise_floor_max, steady_hi_rms),
+                )
+
             if (
                 self._silence_frames >= cfg.silence_frames
+                or escaped
                 or len(self._utterance) >= cfg.max_utterance_frames
             ):
                 utterance_pcm, emitted_peak, emitted_ms = self._finalize_utterance()
+                speech_discarded = utterance_pcm is None
             elif self._should_emit_interim():
                 interim_pcm = b"".join(self._utterance)
                 self._last_interim_active_frames = self._active_frames
@@ -513,6 +745,9 @@ class VadStateMachine:
             peak_rms=emitted_peak if utterance_pcm is not None or emitted_ms > 0 else self._peak_rms,
             speech_ms=emitted_ms if utterance_pcm is not None or emitted_ms > 0 else self._active_frames * cfg.frame_ms,
             interim_pcm=interim_pcm,
+            stream_pcm=stream_pcm,
+            zcr=zcr,
+            speech_discarded=speech_discarded,
         )
 
 
@@ -680,8 +915,13 @@ class StreamingActionExtractor:
 
 
 def is_likely_hallucination(text: str, peak_rms: float, speech_ms: int) -> bool:
-    """Return True for empty text or low-energy Whisper silence hallucinations."""
-    norm = _normalize_phrase(text)
+    """Return True for empty text, non-speech tags, or low-energy Whisper silence hallucinations."""
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    if _NON_SPEECH_TAG_RE.match(raw):
+        return True
+    norm = _normalize_phrase(raw)
     if not norm:
         return True
     is_known = (
@@ -690,6 +930,30 @@ def is_likely_hallucination(text: str, peak_rms: float, speech_ms: int) -> bool:
         or "amara org" in norm
     )
     if is_known and (peak_rms < 0.035 or speech_ms < 500):
+        return True
+    return False
+
+
+def is_non_command_noise(
+    text: str,
+    peak_rms: float,
+    speech_ms: int,
+    *,
+    noise_floor: float = 0.0,
+) -> bool:
+    """Return True for ambient tags, hallucinations, pure fillers, or low-SNR single-word murmurs."""
+    if is_likely_hallucination(text, peak_rms, speech_ms):
+        return True
+    norm = _normalize_phrase(text)
+    if norm in _STOP_COMMANDS or norm in _STANDALONE_SINGLE_COMMANDS:
+        return False
+    if norm in _FILLER_NOISE_PHRASES:
+        return True
+    words = norm.split()
+    if len(words) == 1 and words[0] not in _STANDALONE_SINGLE_COMMANDS:
+        if peak_rms < max(0.025, noise_floor * 3.2):
+            return True
+    if all(w in _FILLER_NOISE_PHRASES for w in words):
         return True
     return False
 
@@ -740,6 +1004,9 @@ class LiveMicStream:
         *,
         on_level: Callable[[float, bool], None] | None = None,
         on_speech_start: Callable[[], None] | None = None,
+        on_speech_audio: Callable[[bytes], None] | None = None,
+        on_speech_discarded: Callable[[], None] | None = None,
+        on_raw_frame: Callable[[bytes, bool], None] | None = None,
         on_interim: Callable[[bytes, float, int], None] | None = None,
         on_utterance: Callable[[bytes, float, int], None] | None = None,
         on_error: Callable[[str], None] | None = None,
@@ -748,6 +1015,9 @@ class LiveMicStream:
     ) -> None:
         self._on_level = on_level
         self._on_speech_start = on_speech_start
+        self._on_speech_audio = on_speech_audio
+        self._on_speech_discarded = on_speech_discarded
+        self._on_raw_frame = on_raw_frame
         self._on_interim = on_interim
         self._on_utterance = on_utterance
         self._on_error = on_error
@@ -764,6 +1034,11 @@ class LiveMicStream:
     def is_running(self) -> bool:
         with self._lock:
             return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
+
+    @property
+    def noise_floor(self) -> float:
+        with self._lock:
+            return self._vad.noise_floor
 
     def set_muted(self, muted: bool) -> None:
         with self._lock:
@@ -898,6 +1173,13 @@ class LiveMicStream:
                     del buf[:FRAME_BYTES]
                     with self._lock:
                         event = self._vad.feed(frame)
+                        gated = self._vad.muted or self._vad.echo_suppressed
+                    if self._on_raw_frame is not None:
+                        out_frame = (b"\x00" * len(frame)) if gated else frame
+                        try:
+                            self._on_raw_frame(out_frame, gated)
+                        except Exception:
+                            pass
                     if self._on_level is not None:
                         try:
                             self._on_level(event.level, event.speaking)
@@ -908,10 +1190,20 @@ class LiveMicStream:
                             self._on_speech_start()
                         except Exception:
                             pass
+                    if event.stream_pcm is not None and self._on_speech_audio is not None:
+                        try:
+                            self._on_speech_audio(event.stream_pcm)
+                        except Exception:
+                            pass
                     if event.interim_pcm is not None and self._on_interim is not None:
                         wav_bytes = pcm_to_wav_bytes(event.interim_pcm, SAMPLE_RATE)
                         try:
                             self._on_interim(wav_bytes, event.peak_rms, event.speech_ms)
+                        except Exception:
+                            pass
+                    if event.speech_discarded and self._on_speech_discarded is not None:
+                        try:
+                            self._on_speech_discarded()
                         except Exception:
                             pass
                     if event.utterance_pcm is not None and self._on_utterance is not None:

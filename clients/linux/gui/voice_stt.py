@@ -40,7 +40,8 @@ OPENAI_DEFAULT_BASE = "https://api.openai.com/v1"
 OPENAI_COMPAT_DEFAULT_BASE = "http://localhost:8000/v1"
 WHISPER_LOCAL_DEFAULT_BASE = "http://127.0.0.1:8178/v1"
 GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
-GEMINI_DEFAULT_STT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_DEFAULT_STT_MODEL = "gemini-transcribe-live-1"
+GEMINI_REST_FALLBACK_STT_MODEL = "gemini-transcribe-1"
 GEMINI_STT_PROMPT = (
     "Transcribe this audio verbatim. Return only the spoken words, "
     "or an empty string if there is no speech."
@@ -475,6 +476,8 @@ def _gemini_stt_prompt(language: str) -> str:
 
 
 def _gemini_generation_config(model: str) -> dict[str, object]:
+    if "transcribe" in model:
+        return {"temperature": 0.0, "maxOutputTokens": 512}
     m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model)
     major = int(m.group(1)) if m else 2
     minor = int(m.group(2)) if m and m.group(2) is not None else 0
@@ -785,6 +788,20 @@ def transcribe_wav_bytes(
             environ,
             require_tls=True,
         )
+        rest_model = model
+        if "transcribe-live" in model.lower():
+            try:
+                import gemini_live_stt  # noqa: PLC0415
+
+                return gemini_live_stt.transcribe_wav_bytes_live(
+                    wav_bytes,
+                    model=model,
+                    language=lang,
+                    env=environ,
+                    timeout=min(timeout, 20.0),
+                )
+            except SttError:
+                rest_model = GEMINI_REST_FALLBACK_STT_MODEL
         payload = {
             "contents": [
                 {
@@ -800,10 +817,10 @@ def transcribe_wav_bytes(
                     ],
                 }
             ],
-            "generationConfig": _gemini_generation_config(model),
+            "generationConfig": _gemini_generation_config(rest_model),
         }
         req = urllib.request.Request(
-            f"{base}/models/{model}:generateContent",
+            f"{base}/models/{rest_model}:generateContent",
             data=json.dumps(payload).encode("utf-8"),
             method="POST",
             headers={

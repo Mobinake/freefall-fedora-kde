@@ -234,7 +234,7 @@ class GeminiSttAndKeyVerifyTests(unittest.TestCase):
         self.server.close()
 
     def test_parse_stt_spec_and_key_requirement(self) -> None:
-        self.assertEqual(voice_stt.parse_stt_spec("gemini"), ("gemini", "gemini-3.5-flash-lite"))
+        self.assertEqual(voice_stt.parse_stt_spec("gemini"), ("gemini", "gemini-transcribe-live-1"))
         self.assertEqual(
             voice_stt.parse_stt_spec("gemini:gemini-3.5-flash-lite"),
             ("gemini", "gemini-3.5-flash-lite"),
@@ -243,6 +243,7 @@ class GeminiSttAndKeyVerifyTests(unittest.TestCase):
             voice_stt.parse_stt_spec("gemini:models/gemini-3.8-flash"),
             ("gemini", "gemini-3.8-flash"),
         )
+        self.assertEqual(voice_stt.stt_needs_key("gemini:gemini-transcribe-live-1"), "GEMINI_API_KEY")
         self.assertEqual(voice_stt.stt_needs_key("gemini:gemini-3.5-flash-lite"), "GEMINI_API_KEY")
         for bad in (
             "gemini:../foo",
@@ -273,6 +274,10 @@ class GeminiSttAndKeyVerifyTests(unittest.TestCase):
                 "maxOutputTokens": 256,
                 "thinkingConfig": {"thinkingLevel": "minimal"},
             },
+        )
+        self.assertEqual(
+            voice_stt._gemini_generation_config("gemini-transcribe-1"),
+            {"temperature": 0.0, "maxOutputTokens": 512},
         )
         self.assertEqual(
             voice_stt._gemini_generation_config("gemini-3.8-flash"),

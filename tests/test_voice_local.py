@@ -417,6 +417,31 @@ def test_gemini_transcription_names_the_language_in_its_prompt():
     assert make_stt("gemini:x", Config()).prompt == GeminiTranscription._PROMPT
 
 
+def test_gemini_transcription_routes_live_only_model_to_rest_model(monkeypatch):
+    import httpx
+    from freefall.audio import stt as stt_mod
+
+    seen = []
+
+    class _Resp:
+        status_code = 200
+        content = b""
+
+        def json(self):
+            return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "hola"}]}}]}
+
+    class _Client:
+        async def post(self, url, **_kw):
+            seen.append(url)
+            return _Resp()
+
+    monkeypatch.setattr(stt_mod, "client", lambda _url: _Client())
+    stt = stt_mod.GeminiTranscription("gemini-transcribe-live-1", "test-key", "https://example.test/v1beta", "es")
+    assert asyncio.run(stt.transcribe(b"\x00\x00" * 1600, 16000)) == "hola"
+    assert seen == ["https://example.test/v1beta/models/gemini-transcribe-1:generateContent"]
+    assert isinstance(httpx.Timeout(1.0), httpx.Timeout)
+
+
 # ------------------------------------------------------------------ doctor
 def test_doctor_says_whether_the_local_server_answers(offline, whisper):
     cfg = Config(stt="whisper-local", stt_language="es")
