@@ -1151,6 +1151,41 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
         finally:
             win.close()
 
+    def test_continuous_flush_does_not_leak_inflight_and_speech_start_extends_coalesce(self) -> None:
+        win = self._make_window()
+        try:
+            self.assertGreaterEqual(win._live_coalesce_timer.interval(), 1000)
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_gen = 1
+            win._live_phase = "listening"
+            mock_stream = MagicMock()
+            mock_stream.is_running = True
+            mock_stream.continuous = True
+            win._live_stt_stream = mock_stream  # type: ignore[assignment]
+
+            # Local utterance flush in continuous mode must not bump _live_stt_inflight.
+            win._on_live_speech_start()
+            seq = win._live_utterance_seq
+            win._on_live_utterance(b"RIFF", 0.08, 600)
+            mock_stream.flush_turn.assert_called_once_with(1, seq, 0.08, 600)
+            self.assertEqual(win._live_stt_inflight, 0)
+            self.assertEqual(win._live_phase, "listening")
+
+            # Resuming speech during active coalesce must stop idle timer and keep coalesce alive.
+            win._on_live_stt_result(1, "Quiero que abras Telegram", 0.05, 1100, utt_seq=2001)
+            self.assertTrue(win._live_coalesce_timer.isActive())
+            self.assertFalse(win._live_idle_timer.isActive())
+            win._live_idle_timer.start()
+            win._on_live_speech_start()
+            self.assertTrue(win._live_coalesce_timer.isActive())
+            self.assertFalse(win._live_idle_timer.isActive())
+            self.assertEqual(win._live_stt_inflight, 0)
+        finally:
+            win.close()
+
+
 
 if __name__ == "__main__":
     unittest.main()

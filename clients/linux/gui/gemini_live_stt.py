@@ -12,11 +12,13 @@ without cross-turn text concatenation. Never logs or leaks API keys.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import collections
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -337,6 +339,24 @@ def transcribe_wav_bytes_live(
 
 PROACTIVE_REFRESH_S = 510.0  # reconnect before Gemini's 10-minute session cap
 RECONNECT_BACKOFF_S = 0.5
+FLUSH_TIMEOUT_S = 2.5
+_CONT_ACTIVE_RMS_FLOOR = 0.008
+
+
+def _pcm16_rms(pcm: bytes) -> float:
+    """Return AC-coupled normalized RMS in [0.0, 1.0] for little-endian PCM16 bytes."""
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm[:usable])
+    count = len(samples)
+    if count == 0:
+        return 0.0
+    inv = 1.0 / 32768.0
+    mean = sum(samples) * inv / count
+    mean_sq = sum((s * inv - mean) ** 2 for s in samples) / count
+    return min(1.0, max(0.0, math.sqrt(mean_sq)))
 
 
 @dataclass(frozen=True)
@@ -547,13 +567,26 @@ class GeminiLiveSttStream:
         turn_peak = 0.0
         turn_ms = 0
         last_gen = 0
+        server_turn_open = False
+        flush_sent_at = 0.0
+        cont_chunks: collections.deque[tuple[float, int]] = collections.deque(maxlen=60)
         pending_turns: collections.deque[tuple[int, int, float, int]] = collections.deque()
 
+        def _continuous_metrics(final_text: str) -> tuple[float, int]:
+            peak = max((r for r, _ in cont_chunks), default=0.0)
+            active_ms = sum(ms for r, ms in cont_chunks if r >= _CONT_ACTIVE_RMS_FLOOR)
+            if active_ms == 0 and final_text:
+                active_ms = max(250, len(final_text.split()) * 250)
+            return peak, active_ms
+
         async def _close_ws() -> None:
-            nonlocal ws, recv_task, connected_at
+            nonlocal ws, recv_task, connected_at, server_turn_open, turn_waiting_end, flush_sent_at
             old_ws, ws = ws, None
             old_task, recv_task = recv_task, None
             connected_at = 0.0
+            server_turn_open = False
+            turn_waiting_end = False
+            flush_sent_at = 0.0
             if old_task is not None:
                 old_task.cancel()
                 await asyncio.gather(old_task, return_exceptions=True)
@@ -600,6 +633,7 @@ class GeminiLiveSttStream:
 
         async def _reader(active_ws) -> None:
             nonlocal ws, turn_interim, turn_waiting_end, turn_active, synth_seq, connected_at
+            nonlocal server_turn_open, flush_sent_at, turn_peak, turn_ms
             try:
                 while not self._stop_event.is_set():
                     raw = await active_ws.recv()
@@ -621,6 +655,8 @@ class GeminiLiveSttStream:
                     itx = sc.get("interimInputTranscription")
                     if isinstance(itx, dict) and itx.get("text"):
                         text = str(itx["text"]).strip()
+                        if text:
+                            server_turn_open = True
                         emit_g = turn_gen if turn_active else last_gen
                         emit_s = turn_seq if turn_active else synth_seq
                         if text and not self._is_cancelled(emit_s):
@@ -632,16 +668,24 @@ class GeminiLiveSttStream:
                                     pass
                     tx = sc.get("inputTranscription")
                     if isinstance(tx, dict) and tx.get("text"):
+                        server_turn_open = True
                         turn_final_parts.append(str(tx["text"]))
                     if sc.get("generationComplete") or sc.get("turnComplete"):
                         final_text = "".join(turn_final_parts).strip() or turn_interim.strip()
                         turn_final_parts.clear()
                         turn_interim = ""
+                        server_turn_open = False
                         turn_waiting_end = False
+                        flush_sent_at = 0.0
                         turn_active = False
                         if pending_turns:
                             g, s, p, m = pending_turns.popleft()
-                            _emit_final(g, s, final_text, p, m)
+                            if self._continuous and (p <= 0.0 or m <= 0):
+                                cp, cm = _continuous_metrics(final_text)
+                                p = max(p, cp)
+                                m = max(m, cm)
+                            if final_text or not self._continuous:
+                                _emit_final(g, s, final_text, p, m)
                         elif final_text:
                             if self._continuous and not turn_seq:
                                 emit_s = synth_seq
@@ -649,7 +693,16 @@ class GeminiLiveSttStream:
                             else:
                                 emit_s = turn_seq or synth_seq
                                 synth_seq += 1
-                            _emit_final(turn_gen or last_gen, emit_s, final_text, turn_peak, turn_ms)
+                            emit_p, emit_m = turn_peak, turn_ms
+                            if self._continuous and (emit_p <= 0.0 or emit_m <= 0):
+                                cp, cm = _continuous_metrics(final_text)
+                                emit_p = max(emit_p, cp)
+                                emit_m = max(emit_m, cm)
+                            _emit_final(turn_gen or last_gen, emit_s, final_text, emit_p, emit_m)
+                        if self._continuous and final_text:
+                            turn_peak = 0.0
+                            turn_ms = 0
+                            cont_chunks.clear()
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -658,6 +711,14 @@ class GeminiLiveSttStream:
                 if ws is active_ws:
                     ws = None
                     connected_at = 0.0
+                    server_turn_open = False
+                    turn_waiting_end = False
+                    flush_sent_at = 0.0
+                # why: close the socket explicitly on goAway/exit so stale connections do not leak.
+                try:
+                    await active_ws.close()
+                except Exception:
+                    pass
 
         # Pre-warm once at session start so first spoken syllable incurs zero handshake lag.
         try:
@@ -667,6 +728,20 @@ class GeminiLiveSttStream:
 
         try:
             while not self._stop_event.is_set():
+                # Guard against a hung flush if the server drops or ignores audioStreamEnd on silence.
+                if (
+                    self._continuous
+                    and turn_waiting_end
+                    and flush_sent_at > 0.0
+                    and (time.monotonic() - flush_sent_at) >= FLUSH_TIMEOUT_S
+                ):
+                    self._log("Gemini Live STT flush timed out; clearing stale pending turn")
+                    turn_waiting_end = False
+                    flush_sent_at = 0.0
+                    server_turn_open = False
+                    if pending_turns:
+                        pending_turns.popleft()
+
                 # Proactively refresh idle connection before Gemini's 10-minute session cap.
                 if (
                     self._continuous
@@ -684,7 +759,7 @@ class GeminiLiveSttStream:
                         self._log(f"Gemini Live STT refresh failed: {type(exc).__name__}: {exc}")
 
                 try:
-                    cmd = await asyncio.to_thread(self._queue.get, True, 0.25)
+                    cmd = await asyncio.to_thread(self._queue.get, True, 0.05 if turn_waiting_end else 0.25)
                 except queue.Empty:
                     continue
 
@@ -698,12 +773,15 @@ class GeminiLiveSttStream:
                     pending_turns.clear()
                     pending_turns.extend(kept)
                     raw_buf.clear()
+                    cont_chunks.clear()
                     if cmd.utt_seq == turn_seq or self._continuous:
                         turn_interim = ""
                         turn_final_parts.clear()
                         turn_pcm.clear()
                         turn_active = False
                         turn_waiting_end = False
+                        server_turn_open = False
+                        flush_sent_at = 0.0
                         await _close_ws()
                     continue
 
@@ -715,6 +793,9 @@ class GeminiLiveSttStream:
                         continue
                     payload_pcm = bytes(raw_buf)
                     raw_buf.clear()
+                    chunk_rms = _pcm16_rms(payload_pcm)
+                    chunk_ms = int(round((len(payload_pcm) / 2) * 1000.0 / SAMPLE_RATE))
+                    cont_chunks.append((chunk_rms, chunk_ms))
                     try:
                         active_ws = await _ensure_ws(respect_backoff=True)
                         if active_ws is not None:
@@ -732,12 +813,18 @@ class GeminiLiveSttStream:
                     if raw_buf and ws is not None:
                         leftover = bytes(raw_buf)
                         raw_buf.clear()
+                        chunk_rms = _pcm16_rms(leftover)
+                        chunk_ms = int(round((len(leftover) / 2) * 1000.0 / SAMPLE_RATE))
+                        cont_chunks.append((chunk_rms, chunk_ms))
                         try:
                             await self._send_pcm_chunked(ws, leftover)
                         except Exception:
                             await _close_ws()
-                    if ws is not None and not turn_waiting_end:
+                    # why: only send audioStreamEnd when the server actually opened a turn;
+                    # flushing after server VAD already finalized causes deadlocks/stale pending turns.
+                    if ws is not None and not turn_waiting_end and server_turn_open:
                         turn_waiting_end = True
+                        flush_sent_at = time.monotonic()
                         pending_turns.append((cmd.gen, cmd.utt_seq, cmd.peak_rms, cmd.speech_ms))
                         try:
                             await ws.send(
@@ -749,9 +836,26 @@ class GeminiLiveSttStream:
                                 pending_turns.pop()
                             await _close_ws()
                             turn_waiting_end = False
+                            flush_sent_at = 0.0
+                    elif not server_turn_open:
+                        turn_active = False
                     continue
 
                 if cmd.kind == "begin":
+                    if self._continuous:
+                        # why: continuous server VAD may already have transcribed leading words before
+                        # local VAD fires speech_start; never wipe partial/final buffers here.
+                        turn_gen = cmd.gen
+                        last_gen = cmd.gen
+                        turn_seq = cmd.utt_seq
+                        turn_active = True
+                        try:
+                            # why: explicit speech onset must reconnect immediately even right after cancel_turn;
+                            # backoff applies only to the continuous background `raw` frame stream.
+                            await _ensure_ws()
+                        except Exception as exc:
+                            self._log(f"Gemini Live STT reconnect failed: {type(exc).__name__}: {exc}")
+                        continue
                     if turn_waiting_end and pending_turns:
                         await asyncio.sleep(0.05)
                     turn_gen = cmd.gen
@@ -761,6 +865,7 @@ class GeminiLiveSttStream:
                     turn_ms = 0
                     turn_active = True
                     turn_waiting_end = False
+                    flush_sent_at = 0.0
                     turn_pcm.clear()
                     turn_final_parts.clear()
                     turn_interim = ""

@@ -1173,7 +1173,9 @@ class LiveMicStream:
                     del buf[:FRAME_BYTES]
                     with self._lock:
                         event = self._vad.feed(frame)
-                        gated = self._vad.muted or self._vad.echo_suppressed
+                        # why: zero continuous PCM during mute or TTS playback to prevent self-transcription,
+                        # but let audio pass once loud user barge-in actually breaks through echo_min_rms.
+                        gated = self._vad.muted or (self._vad.echo_suppressed and not event.speaking)
                     if self._on_raw_frame is not None:
                         out_frame = (b"\x00" * len(frame)) if gated else frame
                         try:

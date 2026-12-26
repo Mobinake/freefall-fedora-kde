@@ -982,5 +982,56 @@ class ResizeGripIconTests(unittest.TestCase):
         self.assertTrue(not icons.ui_icon("resize_grip", "#FFFFFF", 16).isNull() or not icons._HAS_QT_SVG)
 
 
+class RawFrameBargeInGatingTests(unittest.TestCase):
+    def test_raw_frame_gated_during_tts_but_passes_on_barge_in(self) -> None:
+        captured: list[tuple[bytes, bool]] = []
+        tts_echo = _make_tone_frame(6500)  # ~0.14 RMS (below echo_min_rms=0.22)
+        barge_in = _make_tone_frame(12000)  # ~0.26 RMS (breaks through echo_min_rms)
+        payload = tts_echo * 20 + barge_in * 6
+
+        class _FakeStdout:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._pos = 0
+
+            def read(self, n: int) -> bytes:
+                if self._pos >= len(self._data):
+                    return b""
+                chunk = self._data[self._pos : self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            def __init__(self, data: bytes) -> None:
+                self.stdout = _FakeStdout(data)
+                self.stderr = None
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        stream = live_voice.LiveMicStream(
+            vad_config=live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0),
+            on_raw_frame=lambda pcm, gated: captured.append((pcm, gated)),
+            capture_cmd=["fake-rec"],
+        )
+        stream.set_echo_suppressed(True)
+        with mock.patch("subprocess.Popen", return_value=_FakeProc(payload)):
+            stream._proc = None
+            stream._stop_event.clear()
+            stream._read_loop(_FakeProc(payload))  # type: ignore[arg-type]
+
+        echo_frames = captured[:20]
+        self.assertEqual(len(echo_frames), 20)
+        self.assertTrue(all(gated and pcm == b"\x00" * live_voice.FRAME_BYTES for pcm, gated in echo_frames))
+        barge_frames = captured[20:]
+        self.assertTrue(any(not gated and pcm == barge_in for pcm, gated in barge_frames))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -55,7 +55,7 @@ PTT_MIN_PEAK_RMS = 0.008
 PTT_MIN_DURATION_MS = 220
 SLOW_CONNECTION_MS = 4000
 LIVE_IDLE_TIMEOUT_MS = 60_000
-LIVE_COALESCE_MS = 750
+LIVE_COALESCE_MS = 1150
 TASK_TITLE_MAX_LEN = 44
 
 _SECRET_ENV_NAMES: tuple[str, ...] = (
@@ -4990,6 +4990,9 @@ class FreefallWindow(QWidget):
         self._action_extractor = live_voice.StreamingActionExtractor()
         self._speaker.stop()
         self._stop_live_idle_timer()
+        if self._live_coalesce_timer.isActive():
+            # why: resuming speech after a pause must extend coalescing before Gemini sends the first interim.
+            self._live_coalesce_timer.start()
         self._log.write("live", f"speech start (seq={self._live_utterance_seq})")
         stream = self._live_stt_stream
         if stream is not None and stream.is_running:
@@ -5115,14 +5118,25 @@ class FreefallWindow(QWidget):
 
         stream = self._live_stt_stream
         if stream is not None and stream.is_running:
+            if stream.continuous:
+                # why: continuous server VAD emits finals asynchronously (0, 1, or N per local
+                # utterance), so flush_turn is a non-blocking hint and must not bump _live_stt_inflight.
+                stream.flush_turn(self._live_gen, self._live_utterance_seq, peak_rms, speech_ms)
+                if (
+                    not self._live_turn_active
+                    and not self._live_tts_speaking
+                    and self._live_stt_inflight == 0
+                    and not self._live_coalesce_timer.isActive()
+                ):
+                    self._restore_live_idle_phase()
+                    self._sync_live_idle_timer(reset=True)
+                    self._refresh_live_bar()
+                return
             self._live_stt_inflight += 1
             if self._live_phase != "acting":
                 self._live_phase = "transcribing"
                 self._refresh_live_bar()
-            if stream.continuous:
-                stream.flush_turn(self._live_gen, self._live_utterance_seq, peak_rms, speech_ms)
-            else:
-                stream.end_turn(self._live_gen, self._live_utterance_seq, peak_rms, speech_ms)
+            stream.end_turn(self._live_gen, self._live_utterance_seq, peak_rms, speech_ms)
             return
 
         gen = self._live_gen
@@ -5241,6 +5255,7 @@ class FreefallWindow(QWidget):
             # from the start of continuation fragments after a pause.
             if is_current:
                 self._action_extractor.reset()
+            self._stop_live_idle_timer()
             self._live_coalesced_parts.append(cleaned)
             self._live_coalesced_peak = max(self._live_coalesced_peak, peak_rms)
             self._live_coalesced_ms += max(0, speech_ms)

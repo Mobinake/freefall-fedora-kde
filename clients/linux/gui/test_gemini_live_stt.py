@@ -246,6 +246,254 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
         audio_msgs = [m for m in sockets[0].sent if "realtimeInput" in m and "audio" in m["realtimeInput"]]
         self.assertGreaterEqual(len(audio_msgs), 1)
 
+    def test_continuous_begin_does_not_wipe_early_server_prefix(self) -> None:
+        sockets: list[_FakeWs] = []
+        done = threading.Event()
+        finals: list[tuple[int, int, str, float, int]] = []
+
+        async def fake_connect(_url, **_kwargs):
+            ws = _FakeWs([{"setupComplete": {}}])
+            sockets.append(ws)
+            return ws
+
+        stream = gemini_live_stt.GeminiLiveSttStream(
+            api_key="AIzaSyFakeKeyForUnitTest0123456789",
+            model="gemini-transcribe-live-1",
+            language="es",
+            continuous=True,
+            custom_vocabulary=["Telegram"],
+            on_final=lambda g, s, t, p, m: (finals.append((g, s, t, p, m)), done.set()),
+        )
+        with mock.patch("websockets.asyncio.client.connect", side_effect=fake_connect):
+            self.assertTrue(stream.start())
+            deadline = time.monotonic() + 2.0
+            while not sockets and time.monotonic() < deadline:
+                time.sleep(0.01)
+            sockets[0]._queue.put_nowait(
+                {"serverContent": {"inputTranscription": {"text": "Quiero "}}}
+            )
+            time.sleep(0.05)
+            # Delayed local VAD onset must not erase words already received from server VAD.
+            stream.begin_turn(1, 1)
+            time.sleep(0.05)
+            sockets[0]._queue.put_nowait(
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": "que abras Telegram."},
+                        "generationComplete": True,
+                    }
+                }
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+            stream.stop()
+
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0][2], "Quiero que abras Telegram.")
+
+    def test_continuous_flush_noop_when_server_already_finalized(self) -> None:
+        sockets: list[_FakeWs] = []
+        first_done = threading.Event()
+        second_done = threading.Event()
+        finals: list[tuple[int, int, str]] = []
+
+        async def fake_connect(_url, **_kwargs):
+            ws = _FakeWs([{"setupComplete": {}}])
+            sockets.append(ws)
+            return ws
+
+        def on_final(g: int, s: int, t: str, _p: float, _m: int) -> None:
+            finals.append((g, s, t))
+            if len(finals) == 1:
+                first_done.set()
+            elif len(finals) == 2:
+                second_done.set()
+
+        stream = gemini_live_stt.GeminiLiveSttStream(
+            api_key="AIzaSyFakeKeyForUnitTest0123456789",
+            model="gemini-transcribe-live-1",
+            language="es",
+            continuous=True,
+            custom_vocabulary=["Telegram"],
+            on_final=on_final,
+        )
+        with mock.patch("websockets.asyncio.client.connect", side_effect=fake_connect):
+            self.assertTrue(stream.start())
+            deadline = time.monotonic() + 2.0
+            while not sockets and time.monotonic() < deadline:
+                time.sleep(0.01)
+            sockets[0]._queue.put_nowait(
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": "Abre Telegram"},
+                        "turnComplete": True,
+                    }
+                }
+            )
+            self.assertTrue(first_done.wait(timeout=3.0))
+            stream.flush_turn(1, 1, 0.08, 700)
+            time.sleep(0.08)
+            end_msgs = [
+                m for m in sockets[0].sent if "realtimeInput" in m and m["realtimeInput"].get("audioStreamEnd")
+            ]
+            self.assertEqual(end_msgs, [])
+
+            sockets[0]._queue.put_nowait(
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": "Abre Brave"},
+                        "turnComplete": True,
+                    }
+                }
+            )
+            self.assertTrue(second_done.wait(timeout=3.0))
+            stream.stop()
+
+        self.assertEqual([t for _, _, t in finals], ["Abre Telegram", "Abre Brave"])
+
+    def test_continuous_flush_sends_stream_end_when_server_turn_open_and_times_out_safely(self) -> None:
+        sockets: list[_FakeWs] = []
+        done = threading.Event()
+        finals: list[str] = []
+        logs: list[str] = []
+
+        async def fake_connect(_url, **_kwargs):
+            ws = _FakeWs([{"setupComplete": {}}])
+            sockets.append(ws)
+            return ws
+
+        stream = gemini_live_stt.GeminiLiveSttStream(
+            api_key="AIzaSyFakeKeyForUnitTest0123456789",
+            model="gemini-transcribe-live-1",
+            language="es",
+            continuous=True,
+            custom_vocabulary=["Telegram"],
+            on_final=lambda _g, _s, t, _p, _m: (finals.append(t), done.set()),
+            on_log=logs.append,
+        )
+        with (
+            mock.patch.object(gemini_live_stt, "FLUSH_TIMEOUT_S", 0.05),
+            mock.patch("websockets.asyncio.client.connect", side_effect=fake_connect),
+        ):
+            self.assertTrue(stream.start())
+            deadline = time.monotonic() + 2.0
+            while not sockets and time.monotonic() < deadline:
+                time.sleep(0.01)
+            sockets[0]._queue.put_nowait(
+                {"serverContent": {"interimInputTranscription": {"text": "Abre"}}}
+            )
+            time.sleep(0.05)
+            stream.flush_turn(1, 1, 0.08, 400)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if any("timed out" in line for line in logs):
+                    break
+                time.sleep(0.02)
+            end_msgs = [
+                m for m in sockets[0].sent if "realtimeInput" in m and m["realtimeInput"].get("audioStreamEnd")
+            ]
+            self.assertEqual(len(end_msgs), 1)
+            self.assertTrue(any("timed out" in line for line in logs))
+
+            # Subsequent turn must still deliver cleanly after flush timeout clears stale state.
+            sockets[0]._queue.put_nowait(
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": "Abre Brave"},
+                        "generationComplete": True,
+                    }
+                }
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+            stream.stop()
+
+        self.assertEqual(finals, ["Abre Brave"])
+
+    def test_continuous_emits_nonzero_rms_and_ms_from_raw_pcm(self) -> None:
+        import math
+        import struct
+
+        sockets: list[_FakeWs] = []
+        done = threading.Event()
+        finals: list[tuple[str, float, int]] = []
+
+        async def fake_connect(_url, **_kwargs):
+            ws = _FakeWs([{"setupComplete": {}}])
+            orig_send = ws.send
+            replied = False
+
+            async def send_and_reply(raw: str) -> None:
+                nonlocal replied
+                await orig_send(raw)
+                msg = json.loads(raw)
+                if not replied and "realtimeInput" in msg and "audio" in msg["realtimeInput"]:
+                    replied = True
+                    ws._queue.put_nowait(
+                        {
+                            "serverContent": {
+                                "inputTranscription": {"text": "Telegram"},
+                                "generationComplete": True,
+                            }
+                        }
+                    )
+
+            ws.send = send_and_reply  # type: ignore[method-assign]
+            sockets.append(ws)
+            return ws
+
+        pcm = b"".join(
+            struct.pack("<h", int(4000 * math.sin(2.0 * math.pi * 440.0 * i / 16000.0)))
+            for i in range(1920)
+        )
+        stream = gemini_live_stt.GeminiLiveSttStream(
+            api_key="AIzaSyFakeKeyForUnitTest0123456789",
+            model="gemini-transcribe-live-1",
+            language="es",
+            continuous=True,
+            custom_vocabulary=["Telegram"],
+            on_final=lambda _g, _s, t, p, m: (finals.append((t, p, m)), done.set()),
+        )
+        with mock.patch("websockets.asyncio.client.connect", side_effect=fake_connect):
+            self.assertTrue(stream.start())
+            stream.push_continuous_pcm(1, pcm)
+            self.assertTrue(done.wait(timeout=3.0))
+            stream.stop()
+
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0][0], "Telegram")
+        self.assertGreater(finals[0][1], 0.03)
+        self.assertGreaterEqual(finals[0][2], 100)
+
+    def test_log_redacts_api_key_and_go_away_closes_socket(self) -> None:
+        secret = "AIzaSyGoAwaySecretKey998877665544"
+        sockets: list[_FakeWs] = []
+        logs: list[str] = []
+
+        async def fake_connect(_url, **_kwargs):
+            ws = _FakeWs([{"setupComplete": {}}, {"goAway": {"timeLeft": "5s"}}])
+            sockets.append(ws)
+            return ws
+
+        stream = gemini_live_stt.GeminiLiveSttStream(
+            api_key=secret,
+            model="gemini-transcribe-live-1",
+            language="es",
+            continuous=True,
+            custom_vocabulary=["Telegram"],
+            on_log=logs.append,
+        )
+        stream._log(f"leaky error token={secret}")
+        with mock.patch("websockets.asyncio.client.connect", side_effect=fake_connect):
+            self.assertTrue(stream.start())
+            deadline = time.monotonic() + 2.0
+            while (not sockets or not sockets[0].closed) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            stream.stop()
+
+        self.assertEqual(len(sockets), 1)
+        self.assertTrue(sockets[0].closed)
+        self.assertTrue(any("[REDACTED]" in line for line in logs))
+        self.assertFalse(any(secret in line for line in logs))
+
 
 if __name__ == "__main__":
     unittest.main()
