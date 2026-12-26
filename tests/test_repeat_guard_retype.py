@@ -395,3 +395,86 @@ def test_click_with_small_same_window_churn_stops_even_faster():
     result = asyncio.run(brain.run("open the chat"))
     assert result.status == "stuck" and result.turns == 3 and _clicks(backend) == 2
     assert "You wrote exactly the same actions" in provider.calls[2]["messages"][1].content
+
+
+def test_turn_meaningful_move_mixed_verbs_ring_eviction_and_unpopulated_meta():
+    brain, _, _, _ = _live('done "ok"\n')
+    base = Frame(
+        b"\xff\xd8b",
+        1280,
+        831,
+        brain.clock.now(),
+        display=DISPLAY,
+        meta={"windows": 1, "meta_received": True},
+    )
+    brain.ring.push(base)
+    brain._turn_base_frame = base
+    brain._turn_start_seq = base.seq
+    changes0 = brain.ring.changes
+
+    # 1. Mixed click + scroll turn keeps >=2% same-window move (not discarded as click churn).
+    brain.ring.push(
+        Frame(
+            b"\xff\xd8m",
+            1280,
+            831,
+            brain.clock.now(),
+            display=DISPLAY,
+            meta={"windows": 1, "meta_received": True, "changed_rect": [600, 400, 200, 200]},
+        )
+    )
+    brain._turn_action_verbs = ["click", "scroll"]
+    assert brain._turn_meaningful_move(changes0) is True
+    brain._turn_action_verbs = ["click"]
+    assert brain._turn_meaningful_move(changes0) is False
+
+    # 2. Unpopulated metadata (meta_received=False or absent when base had meta_received=True)
+    # ignores windows mismatch and still filters <2% small changes.
+    brain._turn_start_seq = brain.ring.seq
+    changes0 = brain.ring.changes
+    brain.ring.push(
+        Frame(
+            b"\xff\xd8u1",
+            1280,
+            831,
+            brain.clock.now(),
+            display=DISPLAY,
+            meta={"meta_received": False, "changed_rect": [0, 0, 100, 100]},
+        )
+    )
+    assert brain._turn_meaningful_move(changes0) is False
+
+    brain._turn_start_seq = brain.ring.seq
+    changes0 = brain.ring.changes
+    brain.ring.push(
+        Frame(
+            b"\xff\xd8u2",
+            1280,
+            831,
+            brain.clock.now(),
+            display=DISPLAY,
+            meta={"changed_rect": [0, 0, 100, 100]},
+        )
+    )
+    assert brain._turn_meaningful_move(changes0) is False
+
+    # 3. Ring eviction returns True conservatively when post-start frames were dropped.
+    small_ring = type(brain.ring)(size=2)
+    f1 = Frame(b"\xff\xd81", 1280, 831, brain.clock.now(), display=DISPLAY, meta={"windows": 1})
+    small_ring.push(f1)
+    brain.ring = small_ring
+    brain._turn_base_frame = f1
+    brain._turn_start_seq = f1.seq
+    changes0 = small_ring.changes
+    for i in range(3):
+        small_ring.push(
+            Frame(
+                b"\xff\xd8e" + bytes([i]),
+                1280,
+                831,
+                brain.clock.now(),
+                display=DISPLAY,
+                meta={"windows": 1, "changed_rect": [0, 0, 20, 20]},
+            )
+        )
+    assert brain._turn_meaningful_move(changes0) is True

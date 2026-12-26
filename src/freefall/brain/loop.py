@@ -37,9 +37,10 @@ from ..commands import (
     Rejected,
     command_element,
     coordinate_space,
+    element_describe,
     element_name,
     element_names,
-    element_describe,
+    element_role,
     element_text,
     parse_line,
     quote,
@@ -266,6 +267,19 @@ def _same_action_line(a: str, b: str, jitter_px: int = CLICK_JITTER_PX) -> bool:
 
 def _actions_match(acts_a: list[str], acts_b: list[str]) -> bool:
     return len(acts_a) == len(acts_b) and all(_same_action_line(a, b) for a, b in zip(acts_a, acts_b))
+
+
+def _element_identity(cmd: Command) -> tuple[str | None, str, str, int | None, int | None] | None:
+    """Identity signature for an `el_press` command across element table updates."""
+    if cmd.verb != "el_press":
+        return None
+    el = cmd.args.get("element")
+    if not isinstance(el, dict):
+        return None
+    cx = el["x"] + el["w"] // 2 if isinstance(el.get("x"), int) and isinstance(el.get("w"), int) else None
+    cy = el["y"] + el["h"] // 2 if isinstance(el.get("y"), int) and isinstance(el.get("h"), int) else None
+    table_id = cmd.args.get("table")
+    return (table_id if isinstance(table_id, str) else None, element_role(el), element_name(el), cx, cy)
 
 
 def _norm_open_target(text: str) -> str:
@@ -1207,6 +1221,8 @@ class Brain:
         self._turn_steer_epoch: int = 0
         self._last_click_cmd: Command | None = None
         self._steered_avoid_action: str | None = None
+        self._steered_avoid_element: tuple[str | None, str, str, int | None, int | None] | None = None
+        self._steer_skipped_turn: bool = False
         self._turn_start_seq: int | None = None
         self._turn_base_frame: Frame | None = None
         self._effective_max_turns: int = self.cfg.max_turns
@@ -1252,6 +1268,25 @@ class Brain:
             and self._app_check() is None
         )
 
+    def _matches_steered_avoid(self, cmd: Command) -> bool:
+        avoid = self._steered_avoid_action
+        if avoid is None or not _same_action_line(cmd.as_written, avoid):
+            return False
+        if cmd.verb != "el_press" or self._steered_avoid_element is None:
+            return True
+        cur = _element_identity(cmd)
+        if cur is None:
+            return False
+        avoid_table, avoid_role, avoid_name, ax, ay = self._steered_avoid_element
+        cur_table, cur_role, cur_name, cx, cy = cur
+        if avoid_table is not None and cur_table is not None and avoid_table == cur_table:
+            return True
+        if (cur_role, cur_name) != (avoid_role, avoid_name):
+            return False
+        if None not in (ax, ay, cx, cy):
+            return abs(cx - ax) <= CLICK_JITTER_PX and abs(cy - ay) <= CLICK_JITTER_PX
+        return bool(cur_role or cur_name)
+
     def steer(self, text: str) -> str:
         """Accept a live user steering update mid-task without cancelling.
         Returns a short title (<= 64 chars) suitable for UI display."""
@@ -1278,6 +1313,7 @@ class Brain:
         )
         if avoid is not None:
             self._steered_avoid_action = avoid.as_written
+            self._steered_avoid_element = _element_identity(avoid)
         self._repeat_streak = 0
         self._moved_repeat_streak = 0
         self._still_streak = 0
@@ -2533,7 +2569,7 @@ class Brain:
             not self._releasing
             and cmd.verb in CLICK_REPEAT_VERBS
             and self._steered_avoid_action is not None
-            and _same_action_line(cmd.as_written, self._steered_avoid_action)
+            and self._matches_steered_avoid(cmd)
         ):
             self._not_run(cmd)
             if assessment is not None:
@@ -2541,6 +2577,10 @@ class Brain:
             await self.gate.finalize(cmd, Verdict("deny", "steered away from repeated click"))
             timing.dispatched_t = self.clock.now()
             timing.extra.update(verdict="deny", steer_skipped=True)
+            # why: track separately from _refused_turn so a pivot click in the same reply can still run,
+            # while a trailing `done` without pivoting cannot finish the task.
+            self._steer_skipped_turn = True
+            self._done_summary = None
             self._note_element(cmd, "skipped: user steered away from this click")
             self.feedback.append(
                 f"{cmd.as_written} was skipped because the user just steered you away from it. "
@@ -2666,6 +2706,19 @@ class Brain:
         elif cmd.verb == "inspect":
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
+            if not self._releasing and self._steer_skipped_turn:
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", "earlier click was steered away"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra.update(verdict="deny", steer_skipped=True)
+                self._done_summary = None
+                self.confirmed.append(f"{cmd.as_written} (skipped: earlier click was steered away)")
+                self.print(f"  SKIPPED {cmd.raw}: earlier click was steered away")
+                self._log("steer_skipped", line=cmd.raw, turn=self._turn_no)
+                self._finish_timing(timing)
+                return
             self._done_summary = cmd.args["text"] or "done"
 
         if assessment is None:
@@ -2858,14 +2911,17 @@ class Brain:
             self._last_dispatch_client_t = res.posted_client_t
             if cmd.verb in CLICK_REPEAT_VERBS:
                 self._last_click_cmd = cmd
+            else:
+                # why: clear stale click fallback after non-click mutating actions (scroll/type/open).
+                self._last_click_cmd = None
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
-                if self._steered_avoid_action is not None and not _same_action_line(
-                    cmd.as_written, self._steered_avoid_action
-                ):
+                if self._steered_avoid_action is not None and not self._matches_steered_avoid(cmd):
                     self._steered_avoid_action = None
+                    self._steered_avoid_element = None
+                    self._steer_skipped_turn = False
         if cmd.verb in MUTATING or cmd.verb in draw.ALL_DRAW_VERBS:  # for the done check's table proof
             table_proof.record_for(self).note(self._turn_no, cmd, verdict, res.error, self.table, self.task)
         if res.error is None:
@@ -3186,12 +3242,11 @@ class Brain:
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         self._in_turn = True
+        self._turn_steer_epoch = self._steer_epoch
         try:
             return await self._run_turn(turn)
         finally:
             self._in_turn = False
-            if self._steer_epoch == self._turn_steer_epoch and self._turn_commands > 0:
-                self._steered_avoid_action = None
 
     async def _run_turn(self, turn: int) -> tuple[int, bool]:
         """Execute a single planner turn."""
@@ -3235,7 +3290,6 @@ class Brain:
             )
         steer_updates = list(self._steer_updates)
         consumed_steers = len(steer_updates)
-        self._turn_steer_epoch = self._steer_epoch
         # Clear before the model call so any steer arriving mid-turn wakes waits immediately,
         # unless an overlapped early_done check in _run() is racing on _steer_event.
         if self._hold is None and consumed_steers == len(self._steer_updates):
@@ -4460,27 +4514,37 @@ class Brain:
             return True
         seq0 = self._turn_start_seq
         base = self._turn_base_frame
-        recent = [f for f in self.ring.latest(1 << 16) if f.changed and (seq0 is None or f.seq > seq0)]
+        all_frames = self.ring.latest(1 << 16)
+        if seq0 is not None and all_frames and all_frames[0].seq > seq0 + 1:
+            # why: ring evicted frames pushed after turn start, so small-change filtering cannot be proved.
+            return True
+        recent = [f for f in all_frames if f.changed and (seq0 is None or f.seq > seq0)]
         if not recent:
             return True
-        is_click_turn = any(v in CLICK_REPEAT_VERBS for v in self._turn_action_verbs)
+        is_click_turn = bool(self._turn_action_verbs) and all(v in CLICK_REPEAT_VERBS for v in self._turn_action_verbs)
         for f in recent:
-            if base is not None and (
-                f.meta.get("windows") != base.meta.get("windows") or (f.width, f.height) != (base.width, base.height)
-            ):
+            if base is not None and (f.width, f.height) != (base.width, base.height):
+                return True
+            meta_ok = (
+                base is not None
+                and f.meta.get("meta_received") is not False
+                and base.meta.get("meta_received") is not False
+                and not (base.meta.get("meta_received") is True and not f.meta.get("meta_received"))
+            )
+            if meta_ok and f.meta.get("windows") != base.meta.get("windows"):
                 return True
             rect = f.meta.get("changed_rect")
             if rect is None:
                 return True
             if not (isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, (int, float)) for v in rect)):
                 continue
-            if self._small_change(f, base):
+            if self._small_change(f, base if meta_ok else None):
                 continue
             if self._already_changing(f, record=False):
                 continue
             if (
                 is_click_turn
-                and base is not None
+                and meta_ok
                 and f.meta.get("windows") == base.meta.get("windows")
                 and (f.width, f.height) == (base.width, base.height)
                 and rect[2] * rect[3] < CLICK_SAME_WINDOW_MIN_AREA * max(1, f.width * f.height)
@@ -5042,7 +5106,7 @@ class Brain:
                 self._early_wait = None
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
-            self._inspected = self._showed = self._refused_turn = False
+            self._inspected = self._showed = self._refused_turn = self._steer_skipped_turn = False
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()

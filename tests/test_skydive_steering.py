@@ -683,3 +683,211 @@ def test_build_context_elevates_latest_steer_update_first():
     assert "newest priority steer" in ctx
     assert earlier_marker in ctx
     assert ctx.index(latest_marker) < ctx.index("newest priority steer") < ctx.index(earlier_marker)
+
+
+def test_steer_skipped_plus_done_in_same_reply_does_not_finish(monkeypatch):
+    # 1. Base Brain: steer_skipped + done on turn 2 must NOT return status="done"
+    brain, _, backend, _ = make(
+        ["click 300 155\n", 'click 300 155\ndone "entered chat"\n', 'click 500 400\ndone "pivoted"\n'],
+        dry_run=False,
+        max_turns=4,
+    )
+    brain.cfg.early_done_threshold = None
+    sent_lines: list[str] = []
+    orig_exec = brain.executor.execute
+
+    async def record_exec(cmd, frame):
+        sent_lines.append(cmd.as_written)
+        res = await orig_exec(cmd, frame)
+        if cmd.as_written == "click 500 400":
+            brain.ring.push(Frame(b"pivoted", 800, 600, brain.clock.now(), changed=True))
+        return res
+
+    brain.executor.execute = record_exec
+    orig_settle = brain._settle
+
+    async def settle_and_steer():
+        if brain._turn_no == 1:
+            brain.steer("not that chat, click 500 400")
+        return await orig_settle()
+
+    brain._settle = settle_and_steer
+    result = asyncio.run(brain.run("open the chat"))
+    assert result.status == "done"
+    assert result.summary == "pivoted"
+    assert result.turns == 3
+    assert sent_lines == ["click 300 155", "click 500 400", 'done "pivoted"']
+
+    # 2. SessionBrain._dispatch clears _done_summary when steer_skipped is set
+    brain_host.as_brain_host(monkeypatch, "linux")
+
+    async def run_session_brain():
+        s = _session(["open"])
+        s.ring.push(Frame(b"test800", 800, 600, 1))
+        sb = s.brain(model=FakeProvider(script='done "ok"\n'))
+        sb.task = "open the chat"
+        sb._steered_avoid_action = "click 300 155"
+        sb._done_summary = "stale done"
+        frame = s.ring.newest()
+        t_click = ActionTiming(2, 1, "click 300 155")
+        t_done = ActionTiming(2, 2, 'done "entered chat"')
+        try:
+            await sb._dispatch(parse_line("click 300 155"), t_click, frame)
+            assert t_click.extra.get("steer_skipped") is True
+            assert sb._done_summary is None
+            await sb._dispatch(parse_line('done "entered chat"'), t_done, frame)
+            assert t_done.extra.get("steer_skipped") is True
+            assert sb._done_summary is None
+        finally:
+            await s.close()
+
+    asyncio.run(run_session_brain())
+
+
+def test_steer_avoid_survives_skipped_only_and_wait_only_turns():
+    # Turn 1 clicks 300 155; steer arrives; Turn 2 is wait-only; Turn 3 is skipped-only click 300 155;
+    # Turn 4 retries click 302 157 (MUST still be skipped!) then pivots to click 500 400.
+    brain, _, _, _ = make(
+        [
+            "click 300 155\n",
+            "wait 10\n",
+            "click 300 155\n",
+            "click 302 157\nclick 500 400\n",
+            'done "ok"\n',
+        ],
+        dry_run=False,
+        max_turns=6,
+    )
+    brain.cfg.early_done_threshold = None
+    sent_lines: list[str] = []
+    orig_exec = brain.executor.execute
+
+    async def record_exec(cmd, frame):
+        sent_lines.append(cmd.as_written)
+        return await orig_exec(cmd, frame)
+
+    brain.executor.execute = record_exec
+    seen_epochs: list[tuple[int, int]] = []
+    orig_settle = brain._settle
+
+    async def settle_and_steer():
+        if brain._turn_no == 1:
+            brain.steer("wrong chat, click 500 400")
+        return await orig_settle()
+
+    brain._settle = settle_and_steer
+    orig_run_turn = brain._run_turn
+
+    async def spy_run_turn(turn):
+        seen_epochs.append((brain._steer_epoch, brain._turn_steer_epoch))
+        return await orig_run_turn(turn)
+
+    brain._run_turn = spy_run_turn
+    result = asyncio.run(brain.run("open the chat"))
+    assert result.status == "done"
+    assert sent_lines == ["click 300 155", "wait 10", "click 500 400", 'done "ok"']
+    assert all(a == b for a, b in seen_epochs)
+    assert brain._steered_avoid_action is None
+
+
+def test_steer_does_not_block_click_after_non_click_mutating_action():
+    brain, _, _, _ = make(
+        [
+            "click 300 155\n",
+            "scroll 500 500 0 200\n",
+            "click 300 155\n",
+            'done "ok"\n',
+        ],
+        dry_run=False,
+        max_turns=5,
+    )
+    brain.cfg.early_done_threshold = None
+    sent_lines: list[str] = []
+    orig_exec = brain.executor.execute
+
+    async def record_exec(cmd, frame):
+        sent_lines.append(cmd.as_written)
+        return await orig_exec(cmd, frame)
+
+    brain.executor.execute = record_exec
+    orig_settle = brain._settle
+
+    async def settle_and_steer():
+        if brain._turn_no == 2:
+            brain.steer("now click the top item at 300 155")
+        return await orig_settle()
+
+    brain._settle = settle_and_steer
+    result = asyncio.run(brain.run("scroll then click top item"))
+    assert result.status == "done"
+    assert sent_lines == [
+        "click 300 155",
+        "scroll 500 500 0 200",
+        "click 300 155",
+        'done "ok"',
+    ]
+
+
+def test_steer_avoid_el_press_handles_reused_element_ids():
+    from freefall.elements import ElementTable
+    from freefall.act.executor import ExecResult
+
+    brain, _, _, _ = make(['done "ok"\n'], dry_run=False)
+    brain.task = "pick a contact"
+    sent_els: list[tuple[str | None, int]] = []
+
+    async def fake_exec(cmd, frame):
+        sent_els.append((cmd.args.get("table"), cmd.args.get("el")))
+        return ExecResult(cmd)
+
+    brain.executor.execute = fake_exec
+    frame = brain.ring.newest()
+    t1 = ElementTable(
+        table="t1",
+        frame_seq=1,
+        width=800,
+        height=600,
+        elements={5: {"role": "button", "title": "Alice", "x": 280, "y": 140, "w": 40, "h": 30}},
+    )
+    t2_same = ElementTable(
+        table="t2",
+        frame_seq=2,
+        width=800,
+        height=600,
+        elements={5: {"role": "button", "title": "Alice", "x": 282, "y": 141, "w": 40, "h": 30}},
+    )
+    t2_diff = ElementTable(
+        table="t2",
+        frame_seq=2,
+        width=800,
+        height=600,
+        elements={5: {"role": "button", "title": "Bob", "x": 280, "y": 140, "w": 40, "h": 30}},
+    )
+
+    async def run():
+        cmd_t1_alice = parse_line("press #5", elements=t1)
+        cmd_t2_alice = parse_line("press #5", elements=t2_same)
+        cmd_t2_bob = parse_line("press #5", elements=t2_diff)
+
+        await brain._dispatch(cmd_t1_alice, ActionTiming(1, 1, "press #5"), frame)
+        brain.steer("not Alice")
+        assert brain._steered_avoid_action == "press #5"
+
+        # Same table t1 #5 -> blocked
+        tim1 = ActionTiming(2, 1, "press #5")
+        await brain._dispatch(cmd_t1_alice, tim1, frame)
+        assert tim1.extra.get("steer_skipped") is True
+
+        # New table t2 #5 still Alice near same center -> blocked
+        tim2 = ActionTiming(2, 2, "press #5")
+        await brain._dispatch(cmd_t2_alice, tim2, frame)
+        assert tim2.extra.get("steer_skipped") is True
+
+        # New table t2 #5 now Bob -> allowed and clears avoid state
+        tim3 = ActionTiming(2, 3, "press #5")
+        await brain._dispatch(cmd_t2_bob, tim3, frame)
+        assert tim3.extra.get("steer_skipped") is None
+        assert brain._steered_avoid_action is None
+        assert sent_els == [("t1", 5), ("t2", 5)]
+
+    asyncio.run(run())

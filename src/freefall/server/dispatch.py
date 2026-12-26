@@ -961,10 +961,13 @@ class SessionBrain(Brain):
             self._done_summary = None
             self.killswitch.trigger("command failed or denied")
             return
-        if timing.extra.get("repeat_skipped") or timing.extra.get("skipped") or timing.extra.get("steer_skipped"):
-            # The repeat guard skipped it, a live steer blocked a repeated click,
-            # or a stop landed while it was gated and it was never sent: the
-            # stop, steer, or interrupt already in force decides what happens next.
+        if timing.extra.get("steer_skipped"):
+            self._done_summary = None
+            return
+        if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):
+            # The repeat guard skipped it, or a stop landed while it was gated
+            # and it was never sent: the stop or interrupt already in force
+            # decides what happens next.
             return
         error = timing.extra.get("error")
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
