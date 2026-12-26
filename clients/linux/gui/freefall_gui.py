@@ -55,7 +55,8 @@ PTT_MIN_PEAK_RMS = 0.008
 PTT_MIN_DURATION_MS = 220
 SLOW_CONNECTION_MS = 4000
 LIVE_IDLE_TIMEOUT_MS = 60_000
-LIVE_COALESCE_MS = 1150
+LIVE_COALESCE_FAST_MS = 220
+LIVE_COALESCE_CONTINUE_MS = 900
 TASK_TITLE_MAX_LEN = 44
 
 _SECRET_ENV_NAMES: tuple[str, ...] = (
@@ -965,13 +966,17 @@ class VoiceWaveformWidget(QWidget):
         return self._level
 
     def set_level(self, level: float) -> None:
+        prev = self._level
         clamped = max(0.0, min(1.0, float(level)))
         if clamped >= self._level:
             self._level = clamped
         else:
             # Smooth exponential decay so bars feel organic between frames.
-            self._level = max(clamped, self._level * 0.72)
-        self.update()
+            # why: snap near-zero decay to 0.0 so silent 33 Hz frames stop triggering repaints.
+            decayed = max(clamped, self._level * 0.72)
+            self._level = 0.0 if decayed < 0.005 else decayed
+        if self._level != prev:
+            self.update()
 
     def set_phase(self, phase: float) -> None:
         self._phase = phase
@@ -2462,7 +2467,7 @@ class FreefallWindow(QWidget):
         self._live_coalesced_ms = 0
         self._live_coalesce_timer = QTimer(self)
         self._live_coalesce_timer.setSingleShot(True)
-        self._live_coalesce_timer.setInterval(LIVE_COALESCE_MS)
+        self._live_coalesce_timer.setInterval(LIVE_COALESCE_FAST_MS)
         self._live_coalesce_timer.timeout.connect(self._flush_coalesced_voice)
         self._live_mic = live_voice.LiveMicStream(
             on_level=lambda level, speaking: self._live_level_sig.emit(level, speaking),
@@ -4870,6 +4875,11 @@ class FreefallWindow(QWidget):
         if stream is not None:
             stream.stop()
 
+    def _coalesce_delay_ms(self, text: str) -> int:
+        if self._live_speech_active or live_voice.looks_like_incomplete_clause(text):
+            return LIVE_COALESCE_CONTINUE_MS
+        return LIVE_COALESCE_FAST_MS
+
     def _clear_coalesced_voice(self) -> None:
         self._live_coalesce_timer.stop()
         self._live_coalesced_parts.clear()
@@ -4972,9 +4982,13 @@ class FreefallWindow(QWidget):
         if not self._live_active or self._live_muted:
             return
         pct = max(0, min(100, int(round(level * 480.0))))
-        self.live_level_bar.setValue(pct)
-        if hasattr(self, "pill_waveform"):
-            self.pill_waveform.set_level(min(1.0, max(0.0, level * 4.8)))
+        if self.live_level_bar.value() != pct:
+            self.live_level_bar.setValue(pct)
+        norm_level = min(1.0, max(0.0, level * 4.8))
+        if hasattr(self, "pill_waveform") and (
+            _speaking or norm_level >= 0.01 or self.pill_waveform.current_level() != 0.0
+        ):
+            self.pill_waveform.set_level(norm_level)
 
     def _on_live_speech_start(self) -> None:
         if not self._live_active or self._live_muted:
@@ -4992,7 +5006,7 @@ class FreefallWindow(QWidget):
         self._stop_live_idle_timer()
         if self._live_coalesce_timer.isActive():
             # why: resuming speech after a pause must extend coalescing before Gemini sends the first interim.
-            self._live_coalesce_timer.start()
+            self._live_coalesce_timer.start(LIVE_COALESCE_CONTINUE_MS)
         self._log.write("live", f"speech start (seq={self._live_utterance_seq})")
         stream = self._live_stt_stream
         if stream is not None and stream.is_running:
@@ -5096,7 +5110,9 @@ class FreefallWindow(QWidget):
         # Show interim words for immediate feedback only; dispatch the complete utterance at end of speech
         # so multi-clause requests (e.g. "open Telegram and enter the first chat") are never split into steer.
         if self._live_coalesce_timer.isActive():
-            self._live_coalesce_timer.start()
+            self._live_coalesce_timer.start(
+                max(self._live_coalesce_timer.interval(), self._coalesce_delay_ms(cleaned))
+            )
         self._live_last_transcript = f"Hearing: {cleaned}"
         self._refresh_live_bar()
 
@@ -5259,8 +5275,9 @@ class FreefallWindow(QWidget):
             self._live_coalesced_parts.append(cleaned)
             self._live_coalesced_peak = max(self._live_coalesced_peak, peak_rms)
             self._live_coalesced_ms += max(0, speech_ms)
-            self._live_coalesce_timer.start()
-            self._live_last_transcript = f"Hearing: {' '.join(self._live_coalesced_parts)}"
+            combined = " ".join(self._live_coalesced_parts)
+            self._live_coalesce_timer.start(self._coalesce_delay_ms(combined))
+            self._live_last_transcript = f"Hearing: {combined}"
             self._refresh_live_bar()
             return
 

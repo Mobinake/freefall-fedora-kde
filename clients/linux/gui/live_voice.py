@@ -242,6 +242,27 @@ _DANGLING_TAIL_WORDS = frozenset(
     }
 )
 
+_INCOMPLETE_CLAUSE_TAIL_WORDS = _DANGLING_TAIL_WORDS | frozenset(
+    {
+        "o",
+        "or",
+        "pero",
+        "but",
+        "porque",
+        "because",
+        "si",
+        "if",
+        "cuando",
+        "when",
+        "mientras",
+        "while",
+        "hasta",
+        "until",
+        "aunque",
+        "although",
+    }
+)
+
 
 def _normalize_phrase(text: str) -> str:
     """Lowercase, strip combining accents and punctuation, and collapse whitespace."""
@@ -368,7 +389,7 @@ class VadConfig:
     noise_floor_max: float = 0.08
     pre_roll_frames: int = 10
     onset_frames: int = 3
-    silence_frames: int = 38
+    silence_frames: int = 22
     min_speech_frames: int = 7
     max_utterance_frames: int = 833
     interim_min_speech_frames: int = 15
@@ -912,6 +933,19 @@ class StreamingActionExtractor:
         self._record_clause(cleaned)
         self._last_tail_norm = ""
         return cleaned
+
+
+def looks_like_incomplete_clause(text: str) -> bool:
+    """Return True if text clearly trails mid-clause and is likely to continue after a brief pause."""
+    words = _normalize_words(text)
+    if not words:
+        return False
+    stripped = (text or "").strip()
+    if stripped.endswith((",", ";", ":", "...", "…", "—", "-")):
+        return True
+    if not stripped.endswith((".", "?", "!")) and words[-1] in _INCOMPLETE_CLAUSE_TAIL_WORDS:
+        return True
+    return words[-1] in _SEQUENTIAL_CONNECTORS
 
 
 def is_likely_hallucination(text: str, peak_rms: float, speech_ms: int) -> bool:

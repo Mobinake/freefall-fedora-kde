@@ -98,7 +98,7 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertAlmostEqual(cfg.min_speech_rms, 0.012, places=4)
         self.assertEqual(cfg.onset_frames, 3)
         self.assertEqual(cfg.min_speech_frames, 7)
-        self.assertEqual(cfg.silence_frames, 38)
+        self.assertEqual(cfg.silence_frames, 22)
         self.assertEqual(cfg.warmup_frames, 14)
         self.assertEqual(cfg.dc_cooldown_frames, 4)
         self.assertEqual(cfg.echo_cooldown_frames, 12)
@@ -138,7 +138,7 @@ class VadStateMachineTests(unittest.TestCase):
             self.assertIsNone(ev.interim_pcm)
             self.assertEqual(len(ev.stream_pcm or b""), live_voice.FRAME_BYTES)
 
-        for _ in range(37):
+        for _ in range(21):
             ev = vad.feed(silence)
             self.assertTrue(ev.speaking)
             self.assertIsNone(ev.utterance_pcm)
@@ -147,7 +147,7 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertFalse(ev.speaking)
         self.assertIsNotNone(ev.utterance_pcm)
         assert ev.utterance_pcm is not None
-        self.assertEqual(len(ev.utterance_pcm), 60 * live_voice.FRAME_BYTES)
+        self.assertEqual(len(ev.utterance_pcm), 44 * live_voice.FRAME_BYTES)
         self.assertEqual(ev.speech_ms, 12 * live_voice.FRAME_MS)
         self.assertGreater(ev.peak_rms, 0.045)
         self.assertEqual(ev.utterance_pcm[: live_voice.FRAME_BYTES], silence)
@@ -200,7 +200,7 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertEqual(len(ev.interim_pcm), (5 + 16 + 9 + 4 + 6) * live_voice.FRAME_BYTES)
 
         final_ev = None
-        for _ in range(42):
+        for _ in range(26):
             ev = vad.feed(silence)
             if ev.utterance_pcm is not None:
                 final_ev = ev
@@ -208,9 +208,9 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertIsNotNone(final_ev)
         assert final_ev is not None and final_ev.utterance_pcm is not None
         self.assertIsNone(final_ev.interim_pcm)
-        self.assertEqual(len(final_ev.utterance_pcm), (5 + 16 + 9 + 4 + 38) * live_voice.FRAME_BYTES)
+        self.assertEqual(len(final_ev.utterance_pcm), (5 + 16 + 9 + 4 + 22) * live_voice.FRAME_BYTES)
 
-    def test_mid_phrase_900ms_pause_stays_in_single_utterance_and_1140ms_finalizes(self) -> None:
+    def test_mid_phrase_540ms_pause_stays_in_single_utterance_and_660ms_finalizes(self) -> None:
         vad = live_voice.VadStateMachine(live_voice.VadConfig(warmup_frames=0, dc_cooldown_frames=0))
         silence = _make_tone_frame(110)
         speech = _make_tone_frame(2800)
@@ -222,8 +222,8 @@ class VadStateMachineTests(unittest.TestCase):
             self.assertIsNone(ev.utterance_pcm)
         self.assertTrue(vad.speaking)
 
-        # 900ms pause (30 * 30ms) must NOT split the utterance (H2).
-        for _ in range(30):
+        # 540ms pause (18 * 30ms < 660ms) must NOT split the utterance.
+        for _ in range(18):
             ev = vad.feed(silence)
             self.assertTrue(ev.speaking)
             self.assertIsNone(ev.utterance_pcm)
@@ -233,7 +233,7 @@ class VadStateMachineTests(unittest.TestCase):
             self.assertTrue(ev.speaking)
             self.assertIsNone(ev.utterance_pcm)
 
-        for _ in range(37):
+        for _ in range(21):
             ev = vad.feed(silence)
             self.assertTrue(ev.speaking)
             self.assertIsNone(ev.utterance_pcm)
@@ -244,7 +244,7 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertEqual(final_ev.speech_ms, 20 * live_voice.FRAME_MS)
         self.assertEqual(
             len(final_ev.utterance_pcm),
-            (5 + 10 + 30 + 10 + 38) * live_voice.FRAME_BYTES,
+            (5 + 10 + 18 + 10 + 22) * live_voice.FRAME_BYTES,
         )
 
     def test_interim_snapshot_on_continuous_speech_interval(self) -> None:
@@ -671,6 +671,48 @@ class TextFilterTests(unittest.TestCase):
             "open firefox",
         ):
             self.assertFalse(live_voice.is_voice_stop_command(phrase), f"expected non-stop for {phrase!r}")
+
+    def test_looks_like_incomplete_clause(self) -> None:
+        incomplete_cases = (
+            "Abrí Telegram y",
+            "Open Brave and",
+            "Entrá al chat luego",
+            "Search for then",
+            "Quiero ir a",
+            "Click on the",
+            "Abrí el chat porque",
+            "Wait until",
+            "Abrí Telegram,",
+            "Abrí Telegram;",
+            "Busca:",
+            "Espera...",
+            "Open Brave…",
+            "Abrir —",
+            "Abrir-",
+            "y.",
+            "and.",
+            "Abrí Telegram y.",
+            "Open Brave then.",
+        )
+        for phrase in incomplete_cases:
+            self.assertTrue(live_voice.looks_like_incomplete_clause(phrase), f"expected incomplete for {phrase!r}")
+
+        complete_or_empty_cases = (
+            "",
+            "   \t\n ",
+            "...",
+            "…",
+            ",",
+            "—",
+            "Abrí Telegram.",
+            "Open Brave.",
+            "¿Abriste Telegram?",
+            "Open the first chat!",
+            "Wait until.",
+            "Abrí el chat porque.",
+        )
+        for phrase in complete_or_empty_cases:
+            self.assertFalse(live_voice.looks_like_incomplete_clause(phrase), f"expected complete/false for {phrase!r}")
 
 
 class DiscoveryAndLiveMicTests(unittest.TestCase):

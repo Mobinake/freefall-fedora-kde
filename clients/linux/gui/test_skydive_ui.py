@@ -1152,9 +1152,13 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             win.close()
 
     def test_continuous_flush_does_not_leak_inflight_and_speech_start_extends_coalesce(self) -> None:
+        import freefall_gui  # noqa: PLC0415
+
         win = self._make_window()
         try:
-            self.assertGreaterEqual(win._live_coalesce_timer.interval(), 1000)
+            self.assertEqual(freefall_gui.LIVE_COALESCE_FAST_MS, 220)
+            self.assertEqual(freefall_gui.LIVE_COALESCE_CONTINUE_MS, 900)
+            self.assertEqual(win._live_coalesce_timer.interval(), freefall_gui.LIVE_COALESCE_FAST_MS)
             win._speaker.stop = MagicMock()  # type: ignore[method-assign]
             win._live_active = True
             win._live_backend_ready = True
@@ -1173,15 +1177,115 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             self.assertEqual(win._live_stt_inflight, 0)
             self.assertEqual(win._live_phase, "listening")
 
-            # Resuming speech during active coalesce must stop idle timer and keep coalesce alive.
+            # Resuming speech during active coalesce must stop idle timer and extend coalesce to 900 ms.
             win._on_live_stt_result(1, "Quiero que abras Telegram", 0.05, 1100, utt_seq=2001)
             self.assertTrue(win._live_coalesce_timer.isActive())
+            self.assertEqual(win._live_coalesce_timer.interval(), freefall_gui.LIVE_COALESCE_FAST_MS)
             self.assertFalse(win._live_idle_timer.isActive())
             win._live_idle_timer.start()
             win._on_live_speech_start()
             self.assertTrue(win._live_coalesce_timer.isActive())
+            self.assertEqual(win._live_coalesce_timer.interval(), freefall_gui.LIVE_COALESCE_CONTINUE_MS)
             self.assertFalse(win._live_idle_timer.isActive())
             self.assertEqual(win._live_stt_inflight, 0)
+        finally:
+            win.close()
+
+    def test_adaptive_coalescing_delays_and_interim_preservation(self) -> None:
+        import freefall_gui  # noqa: PLC0415
+
+        win = self._make_window()
+        try:
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_gen = 1
+            mock_stream = MagicMock()
+            mock_stream.is_running = True
+            mock_stream.continuous = True
+            win._live_stt_stream = mock_stream  # type: ignore[assignment]
+
+            # Complete final while not speaking uses fast 220 ms delay.
+            win._live_speech_active = False
+            self.assertEqual(win._coalesce_delay_ms("Abrí Telegram."), freefall_gui.LIVE_COALESCE_FAST_MS)
+            win._on_live_stt_result(1, "Abrí Telegram.", 0.05, 700, utt_seq=3001)
+            self.assertEqual(win._live_coalesce_timer.interval(), freefall_gui.LIVE_COALESCE_FAST_MS)
+            win._clear_coalesced_voice()
+
+            # Active speech forces 900 ms delay even for complete text.
+            win._live_speech_active = True
+            self.assertEqual(win._coalesce_delay_ms("Abrí Telegram."), freefall_gui.LIVE_COALESCE_CONTINUE_MS)
+            win._live_speech_active = False
+
+            # Dangling ES/EN connectors and trailing comma use 900 ms delay.
+            for fragment in ("Abrí Telegram y", "Open Brave and", "Abrí Telegram,", "y.", "and."):
+                win._clear_coalesced_voice()
+                win._on_live_stt_result(1, fragment, 0.05, 700, utt_seq=3002)
+                self.assertEqual(
+                    win._live_coalesce_timer.interval(),
+                    freefall_gui.LIVE_COALESCE_CONTINUE_MS,
+                    f"expected 900ms coalesce for {fragment!r}",
+                )
+
+            # Interim result must never shrink an active 900 ms continuation interval down to 220 ms.
+            win._on_live_interim_result(1, 3003, "entrá al primer chat", 0.05, 500)
+            self.assertTrue(win._live_coalesce_timer.isActive())
+            self.assertEqual(win._live_coalesce_timer.interval(), freefall_gui.LIVE_COALESCE_CONTINUE_MS)
+        finally:
+            win.close()
+
+    def test_silent_repaint_throttling_in_on_live_level_and_waveform(self) -> None:
+        import freefall_gui  # noqa: PLC0415
+
+        win = self._make_window()
+        try:
+            win._live_active = True
+            win._live_muted = False
+
+            with (
+                patch.object(win.live_level_bar, "setValue", wraps=win.live_level_bar.setValue) as spy_bar,
+                patch.object(win.pill_waveform, "set_level", wraps=win.pill_waveform.set_level) as spy_wave,
+            ):
+                # Loud speech updates both bar and waveform.
+                win._on_live_level(0.18, True)
+                self.assertEqual(spy_bar.call_count, 1)
+                self.assertEqual(spy_wave.call_count, 1)
+
+                # Identical non-silent level skips redundant live_level_bar.setValue.
+                win._on_live_level(0.18, True)
+                self.assertEqual(spy_bar.call_count, 1)
+                self.assertEqual(spy_wave.call_count, 2)
+
+                # Silent frames decay waveform to 0.0, then skip redundant silent updates.
+                spy_bar.reset_mock()
+                spy_wave.reset_mock()
+                for _ in range(40):
+                    win._on_live_level(0.0, False)
+                self.assertEqual(win.live_level_bar.value(), 0)
+                self.assertEqual(win.pill_waveform.current_level(), 0.0)
+                self.assertEqual(spy_bar.call_count, 1)
+                calls_before = spy_wave.call_count
+                self.assertGreater(calls_before, 0)
+                self.assertLess(calls_before, 40)
+
+                win._on_live_level(0.0, False)
+                win._on_live_level(0.0, False)
+                self.assertEqual(spy_bar.call_count, 1)
+                self.assertEqual(spy_wave.call_count, calls_before)
+
+            # Direct VoiceWaveformWidget.set_level only calls update() when _level changes.
+            widget = freefall_gui.VoiceWaveformWidget()
+            with patch.object(widget, "update") as spy_update:
+                widget.set_level(0.5)
+                self.assertEqual(spy_update.call_count, 1)
+                widget.set_level(0.5)
+                self.assertEqual(spy_update.call_count, 1)
+                for _ in range(40):
+                    widget.set_level(0.0)
+                self.assertEqual(widget.current_level(), 0.0)
+                updates_after_decay = spy_update.call_count
+                widget.set_level(0.0)
+                self.assertEqual(spy_update.call_count, updates_after_decay)
         finally:
             win.close()
 
