@@ -1732,6 +1732,33 @@ class SettingsDialog(QDialog):
         self.decider_box.setCurrentText(str(cfg.get("decider", config_store.DEFAULT_DECIDER)))
         models_body.addWidget(dec_lbl)
         models_body.addWidget(self.decider_box)
+
+        safety_divider = QFrame()
+        safety_divider.setFixedHeight(1)
+        safety_divider.setStyleSheet("background-color: rgba(255, 255, 255, 18); border: none;")
+        models_body.addWidget(safety_divider)
+
+        self.confirm_actions_cb = QCheckBox("Ask before executing commands or closing programs")
+        raw_confirm = cfg.get("confirmations", config_store.DEFAULT_CONFIRMATIONS)
+        raw_confirm_close = cfg.get("confirm_close", config_store.DEFAULT_CONFIRM_CLOSE)
+        confirm_val = (
+            raw_confirm if isinstance(raw_confirm, bool) else config_store.DEFAULT_CONFIRMATIONS
+        )
+        confirm_close_val = (
+            raw_confirm_close
+            if isinstance(raw_confirm_close, bool)
+            else config_store.DEFAULT_CONFIRM_CLOSE
+        )
+        self.confirm_actions_cb.setChecked(bool(confirm_val) or bool(confirm_close_val))
+        confirm_hint = QLabel(
+            "Active (default): prompts before risky commands and closing programs (e.g. Alt+F4). "
+            "Inactive: executes them without prompting (passwords and payments still prompt)."
+        )
+        confirm_hint.setObjectName("muted")
+        confirm_hint.setWordWrap(True)
+        models_body.addWidget(self.confirm_actions_cb)
+        models_body.addWidget(confirm_hint)
+
         self._sections_layout.addWidget(self.models_section)
 
         # Section 2: Voice (STT & TTS) (collapsed by default for compact layout)
@@ -1987,6 +2014,7 @@ class SettingsDialog(QDialog):
 
         self.provider_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.decider_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
+        self.confirm_actions_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
         self.stt_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.stt_lang_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
         self.tts_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
@@ -2024,7 +2052,8 @@ class SettingsDialog(QDialog):
     def _refresh_section_summaries(self) -> None:
         prov = config_store.short_model_name(self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER)
         dec = config_store.short_model_name(self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER)
-        self.models_section.set_summary(f"{prov} · {dec}")
+        confirm_state = "Ask On" if self.confirm_actions_cb.isChecked() else "Ask Off"
+        self.models_section.set_summary(f"{prov} · {dec} · {confirm_state}")
 
         stt = config_store.short_model_name(self.stt_box.currentText().strip() or "off")
         lang = str(self.stt_lang_box.currentData() or "").strip() or "auto"
@@ -2281,6 +2310,7 @@ class SettingsDialog(QDialog):
     def _on_save(self) -> None:
         provider = self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER
         decider = self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER
+        confirm_active = bool(self.confirm_actions_cb.isChecked())
         stt = self.stt_box.currentText().strip() or "off"
         stt_language = str(self.stt_lang_box.currentData() or "").strip()
         tts = self.tts_box.currentText().strip() or config_store.DEFAULT_TTS
@@ -2306,6 +2336,8 @@ class SettingsDialog(QDialog):
                 provider,
                 decider,
                 max_width,
+                confirmations=confirm_active,
+                confirm_close=confirm_active,
                 stt=stt,
                 stt_language=stt_language,
                 tts=tts,
@@ -2326,6 +2358,8 @@ class SettingsDialog(QDialog):
         self._saved_config = {
             "provider": provider,
             "decider": decider,
+            "confirmations": confirm_active,
+            "confirm_close": confirm_active,
             "max_width": max_width,
             "stt": stt,
             "stt_language": stt_language,
@@ -2415,6 +2449,7 @@ class FreefallWindow(QWidget):
         self._turn_said = False
         self._last_run_request: tuple[str, str] | None = None  # ("task", prompt) | ("live", "")
         self._resetting_brain = False
+        self._brain_reset_purpose = "retry"
 
         # Doctor state
         self._doctor_raw_lines: list[str] = []
@@ -2592,6 +2627,8 @@ class FreefallWindow(QWidget):
             return {
                 "provider": config_store.DEFAULT_PROVIDER,
                 "decider": config_store.DEFAULT_DECIDER,
+                "confirmations": config_store.DEFAULT_CONFIRMATIONS,
+                "confirm_close": config_store.DEFAULT_CONFIRM_CLOSE,
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
@@ -2614,6 +2651,14 @@ class FreefallWindow(QWidget):
 
     def _active_decider(self) -> str:
         return str(self._cfg.get("decider", config_store.DEFAULT_DECIDER))
+
+    def _active_confirmations(self) -> bool:
+        val = self._cfg.get("confirmations", config_store.DEFAULT_CONFIRMATIONS)
+        return val if isinstance(val, bool) else config_store.DEFAULT_CONFIRMATIONS
+
+    def _active_confirm_close(self) -> bool:
+        val = self._cfg.get("confirm_close", config_store.DEFAULT_CONFIRM_CLOSE)
+        return val if isinstance(val, bool) else config_store.DEFAULT_CONFIRM_CLOSE
 
     def _active_stt(self) -> str:
         return str(self._cfg.get("stt", config_store.DEFAULT_STT)).strip() or "off"
@@ -4652,6 +4697,13 @@ class FreefallWindow(QWidget):
     def start_live_mode(self) -> None:
         if self._live_active:
             return
+        if self._resetting_brain:
+            self._show_answer(
+                "Resetting the background brain for updated settings. Please wait a moment before starting Live mode.",
+                title="Resetting brain",
+                is_error=False,
+            )
+            return
         if self._running:
             self._show_answer(
                 "Stop the current run before starting Live mode.",
@@ -4733,6 +4785,8 @@ class FreefallWindow(QWidget):
         child_env = config_store.build_child_env(
             provider=self._active_provider(),
             decider=self._active_decider(),
+            confirmations=self._active_confirmations(),
+            confirm_close=self._active_confirm_close(),
             stt=stt_spec,
             stt_language=self._active_stt_language(),
         )
@@ -5648,6 +5702,7 @@ class FreefallWindow(QWidget):
 
     # ---- Settings ----
     def open_settings(self, *, focus_key: bool = False, focus_key_env: str | None = None) -> None:
+        prev_confirm = (self._active_confirmations(), self._active_confirm_close())
         dlg = SettingsDialog(
             self._cfg,
             focus_key=focus_key,
@@ -5658,6 +5713,7 @@ class FreefallWindow(QWidget):
             saved = dlg.saved_config()
             if saved is not None:
                 self._cfg.update(saved)
+                new_confirm = (self._active_confirmations(), self._active_confirm_close())
                 tts_spec = str(self._cfg.get("tts", config_store.DEFAULT_TTS)).strip() or config_store.DEFAULT_TTS
                 tts_enabled = bool(self._cfg.get("tts_enabled", config_store.DEFAULT_TTS_ENABLED))
                 tts_rate = config_store.clamp_tts_rate(self._cfg.get("tts_rate", config_store.DEFAULT_TTS_RATE))
@@ -5679,12 +5735,30 @@ class FreefallWindow(QWidget):
                 self._log.write(
                     "settings",
                     f"Updated config (provider={saved.get('provider')}, stt={saved.get('stt')}, "
+                    f"confirmations={new_confirm[0]}, confirm_close={new_confirm[1]}, "
                     f"tts={tts_spec}, tts_enabled={tts_enabled}, tts_rate={tts_rate})",
                 )
                 self._refresh_key_banner()
                 self._refresh_live_bar()
                 self._refresh_status_display()
                 self._refit()
+                if new_confirm != prev_confirm:
+                    if self._running or self._live_active:
+                        self._show_answer(
+                            "Confirmation mode updated in settings. The active session keeps the "
+                            "previous confirmation mode until it is stopped and restarted.",
+                            title="Confirmation mode updated",
+                            is_error=False,
+                        )
+                    elif self._resetting_brain:
+                        self._show_answer(
+                            "Confirmation mode updated in settings. A brain reset is already in "
+                            "progress; wait briefly before starting a new run.",
+                            title="Brain reset in progress",
+                            is_error=False,
+                        )
+                    elif _is_tcp_port_open("127.0.0.1", 8765):
+                        self._start_brain_reset(_find_freefall_backend(), purpose="settings")
 
     # ---- Process Execution & Stale-Brain Recovery ----
     def _on_stop_clicked(self) -> None:
@@ -5708,6 +5782,14 @@ class FreefallWindow(QWidget):
         if self._live_active:
             self.prompt_input.clear()
             self._dispatch_live_task(text, source="typed")
+            return
+
+        if self._resetting_brain:
+            self._show_answer(
+                "Resetting the background brain for updated settings. Please wait a moment and try again.",
+                title="Resetting brain",
+                is_error=False,
+            )
             return
 
         if self._running or self._voice_transcribing:
@@ -5762,6 +5844,8 @@ class FreefallWindow(QWidget):
         child_env = config_store.build_child_env(
             provider=self._active_provider(),
             decider=self._active_decider(),
+            confirmations=self._active_confirmations(),
+            confirm_close=self._active_confirm_close(),
             stt=self._active_stt(),
             stt_language=self._active_stt_language(),
             pii_redaction=self._active_pii_redaction(),
@@ -5802,6 +5886,13 @@ class FreefallWindow(QWidget):
                 is_error=False,
             )
             return
+        if self._resetting_brain:
+            self._show_answer(
+                "Resetting the background brain. Please wait a moment before running Check System.",
+                title="Resetting brain",
+                is_error=False,
+            )
+            return
         if self._running:
             self._show_answer(
                 "Wait for the current run to finish (or stop it) before running Check System.",
@@ -5828,6 +5919,8 @@ class FreefallWindow(QWidget):
         child_env = config_store.build_child_env(
             provider=self._active_provider(),
             decider=self._active_decider(),
+            confirmations=self._active_confirmations(),
+            confirm_close=self._active_confirm_close(),
             stt=self._active_stt(),
             stt_language=self._active_stt_language(),
             pii_redaction=self._active_pii_redaction(),
@@ -5985,26 +6078,59 @@ class FreefallWindow(QWidget):
             except RuntimeError:
                 pass
 
-    def _on_reset_brain_and_retry(self) -> None:
-        if self._resetting_brain or self._running:
-            return
+    def _start_brain_reset(
+        self,
+        backend: tuple[str, list[str], bool] | None,
+        *,
+        purpose: str = "retry",
+    ) -> bool:
+        if self._resetting_brain or self._running or self._live_active:
+            return False
         self._resetting_brain = True
+        self._brain_reset_purpose = purpose
         self.retry_brain_btn.setEnabled(False)
-        self.retry_brain_btn.setText("Resetting brain...")
-        self._set_state("connecting", "Resetting stale brain...")
-        backend = _find_freefall_backend()
-        self._log.write("recovery", "Starting safe stale-brain reset")
+        if purpose == "retry":
+            self.retry_brain_btn.setText("Resetting brain...")
+            self._set_state("connecting", "Resetting stale brain...")
+            self._log.write("recovery", "Starting safe stale-brain reset")
+        else:
+            self._set_state("connecting", "Resetting brain...")
+            self._log.write("settings", "Starting background stale-brain reset for confirmation change")
 
         def _worker() -> None:
             ok, msg = _reset_stale_brain(backend)
-            self._stale_brain_done_sig.emit(ok, msg)
+            try:
+                self._stale_brain_done_sig.emit(ok, msg)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=_worker, name="freefall-reset-brain", daemon=True).start()
+        return True
+
+    def _on_reset_brain_and_retry(self) -> None:
+        self._start_brain_reset(_find_freefall_backend(), purpose="retry")
 
     def _on_stale_brain_reset_done(self, ok: bool, msg: str) -> None:
+        purpose = self._brain_reset_purpose
         self._resetting_brain = False
+        self._brain_reset_purpose = "retry"
         self.retry_brain_btn.setText("Reset brain & Retry")
         self.retry_brain_btn.setEnabled(True)
+        if purpose == "settings":
+            self._log.write("settings", f"Confirmation change brain reset ok={ok}: {msg}")
+            if not ok:
+                self._set_state("idle", "External brain running")
+                self._show_answer(
+                    "Confirmation mode updated in settings, but an external brain is still "
+                    "running on 127.0.0.1:8765. Restart the external brain so the new "
+                    "confirmation setting takes effect.",
+                    title="Restart brain to apply",
+                    is_error=False,
+                )
+            else:
+                self._set_state("idle", "Confirmation mode updated")
+            return
+
         self._log.write("recovery", f"Reset finished ok={ok}: {msg}")
         if not ok:
             self._set_state("error", "Could not clear brain")

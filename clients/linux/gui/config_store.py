@@ -19,6 +19,8 @@ from typing import Any, Mapping
 
 DEFAULT_PROVIDER = "openrouter:deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_DECIDER = "jev:openrouter:typesafe/jev-1.16"
+DEFAULT_CONFIRMATIONS = True
+DEFAULT_CONFIRM_CLOSE = True
 DEFAULT_STT = "openrouter:openai/whisper-large-v3-turbo"
 DEFAULT_STT_LANGUAGE = ""
 DEFAULT_TTS = "piper"
@@ -378,6 +380,8 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "provider": DEFAULT_PROVIDER,
         "decider": DEFAULT_DECIDER,
+        "confirmations": DEFAULT_CONFIRMATIONS,
+        "confirm_close": DEFAULT_CONFIRM_CLOSE,
         "max_width": DEFAULT_MAX_WIDTH,
         "stt": DEFAULT_STT,
         "stt_language": DEFAULT_STT_LANGUAGE,
@@ -401,6 +405,10 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["provider"] = data["provider"].strip()
     if isinstance(data.get("decider"), str) and data["decider"].strip():
         result["decider"] = data["decider"].strip()
+    if isinstance(data.get("confirmations"), bool):
+        result["confirmations"] = data["confirmations"]
+    if isinstance(data.get("confirm_close"), bool):
+        result["confirm_close"] = data["confirm_close"]
     if "max_width" in data:
         result["max_width"] = clamp_max_width(data["max_width"])
     if isinstance(data.get("stt"), str) and data["stt"].strip():
@@ -438,6 +446,8 @@ def write_config(
     max_width: int,
     path: Path | None = None,
     *,
+    confirmations: bool | None = None,
+    confirm_close: bool | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
     tts: str | None = None,
@@ -459,6 +469,10 @@ def write_config(
         "decider": _toml_string(decider.strip() or DEFAULT_DECIDER),
         "max_width": str(clamp_max_width(max_width)),
     }
+    if confirmations is not None:
+        updates["confirmations"] = "true" if bool(confirmations) else "false"
+    if confirm_close is not None:
+        updates["confirm_close"] = "true" if bool(confirm_close) else "false"
     if stt is not None:
         updates["stt"] = _toml_string(stt.strip() or "off")
     if stt_language is not None:
@@ -690,6 +704,8 @@ def build_child_env(
     secrets_path: Path | None = None,
     provider: str | None = None,
     decider: str | None = None,
+    confirmations: bool | None = None,
+    confirm_close: bool | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
     pii_redaction: str | None = None,
@@ -700,8 +716,9 @@ def build_child_env(
     """Build environment for the Freefall child process.
 
     Merges secrets.env without overwriting explicit non-empty env vars, and
-    propagates FREEFALL_PROVIDER, FREEFALL_DECIDER, FREEFALL_STT,
-    FREEFALL_STT_LANGUAGE, and FREEFALL_PII_REDACTION* in memory (never on argv).
+    propagates FREEFALL_PROVIDER, FREEFALL_DECIDER, FREEFALL_CONFIRMATIONS,
+    FREEFALL_CONFIRM_CLOSE, FREEFALL_STT, FREEFALL_STT_LANGUAGE, and
+    FREEFALL_PII_REDACTION* in memory (never on argv).
     """
     env = dict(os.environ if base_env is None else base_env)
     try:
@@ -717,6 +734,8 @@ def build_child_env(
         cfg = {
             "provider": DEFAULT_PROVIDER,
             "decider": DEFAULT_DECIDER,
+            "confirmations": DEFAULT_CONFIRMATIONS,
+            "confirm_close": DEFAULT_CONFIRM_CLOSE,
             "max_width": DEFAULT_MAX_WIDTH,
             "stt": DEFAULT_STT,
             "stt_language": DEFAULT_STT_LANGUAGE,
@@ -733,6 +752,20 @@ def build_child_env(
         env["FREEFALL_DECIDER"] = decider
     elif not env.get("FREEFALL_DECIDER", "").strip():
         env["FREEFALL_DECIDER"] = str(cfg["decider"])
+    if confirmations is not None:
+        env["FREEFALL_CONFIRMATIONS"] = "true" if bool(confirmations) else "false"
+    elif not env.get("FREEFALL_CONFIRMATIONS", "").strip():
+        conf_val = cfg.get("confirmations", DEFAULT_CONFIRMATIONS)
+        env["FREEFALL_CONFIRMATIONS"] = (
+            "true" if (conf_val if isinstance(conf_val, bool) else DEFAULT_CONFIRMATIONS) else "false"
+        )
+    if confirm_close is not None:
+        env["FREEFALL_CONFIRM_CLOSE"] = "true" if bool(confirm_close) else "false"
+    elif not env.get("FREEFALL_CONFIRM_CLOSE", "").strip():
+        close_val = cfg.get("confirm_close", DEFAULT_CONFIRM_CLOSE)
+        env["FREEFALL_CONFIRM_CLOSE"] = (
+            "true" if (close_val if isinstance(close_val, bool) else DEFAULT_CONFIRM_CLOSE) else "false"
+        )
     eff_stt = stt if stt is not None else env.get("FREEFALL_STT") or str(cfg.get("stt") or "")
     if eff_stt.strip():
         env["FREEFALL_STT"] = eff_stt.strip()

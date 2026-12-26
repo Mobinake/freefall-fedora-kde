@@ -10,6 +10,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -1624,6 +1625,485 @@ class PiiGuiWidgetTests(unittest.TestCase):
                 after_remove = config_store.read_secrets(secrets_path)
                 self.assertEqual(after_remove.get("OPENROUTER_API_KEY"), "sk-or-keep-1234")
                 self.assertNotIn("GEMINI_API_KEY", after_remove)
+
+
+class ConfirmToggleConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.cfg_dir = self.base / "freefall"
+        self.cfg_path = self.cfg_dir / "config.toml"
+        self.sec_path = self.cfg_dir / "secrets.env"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_read_config_confirmation_defaults_and_fail_closed_non_bool(self) -> None:
+        cfg_missing = config_store.read_config(self.cfg_path)
+        self.assertIs(cfg_missing["confirmations"], True)
+        self.assertIs(cfg_missing["confirm_close"], True)
+
+        self.cfg_dir.mkdir(parents=True, mode=0o700)
+        for bad_val in ('"false"', '"no"', "0", "1", '"off"'):
+            self.cfg_path.write_text(
+                f"confirmations = {bad_val}\nconfirm_close = {bad_val}\n",
+                encoding="utf-8",
+            )
+            cfg = config_store.read_config(self.cfg_path)
+            self.assertIs(cfg["confirmations"], True, f"confirmations did not fail closed for {bad_val}")
+            self.assertIs(cfg["confirm_close"], True, f"confirm_close did not fail closed for {bad_val}")
+
+    def test_write_and_read_config_confirmations_round_trip_preserves_comments(self) -> None:
+        self.cfg_dir.mkdir(parents=True, mode=0o700)
+        self.cfg_path.write_text(
+            "# Safety header\n"
+            'provider = "fake:demo" # inline comment\n'
+            "custom_flag = true\n"
+            "\n"
+            "[extra]\n"
+            'note = "keep"\n',
+            encoding="utf-8",
+        )
+        config_store.write_config(
+            "fake:demo",
+            "local",
+            1280,
+            self.cfg_path,
+            confirmations=False,
+            confirm_close=False,
+        )
+        raw = self.cfg_path.read_text(encoding="utf-8")
+        self.assertIn("# Safety header", raw)
+        self.assertIn("# inline comment", raw)
+        self.assertIn("custom_flag = true", raw)
+        self.assertIn("[extra]", raw)
+        self.assertLess(raw.index("confirmations = false"), raw.index("[extra]"))
+        self.assertLess(raw.index("confirm_close = false"), raw.index("[extra]"))
+
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertIs(cfg["confirmations"], False)
+        self.assertIs(cfg["confirm_close"], False)
+
+        # Updating unrelated keys preserves confirmation booleans.
+        config_store.write_config("fake:demo", "local", 1600, self.cfg_path)
+        cfg2 = config_store.read_config(self.cfg_path)
+        self.assertIs(cfg2["confirmations"], False)
+        self.assertIs(cfg2["confirm_close"], False)
+
+        # Setting back to True round-trips cleanly.
+        config_store.write_config(
+            "fake:demo",
+            "local",
+            1600,
+            self.cfg_path,
+            confirmations=True,
+            confirm_close=True,
+        )
+        cfg3 = config_store.read_config(self.cfg_path)
+        self.assertIs(cfg3["confirmations"], True)
+        self.assertIs(cfg3["confirm_close"], True)
+
+    def test_build_child_env_propagates_confirmations_and_fail_closed_fallback(self) -> None:
+        config_store.write_config(
+            "fake:demo",
+            "local",
+            1280,
+            self.cfg_path,
+            confirmations=False,
+            confirm_close=False,
+        )
+        env = config_store.build_child_env(
+            {"PATH": "/usr/bin"},
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+        )
+        self.assertEqual(env["FREEFALL_CONFIRMATIONS"], "false")
+        self.assertEqual(env["FREEFALL_CONFIRM_CLOSE"], "false")
+
+        # Explicit overrides win over config and existing env vars.
+        env_override = config_store.build_child_env(
+            {
+                "PATH": "/usr/bin",
+                "FREEFALL_CONFIRMATIONS": "false",
+                "FREEFALL_CONFIRM_CLOSE": "false",
+            },
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+            confirmations=True,
+            confirm_close=True,
+        )
+        self.assertEqual(env_override["FREEFALL_CONFIRMATIONS"], "true")
+        self.assertEqual(env_override["FREEFALL_CONFIRM_CLOSE"], "true")
+
+        # Existing non-empty env vars win when no override args are supplied.
+        env_existing = config_store.build_child_env(
+            {
+                "PATH": "/usr/bin",
+                "FREEFALL_CONFIRMATIONS": "true",
+                "FREEFALL_CONFIRM_CLOSE": "true",
+            },
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+        )
+        self.assertEqual(env_existing["FREEFALL_CONFIRMATIONS"], "true")
+        self.assertEqual(env_existing["FREEFALL_CONFIRM_CLOSE"], "true")
+
+        # Unreadable/corrupt config fails closed to "true".
+        self.cfg_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.cfg_path.write_text("not = [valid toml", encoding="utf-8")
+        env_fallback = config_store.build_child_env(
+            {"PATH": "/usr/bin"},
+            config_path=self.cfg_path,
+            secrets_path=self.sec_path,
+        )
+        self.assertEqual(env_fallback["FREEFALL_CONFIRMATIONS"], "true")
+        self.assertEqual(env_fallback["FREEFALL_CONFIRM_CLOSE"], "true")
+
+
+@unittest.skipUnless(_HAS_PYSIDE6, "PySide6 not installed")
+class ConfirmToggleGuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("FREEFALL_DISABLE_GLOBAL_HOTKEY", "1")
+        cls._app = QApplication.instance() or QApplication([])
+
+    def _make_window(self, cfg_home: Path) -> freefall_gui.FreefallWindow:
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_home)}):
+            return freefall_gui.FreefallWindow(start_expanded=True, warmup_tts=False)
+
+    def test_settings_dialog_confirm_toggle_defaults_summary_height_and_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            secrets_path = Path(tmp) / "secrets.env"
+            with (
+                mock.patch.object(config_store, "default_config_path", return_value=cfg_path),
+                mock.patch.object(config_store, "default_secrets_path", return_value=secrets_path),
+            ):
+                # Default config -> checked, inside models_section, Ask On summary, collapsed height < 560.
+                dlg = freefall_gui.SettingsDialog({})
+                self.addCleanup(dlg.close)
+                self.assertTrue(dlg.models_section.isAncestorOf(dlg.confirm_actions_cb))
+                self.assertTrue(dlg.confirm_actions_cb.isChecked())
+                self.assertIn("Ask On", dlg.models_section.summary_label.text())
+                self.assertLess(dlg.height(), 560)
+
+                # Uncheck -> summary updates to Ask Off and saves both False.
+                dlg.confirm_actions_cb.setChecked(False)
+                self.assertIn("Ask Off", dlg.models_section.summary_label.text())
+                dlg._on_save()
+                saved = dlg.saved_config()
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertIs(saved["confirmations"], False)
+                self.assertIs(saved["confirm_close"], False)
+                reloaded = config_store.read_config(cfg_path)
+                self.assertIs(reloaded["confirmations"], False)
+                self.assertIs(reloaded["confirm_close"], False)
+
+                # Reopen with False -> unchecked, then re-enable -> saves both True.
+                dlg2 = freefall_gui.SettingsDialog(reloaded)
+                self.addCleanup(dlg2.close)
+                self.assertFalse(dlg2.confirm_actions_cb.isChecked())
+                self.assertIn("Ask Off", dlg2.models_section.summary_label.text())
+                dlg2.confirm_actions_cb.setChecked(True)
+                self.assertIn("Ask On", dlg2.models_section.summary_label.text())
+                dlg2._on_save()
+                reloaded2 = config_store.read_config(cfg_path)
+                self.assertIs(reloaded2["confirmations"], True)
+                self.assertIs(reloaded2["confirm_close"], True)
+
+                # Non-bool values fail closed to checked.
+                dlg3 = freefall_gui.SettingsDialog({"confirmations": "false", "confirm_close": 0})
+                self.addCleanup(dlg3.close)
+                self.assertTrue(dlg3.confirm_actions_cb.isChecked())
+
+    def test_window_load_fallback_and_child_env_propagation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_home = Path(tmp)
+            with mock.patch.object(config_store, "read_config", side_effect=OSError("boom")):
+                win = self._make_window(cfg_home)
+                self.addCleanup(win.close)
+                self.assertIs(win._cfg["confirmations"], True)
+                self.assertIs(win._cfg["confirm_close"], True)
+                self.assertIs(win._active_confirmations(), True)
+                self.assertIs(win._active_confirm_close(), True)
+
+            config_store.write_config(
+                "fake:demo",
+                "local",
+                1280,
+                cfg_home / "freefall" / "config.toml",
+                confirmations=False,
+                confirm_close=False,
+                stt="off",
+            )
+            win2 = self._make_window(cfg_home)
+            self.addCleanup(win2.close)
+            self.assertIs(win2._active_confirmations(), False)
+            self.assertIs(win2._active_confirm_close(), False)
+
+            captured: list[tuple[str, list[str], dict[str, str]]] = []
+            win2._start_process = lambda prog, args, env: captured.append((prog, list(args), dict(env)))  # type: ignore[method-assign]
+            win2.prompt_input.setText("close stremio")
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_home)}),
+                mock.patch.object(
+                    freefall_gui,
+                    "_find_freefall_backend",
+                    return_value=("/opt/Freefall.AppImage", [], True),
+                ),
+            ):
+                win2.submit_prompt()
+                win2.run_doctor()
+                with (
+                    mock.patch.object(
+                        freefall_gui.live_voice,
+                        "find_live_capture_cmd",
+                        return_value=["pw-record"],
+                    ),
+                    mock.patch.object(win2._live_mic, "start", return_value=False),
+                ):
+                    win2.start_live_mode()
+                    win2._live_active = False
+
+            self.assertEqual(len(captured), 3)
+            for _prog, args, env in captured:
+                self.assertEqual(env["FREEFALL_CONFIRMATIONS"], "false")
+                self.assertEqual(env["FREEFALL_CONFIRM_CLOSE"], "false")
+                joined_args = " ".join(args)
+                self.assertNotIn("FREEFALL_CONFIRM", joined_args)
+                self.assertNotIn("confirm_close", joined_args)
+
+    def test_open_settings_resets_owned_brain_or_warns_on_external_or_active(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_home = Path(tmp)
+            win = self._make_window(cfg_home)
+            self.addCleanup(win.close)
+
+            def _wait_reset_done() -> None:
+                for _ in range(100):
+                    QApplication.processEvents()
+                    if not win._resetting_brain:
+                        return
+                    time.sleep(0.01)
+                self.fail("Timed out waiting for background brain reset to finish")
+
+            def _make_fake_dialog(new_confirm: bool):
+                class _FakeDialog:
+                    def __init__(self, *_a, **_kw) -> None:
+                        pass
+
+                    def exec(self) -> int:
+                        return freefall_gui.QDialog.DialogCode.Accepted
+
+                    def saved_config(self) -> dict[str, object]:
+                        return {
+                            "provider": "fake:demo",
+                            "decider": "local",
+                            "confirmations": new_confirm,
+                            "confirm_close": new_confirm,
+                            "max_width": 1280,
+                            "stt": "off",
+                            "stt_language": "",
+                            "tts": "off",
+                            "tts_enabled": False,
+                            "tts_rate": 1.1,
+                        }
+
+                return _FakeDialog
+
+            # 1) Active session keeps previous mode and warns instead of resetting brain.
+            win._running = True
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_home)}),
+                mock.patch.object(freefall_gui, "SettingsDialog", _make_fake_dialog(False)),
+                mock.patch.object(freefall_gui, "_is_tcp_port_open", return_value=True) as port_mock,
+                mock.patch.object(freefall_gui, "_reset_stale_brain") as reset_mock,
+                mock.patch.object(win, "_show_answer") as show_mock,
+            ):
+                win.open_settings()
+                port_mock.assert_not_called()
+                reset_mock.assert_not_called()
+                show_mock.assert_called_once()
+                self.assertIn("active session", show_mock.call_args.args[0].lower())
+            win._running = False
+
+            # 2) Unchanged confirmation setting does not probe port or reset brain.
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_home)}),
+                mock.patch.object(freefall_gui, "SettingsDialog", _make_fake_dialog(False)),
+                mock.patch.object(freefall_gui, "_is_tcp_port_open", return_value=True) as port_mock,
+                mock.patch.object(freefall_gui, "_reset_stale_brain") as reset_mock,
+                mock.patch.object(win, "_show_answer") as show_mock,
+            ):
+                win.open_settings()
+                port_mock.assert_not_called()
+                reset_mock.assert_not_called()
+                show_mock.assert_not_called()
+
+            # 3) Idle + port 8765 open + owned AppImage brain cleared -> resets cleanly, no warning.
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_home)}),
+                mock.patch.object(freefall_gui, "SettingsDialog", _make_fake_dialog(True)),
+                mock.patch.object(freefall_gui, "_is_tcp_port_open", return_value=True),
+                mock.patch.object(
+                    freefall_gui,
+                    "_find_freefall_backend",
+                    return_value=("/opt/Freefall.AppImage", [], True),
+                ),
+                mock.patch.object(freefall_gui, "_reset_stale_brain", return_value=(True, "ok")) as reset_mock,
+                mock.patch.object(win, "_show_answer") as show_mock,
+            ):
+                win.open_settings()
+                _wait_reset_done()
+                reset_mock.assert_called_once_with(("/opt/Freefall.AppImage", [], True))
+                show_mock.assert_not_called()
+
+            # 4) Idle + port 8765 remains busy (external brain) -> warns user to restart brain.
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_home)}),
+                mock.patch.object(freefall_gui, "SettingsDialog", _make_fake_dialog(False)),
+                mock.patch.object(freefall_gui, "_is_tcp_port_open", return_value=True),
+                mock.patch.object(
+                    freefall_gui,
+                    "_find_freefall_backend",
+                    return_value=("/opt/Freefall.AppImage", [], True),
+                ),
+                mock.patch.object(freefall_gui, "_reset_stale_brain", return_value=(False, "busy")) as reset_mock,
+                mock.patch.object(win, "_show_answer") as show_mock,
+            ):
+                win.open_settings()
+                _wait_reset_done()
+                reset_mock.assert_called_once()
+                show_mock.assert_called_once()
+                msg = show_mock.call_args.args[0].lower()
+                self.assertIn("127.0.0.1:8765", msg)
+                self.assertIn("restart the external brain", msg)
+
+            # 5) Idle + port 8765 open + non-AppImage backend cleared (ok=True) -> no false warning.
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_home)}),
+                mock.patch.object(freefall_gui, "SettingsDialog", _make_fake_dialog(True)),
+                mock.patch.object(freefall_gui, "_is_tcp_port_open", return_value=True),
+                mock.patch.object(
+                    freefall_gui,
+                    "_find_freefall_backend",
+                    return_value=("/usr/bin/freefall-linux", [], False),
+                ),
+                mock.patch.object(freefall_gui, "_reset_stale_brain", return_value=(True, "ok")) as reset_mock,
+                mock.patch.object(win, "_show_answer") as show_mock,
+            ):
+                win.open_settings()
+                _wait_reset_done()
+                reset_mock.assert_called_once_with(("/usr/bin/freefall-linux", [], False))
+                show_mock.assert_not_called()
+
+    def test_open_settings_reset_runs_off_ui_thread_and_guards_runs(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_home = Path(tmp)
+            win = self._make_window(cfg_home)
+            self.addCleanup(win.close)
+
+            def _make_fake_dialog(new_confirm: bool):
+                class _FakeDialog:
+                    def __init__(self, *_a, **_kw) -> None:
+                        pass
+
+                    def exec(self) -> int:
+                        return freefall_gui.QDialog.DialogCode.Accepted
+
+                    def saved_config(self) -> dict[str, object]:
+                        return {
+                            "provider": "fake:demo",
+                            "decider": "local",
+                            "confirmations": new_confirm,
+                            "confirm_close": new_confirm,
+                            "max_width": 1280,
+                            "stt": "off",
+                            "stt_language": "",
+                            "tts": "off",
+                            "tts_enabled": False,
+                            "tts_rate": 1.1,
+                        }
+
+                return _FakeDialog
+
+            started = threading.Event()
+            release = threading.Event()
+            worker_threads: list[threading.Thread] = []
+            done_threads: list[threading.Thread] = []
+            orig_done = win._on_stale_brain_reset_done
+
+            def _slow_reset(_backend) -> tuple[bool, str]:
+                worker_threads.append(threading.current_thread())
+                started.set()
+                release.wait(timeout=3.0)
+                return True, "ok"
+
+            def _wrapped_done(ok: bool, msg: str) -> None:
+                done_threads.append(threading.current_thread())
+                orig_done(ok, msg)
+
+            win._stale_brain_done_sig.disconnect(win._on_stale_brain_reset_done)
+            win._stale_brain_done_sig.connect(_wrapped_done)
+
+            started_processes: list[tuple[str, list[str]]] = []
+            win._start_process = lambda prog, args, _env: started_processes.append((prog, list(args)))  # type: ignore[method-assign]
+
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_home)}),
+                    mock.patch.object(freefall_gui, "SettingsDialog", _make_fake_dialog(False)),
+                    mock.patch.object(freefall_gui, "_is_tcp_port_open", return_value=True),
+                    mock.patch.object(
+                        freefall_gui,
+                        "_find_freefall_backend",
+                        return_value=("/opt/Freefall.AppImage", [], True),
+                    ),
+                    mock.patch.object(freefall_gui, "_reset_stale_brain", side_effect=_slow_reset) as reset_mock,
+                ):
+                    t0 = time.monotonic()
+                    win.open_settings()
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 0.5)
+                    self.assertTrue(win._resetting_brain)
+                    self.assertTrue(started.wait(timeout=1.5))
+
+                    # Guard re-entry into brain reset via open_settings() while reset is active.
+                    with mock.patch.object(freefall_gui, "SettingsDialog", _make_fake_dialog(True)):
+                        win.open_settings()
+                    self.assertEqual(reset_mock.call_count, 1)
+                    self.assertIn("in progress", win.answer_title.text().lower())
+
+                    # Guard submit_prompt() and start_live_mode() while _resetting_brain is True.
+                    win.prompt_input.setText("open terminal")
+                    win.submit_prompt()
+                    self.assertEqual(started_processes, [])
+                    self.assertIn("resetting brain", win.answer_title.text().lower())
+
+                    win.start_live_mode()
+                    self.assertFalse(win._live_active)
+                    self.assertEqual(started_processes, [])
+                    self.assertIn("resetting brain", win.answer_title.text().lower())
+
+                    release.set()
+                    for _ in range(100):
+                        QApplication.processEvents()
+                        if not win._resetting_brain and done_threads:
+                            break
+                        time.sleep(0.01)
+
+                self.assertFalse(win._resetting_brain)
+                self.assertEqual(len(worker_threads), 1)
+                self.assertIsNot(worker_threads[0], threading.main_thread())
+                self.assertEqual(done_threads, [threading.main_thread()])
+            finally:
+                release.set()
 
 
 if __name__ == "__main__":
