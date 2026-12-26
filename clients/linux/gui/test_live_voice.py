@@ -691,8 +691,11 @@ class TextFilterTests(unittest.TestCase):
             "Abrir-",
             "y.",
             "and.",
-            "Abrí Telegram y.",
-            "Open Brave then.",
+            "Dime si",
+            "SI",
+            "Abrir sin",
+            "Open with",
+            "Copy from",
         )
         for phrase in incomplete_cases:
             self.assertTrue(live_voice.looks_like_incomplete_clause(phrase), f"expected incomplete for {phrase!r}")
@@ -710,6 +713,15 @@ class TextFilterTests(unittest.TestCase):
             "Open the first chat!",
             "Wait until.",
             "Abrí el chat porque.",
+            "Abrí Telegram y.",
+            "Open Brave then.",
+            "Open it then.",
+            "Open it y.",
+            "Sí",
+            "Sí.",
+            "SÍ",
+            "Si\u0301",
+            "Claro que sí",
         )
         for phrase in complete_or_empty_cases:
             self.assertFalse(live_voice.looks_like_incomplete_clause(phrase), f"expected complete/false for {phrase!r}")

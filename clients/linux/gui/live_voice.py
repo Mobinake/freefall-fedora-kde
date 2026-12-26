@@ -260,6 +260,9 @@ _INCOMPLETE_CLAUSE_TAIL_WORDS = _DANGLING_TAIL_WORDS | frozenset(
         "until",
         "aunque",
         "although",
+        "sin",
+        "with",
+        "from",
     }
 )
 
@@ -935,6 +938,13 @@ class StreamingActionExtractor:
         return cleaned
 
 
+def _last_word_accented(text: str) -> str:
+    """Return the final word lowercased with accents preserved (NFC)."""
+    nfc = unicodedata.normalize("NFC", text or "").lower()
+    parts = _NON_WORD_RE.sub(" ", nfc).split()
+    return parts[-1] if parts else ""
+
+
 def looks_like_incomplete_clause(text: str) -> bool:
     """Return True if text clearly trails mid-clause and is likely to continue after a brief pause."""
     words = _normalize_words(text)
@@ -943,9 +953,15 @@ def looks_like_incomplete_clause(text: str) -> bool:
     stripped = (text or "").strip()
     if stripped.endswith((",", ";", ":", "...", "…", "—", "-")):
         return True
-    if not stripped.endswith((".", "?", "!")) and words[-1] in _INCOMPLETE_CLAUSE_TAIL_WORDS:
-        return True
-    return words[-1] in _SEQUENTIAL_CONNECTORS
+    if stripped.endswith((".", "?", "!")):
+        # why: standalone connector chunks ("y.", "and.") often precede a continuation after a brief pause,
+        # while punctuated multi-word clauses ("Open it then.", "Abrí Telegram y.") end the utterance.
+        return len(words) == 1 and words[0] in _SEQUENTIAL_CONNECTORS
+    last = words[-1]
+    # why: accented Spanish "sí" is an affirmation, whereas unaccented "si" ("if") trails a clause.
+    if last == "si" and _last_word_accented(stripped) == "sí":
+        return False
+    return last in _INCOMPLETE_CLAUSE_TAIL_WORDS
 
 
 def is_likely_hallucination(text: str, peak_rms: float, speech_ms: int) -> bool:
