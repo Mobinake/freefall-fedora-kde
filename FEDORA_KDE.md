@@ -1,3 +1,5 @@
+[Overview](README.md) · [What's New](docs/linux/whats-new.md) · [Install & Build](docs/linux/install-and-build.md) · [Usage & Features](docs/linux/usage-and-features.md) · **Fedora KDE Matrix**
+
 # Freefall for Fedora KDE Plasma (Wayland)
 
 > **Community fork of [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall)** (MIT License).
@@ -39,7 +41,7 @@ This fork provides a working **Freefall** build (Rust Linux client `freefall-lin
 
 ## What This Fork Fixes
 
-Based on upstream `main` (`9c4912d`):
+Based on upstream `main` (`a85dec9`):
 
 ### Linux Client (`freefall-linux`) & AppImage Packaging
 1. **Post-startup & startup PipeWire stream loss (`pw.rs`, `portal_dbus.rs`):** Records `StreamState::Error` and unexpected `StreamState::Unconnected` after `Connecting`/`Paused`/`Streaming` (ignoring intentional `Drop`), calls `mainloop.quit()` guarded by `should_quit` so synchronous failures during `stream.connect()` exit immediately, and attaches a PipeWire `core` error listener in `remote_nodes()`.
@@ -125,7 +127,7 @@ docker run --rm --security-opt label=disable \
   '
 ```
 
-Output: `.scratch/appimage/Freefall-x86_64.AppImage` (~73 MB, zstd-compressed, bundled CPython `3.12.16` + `freefall-linux` with `--features pipewire`).
+Output: `.scratch/appimage/Freefall-x86_64.AppImage` (~109 MB, zstd-compressed, bundled CPython `3.12.16` + `freefall-linux` with `--features pipewire` + `[pii-redact]` ONNX Runtime).
 
 ### Run on Fedora 45
 
