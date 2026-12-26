@@ -704,6 +704,40 @@ def test_session_receive_pii_failure_blocks_respawn_and_clears_pending():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("path", ["media", "media_async"])
+def test_session_media_pii_failure_blocks_receive_worker_respawn(path):
+    from freefall.capture.pii_redactor import PiiRedactionError
+    from freefall.server.session import Session
+
+    ws = _FakeWs()
+    s = Session(Config(log_sessions=False, jpeg_quality=95), ws=ws)
+    raw = _solid_jpeg()
+    bad = _FakeRedactor(error=PiiRedactionError("model crashed"))
+
+    async def run():
+        try:
+            s.pii_redactor = bad
+            if path == "media":
+                s.media(_packet(1, raw))
+                await asyncio.sleep(0)
+            else:
+                await s.media_async(_packet(1, raw))
+            assert bad.jpeg_calls == 1
+            assert s.pii_redaction_error == "model crashed"
+            assert s._pii_failed_key == s._pii_cache_key()
+
+            await s.receive(_packet(2, raw))
+            await s.wait_pii()
+            assert bad.jpeg_calls == 1
+            assert s._pii_worker_task is None
+            assert s._pii_pending is None
+            assert s.ring.newest() is None
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_cli_pii_model_status_and_runtime_missing(monkeypatch, capsys):
     from freefall.capture import pii_redactor
     from freefall.cli import main

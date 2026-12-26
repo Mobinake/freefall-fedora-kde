@@ -920,14 +920,19 @@ class Session:
         if meta.get("meta_received"):
             self._frame_meta_changed.set()
 
-    def _record_pii_error(self, exc: BaseException) -> str:
+    def _record_pii_error(self, exc: BaseException, *, pii_key: tuple | None = None) -> str:
         msg = str(exc) or type(exc).__name__
         self.pii_redaction_error = msg
         self.last_error = f"pii redaction failed: {msg}"[:300]
+        if pii_key is not None:
+            self._pii_failed_key = pii_key
+        elif self._pii_failed_key is None:
+            self._pii_failed_key = self._pii_cache_key()
         return msg
 
-    async def _handle_pii_failure(self, exc: BaseException) -> None:
-        msg = self._record_pii_error(exc)
+    async def _handle_pii_failure(self, exc: BaseException, *, pii_key: tuple | None = None) -> None:
+        self._pii_pending = None
+        msg = self._record_pii_error(exc, pii_key=pii_key)
         if not self._pii_error_sent:
             self._pii_error_sent = True
             safe_msg = redact(msg)
@@ -953,8 +958,8 @@ class Session:
                 out_payload, pii_res = redactor.redact_jpeg(raw_payload, quality=self.cfg.jpeg_quality)
             except Exception as exc:
                 # why: fail-closed — never cache or push unredacted frames on redaction failure.
-                self._record_pii_error(exc)
-                work = self._handle_pii_failure(exc)
+                self._record_pii_error(exc, pii_key=pii_key)
+                work = self._handle_pii_failure(exc, pii_key=pii_key)
                 try:
                     asyncio.get_running_loop().create_task(work)
                 except RuntimeError:
@@ -997,7 +1002,7 @@ class Session:
                 )
             except Exception as exc:
                 # why: fail-closed — never cache or push unredacted frames on redaction failure.
-                await self._handle_pii_failure(exc)
+                await self._handle_pii_failure(exc, pii_key=pii_key)
                 return
             if self._pii_cache_key() == pii_key:
                 pii_meta = {
@@ -1049,9 +1054,8 @@ class Session:
                                 # why: fail-closed — never cache or push unredacted frames on redaction failure.
                                 self._pii_pending = None
                                 self._validated_jpeg = None
-                                self._pii_failed_key = pii_key
-                                self._record_pii_error(exc)
-                                await self._handle_pii_failure(exc)
+                                self._record_pii_error(exc, pii_key=pii_key)
+                                await self._handle_pii_failure(exc, pii_key=pii_key)
                                 return
                             if self._pii_cache_key() == pii_key:
                                 pii_meta = {
