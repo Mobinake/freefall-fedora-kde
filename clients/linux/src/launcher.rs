@@ -885,10 +885,7 @@ pub fn select_kwin_window_match<'a>(
         }
         let icon_raw = m.icon.trim().to_ascii_lowercase();
         let icon_norm = normalize(&m.icon);
-        let icon_matched = !icon_raw.is_empty()
-            && id_tokens
-                .iter()
-                .any(|tok| icon_raw == *tok || icon_norm == *tok);
+        let icon_matched = !icon_raw.is_empty() && id_tokens.iter().any(|tok| icon_raw == *tok || icon_norm == *tok);
         let title_exact = name_tokens.iter().any(|tok| title_ends_with_app(&m.title, tok));
 
         // why: WindowsRunner searches window titles too, so an IDE/editor window
@@ -975,13 +972,7 @@ mod kwin {
     }
 
     fn query_runner(conn: &Connection, query: &str) -> Vec<KWinWindowMatch> {
-        let Ok(reply) = conn.call_method(
-            Some(KWIN_DEST),
-            RUNNER_PATH,
-            Some(RUNNER_IFACE),
-            "Match",
-            &(query,),
-        ) else {
+        let Ok(reply) = conn.call_method(Some(KWIN_DEST), RUNNER_PATH, Some(RUNNER_IFACE), "Match", &(query,)) else {
             return Vec::new();
         };
         let Ok(body) = reply.body().deserialize::<OwnedValue>() else {
@@ -991,14 +982,8 @@ mod kwin {
     }
 
     fn run_match(conn: &Connection, match_id: &str) -> bool {
-        conn.call_method(
-            Some(KWIN_DEST),
-            RUNNER_PATH,
-            Some(RUNNER_IFACE),
-            "Run",
-            &(match_id, ""),
-        )
-        .is_ok()
+        conn.call_method(Some(KWIN_DEST), RUNNER_PATH, Some(RUNNER_IFACE), "Run", &(match_id, ""))
+            .is_ok()
     }
 
     pub fn activate_window(entry: &DesktopEntry, query: &str) -> bool {
