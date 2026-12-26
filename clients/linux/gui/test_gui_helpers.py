@@ -22,6 +22,27 @@ GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
     sys.path.insert(0, str(GUI_DIR))
 
+_TEST_DATA_DIR: tempfile.TemporaryDirectory[str] | None = None
+_ORIG_XDG_DATA_HOME: str | None = None
+
+
+def setUpModule() -> None:  # noqa: N802
+    global _TEST_DATA_DIR, _ORIG_XDG_DATA_HOME
+    _ORIG_XDG_DATA_HOME = os.environ.get("XDG_DATA_HOME")
+    _TEST_DATA_DIR = tempfile.TemporaryDirectory(prefix="freefall-gui-tests-")
+    os.environ["XDG_DATA_HOME"] = _TEST_DATA_DIR.name
+
+
+def tearDownModule() -> None:  # noqa: N802
+    global _TEST_DATA_DIR, _ORIG_XDG_DATA_HOME
+    if _ORIG_XDG_DATA_HOME is None:
+        os.environ.pop("XDG_DATA_HOME", None)
+    else:
+        os.environ["XDG_DATA_HOME"] = _ORIG_XDG_DATA_HOME
+    if _TEST_DATA_DIR is not None:
+        _TEST_DATA_DIR.cleanup()
+        _TEST_DATA_DIR = None
+
 import apps_catalog  # noqa: E402
 import config_store  # noqa: E402
 import voice_stt  # noqa: E402
@@ -812,7 +833,6 @@ class WindowResizePersistenceTests(unittest.TestCase):
                     tts_rate=1.25,
                 )
                 win = freefall_gui.FreefallWindow(
-                    fake_default=True,
                     start_expanded=True,
                     warmup_tts=False,
                 )
@@ -856,7 +876,6 @@ class WindowResizePersistenceTests(unittest.TestCase):
     def test_extreme_shrink_resize_clamps_to_min_not_default_width(self) -> None:
         _app, freefall_gui = self._ensure_qapp()
         win = freefall_gui.FreefallWindow(
-            fake_default=True,
             start_expanded=True,
             warmup_tts=False,
         )
@@ -885,7 +904,6 @@ class LiveStreamingDriveTests(unittest.TestCase):
         except ImportError:
             self.skipTest("PySide6 not installed")
         QApplication.instance() or QApplication([])
-        kwargs.setdefault("fake_default", True)
         kwargs.setdefault("start_expanded", True)
         kwargs.setdefault("warmup_tts", False)
         return freefall_gui.FreefallWindow(**kwargs)
@@ -924,7 +942,7 @@ class LiveStreamingDriveTests(unittest.TestCase):
         finally:
             win.close()
 
-    def test_interim_action_dispatch_and_final_non_duplication(self) -> None:
+    def test_interim_shows_caption_only_and_final_dispatches_full_utterance(self) -> None:
         from unittest.mock import MagicMock  # noqa: PLC0415
 
         win = self._make_window()
@@ -943,26 +961,14 @@ class LiveStreamingDriveTests(unittest.TestCase):
 
             win._on_live_interim_result(1, seq, "Open Brave and search Python", 0.08, 900)
             self.assertFalse(win._live_interim_busy)
-            self.assertEqual(
-                sent,
-                [{"op": "task", "text": "Open Brave", "queue": True}],
-            )
+            self.assertEqual(sent, [])
+            self.assertIn("Hearing: Open Brave and search Python", win._live_last_transcript)
 
             win._on_live_stt_result(1, "Open Brave and search Python", 0.08, 1600, utt_seq=seq)
             self.assertEqual(
                 sent,
-                [
-                    {"op": "task", "text": "Open Brave", "queue": True},
-                    {"op": "steer", "text": "search Python"},
-                ],
+                [{"op": "task", "text": "Open Brave and search Python", "queue": True}],
             )
-
-            # All-dispatched utterance emits nothing extra on final.
-            win._on_live_speech_start()
-            seq2 = win._live_utterance_seq
-            win._on_live_interim_result(1, seq2, "Open Firefox,", 0.08, 700)
-            win._on_live_stt_result(1, "Open Firefox.", 0.08, 900, utt_seq=seq2)
-            self.assertEqual(len(sent), 3)
         finally:
             win.close()
 
@@ -1045,17 +1051,14 @@ class LiveStreamingDriveTests(unittest.TestCase):
             win._on_live_speech_start()
             seq1 = win._live_utterance_seq
             win._on_live_interim_result(2, seq1, "Open Brave and then", 0.08, 800)
-            self.assertEqual(sent, [{"op": "task", "text": "Open Brave", "queue": True}])
+            self.assertEqual(sent, [])
 
             # Second utterance starts before first utterance's final STT returns.
             win._on_live_speech_start()
             win._on_live_stt_result(2, "Open Brave and then search Rust", 0.08, 1400, utt_seq=seq1)
             self.assertEqual(
                 sent,
-                [
-                    {"op": "task", "text": "Open Brave", "queue": True},
-                    {"op": "steer", "text": "search Rust"},
-                ],
+                [{"op": "task", "text": "Open Brave and then search Rust", "queue": True}],
             )
         finally:
             win.close()
@@ -1080,7 +1083,7 @@ class LiveStreamingDriveTests(unittest.TestCase):
     def test_start_live_mode_switches_guide_to_drive_and_starts_mic_immediately(self) -> None:
         from unittest.mock import MagicMock, patch  # noqa: PLC0415
 
-        win = self._make_window(fake_default=False, initial_mode="guide")
+        win = self._make_window(initial_mode="guide")
         try:
             win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
             win._start_process = MagicMock()  # type: ignore[method-assign]
@@ -1119,7 +1122,7 @@ class UniversalTtsAndSettingsTests(unittest.TestCase):
         freefall_gui = self._ensure_qapp()
         import tts_engine  # noqa: PLC0415
 
-        win = freefall_gui.FreefallWindow(fake_default=True, start_expanded=True, warmup_tts=False)
+        win = freefall_gui.FreefallWindow(start_expanded=True, warmup_tts=False)
         try:
             self.assertIsInstance(win._speaker, tts_engine.TtsSpeaker)
             win._speaker.speak = MagicMock(return_value=True)  # type: ignore[method-assign]
@@ -1201,7 +1204,7 @@ class UniversalTtsAndSettingsTests(unittest.TestCase):
             old_cfg_home = os.environ.get("XDG_CONFIG_HOME")
             os.environ["XDG_CONFIG_HOME"] = tmp
             try:
-                win = freefall_gui.FreefallWindow(fake_default=True, start_expanded=True, warmup_tts=False)
+                win = freefall_gui.FreefallWindow(start_expanded=True, warmup_tts=False)
                 try:
                     self.assertIsNotNone(win.tts_toggle_btn)
                     win._toggle_header_tts()
@@ -1500,7 +1503,7 @@ class PiiGuiWidgetTests(unittest.TestCase):
                 "pii_redaction_padding": 0,
             },
         ):
-            win = freefall_gui.FreefallWindow(fake_default=True, start_expanded=True)
+            win = freefall_gui.FreefallWindow(start_expanded=True)
             self.addCleanup(win.close)
             self.assertFalse(win.pii_pill_badge.isHidden())
             self.assertIn("PII Shield ON", win.pii_pill_badge.toolTip())

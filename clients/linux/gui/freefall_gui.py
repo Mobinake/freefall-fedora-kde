@@ -54,7 +54,8 @@ TASK_TIMEOUT_SECONDS = 180
 PTT_MIN_PEAK_RMS = 0.008
 PTT_MIN_DURATION_MS = 220
 SLOW_CONNECTION_MS = 4000
-LIVE_IDLE_TIMEOUT_MS = 15_000
+LIVE_IDLE_TIMEOUT_MS = 60_000
+LIVE_COALESCE_MS = 750
 TASK_TITLE_MAX_LEN = 44
 
 _SECRET_ENV_NAMES: tuple[str, ...] = (
@@ -482,6 +483,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 )
 
 import apps_catalog  # noqa: E402
+import gemini_live_stt  # noqa: E402
 import global_hotkey  # noqa: E402
 import icons  # noqa: E402
 import sound_cues  # noqa: E402
@@ -492,7 +494,6 @@ PROVIDER_PRESETS: tuple[str, ...] = (
     "openrouter:anthropic/claude-haiku-5.5",
     "gemini:gemini-3.5-flash-lite",
     "gemini:gemini-3.8-flash",
-    "fake:demo",
 )
 
 DECIDER_PRESETS: tuple[str, ...] = (
@@ -502,9 +503,11 @@ DECIDER_PRESETS: tuple[str, ...] = (
 )
 
 STT_PRESETS: tuple[str, ...] = (
-    "openrouter:openai/whisper-large-v3-turbo",
+    "gemini:gemini-transcribe-live-1",
+    "gemini:gemini-transcribe-1",
     "gemini:gemini-3.5-flash-lite",
     "gemini:gemini-3.8-flash",
+    "openrouter:openai/whisper-large-v3-turbo",
     "openrouter:openai/gpt-4o-mini-transcribe",
     "openrouter:nvidia/parakeet-tdt-0.6b-v3",
     "openrouter:mistralai/voxtral-mini-transcribe-3-1",
@@ -2343,6 +2346,8 @@ class FreefallWindow(QWidget):
 
     _live_level_sig = Signal(float, bool)
     _live_speech_start_sig = Signal()
+    _live_speech_audio_sig = Signal(bytes)
+    _live_speech_discarded_sig = Signal()
     _live_interim_sig = Signal(bytes, float, int)
     _live_interim_result_sig = Signal(int, int, str, float, int)
     _live_utterance_sig = Signal(bytes, float, int)
@@ -2356,7 +2361,6 @@ class FreefallWindow(QWidget):
     def __init__(
         self,
         *,
-        fake_default: bool = False,
         start_expanded: bool = False,
         initial_mode: str = "dry-run",
         smoke_live_preview: bool = False,
@@ -2378,7 +2382,6 @@ class FreefallWindow(QWidget):
         self._state = "idle"
         self._detail = ""
         self._mode = initial_mode if initial_mode in _MODE_LABELS else "dry-run"
-        self._fake_mode = bool(fake_default)
         self._active_run_mode: str = self._effective_run_mode()
         self._expanded = False
         self._running = False
@@ -2454,13 +2457,24 @@ class FreefallWindow(QWidget):
         self._live_idle_timer.setSingleShot(True)
         self._live_idle_timer.setInterval(LIVE_IDLE_TIMEOUT_MS)
         self._live_idle_timer.timeout.connect(self._on_live_idle_timeout)
+        self._live_coalesced_parts: list[str] = []
+        self._live_coalesced_peak = 0.0
+        self._live_coalesced_ms = 0
+        self._live_coalesce_timer = QTimer(self)
+        self._live_coalesce_timer.setSingleShot(True)
+        self._live_coalesce_timer.setInterval(LIVE_COALESCE_MS)
+        self._live_coalesce_timer.timeout.connect(self._flush_coalesced_voice)
         self._live_mic = live_voice.LiveMicStream(
             on_level=lambda level, speaking: self._live_level_sig.emit(level, speaking),
             on_speech_start=lambda: self._live_speech_start_sig.emit(),
+            on_speech_audio=lambda pcm: self._live_speech_audio_sig.emit(pcm),
+            on_speech_discarded=lambda: self._live_speech_discarded_sig.emit(),
+            on_raw_frame=lambda pcm, gated: self._on_live_raw_frame(pcm, gated),
             on_interim=lambda wav, rms, ms: self._live_interim_sig.emit(wav, rms, ms),
             on_utterance=lambda wav, rms, ms: self._live_utterance_sig.emit(wav, rms, ms),
             on_error=lambda msg: self._live_mic_error_sig.emit(msg),
         )
+        self._live_stt_stream: gemini_live_stt.GeminiLiveSttStream | None = None
         tts_spec = str(self._cfg.get("tts", config_store.DEFAULT_TTS)).strip() or config_store.DEFAULT_TTS
         tts_enabled = bool(self._cfg.get("tts_enabled", config_store.DEFAULT_TTS_ENABLED))
         tts_rate = config_store.clamp_tts_rate(self._cfg.get("tts_rate", config_store.DEFAULT_TTS_RATE))
@@ -2502,6 +2516,8 @@ class FreefallWindow(QWidget):
         self.transcript_ready.connect(self._on_transcript_ready)
         self._live_level_sig.connect(self._on_live_level)
         self._live_speech_start_sig.connect(self._on_live_speech_start)
+        self._live_speech_audio_sig.connect(self._on_live_speech_audio)
+        self._live_speech_discarded_sig.connect(self._on_live_speech_discarded)
         self._live_interim_sig.connect(self._on_live_interim)
         self._live_interim_result_sig.connect(self._on_live_interim_result)
         self._live_utterance_sig.connect(self._on_live_utterance)
@@ -2560,7 +2576,7 @@ class FreefallWindow(QWidget):
 
         self._log.write(
             "startup",
-            f"Freefall GUI started (mode={self._mode}, fake={self._fake_mode}, "
+            f"Freefall GUI started (mode={self._mode}, "
             f"provider={self._active_provider()}, tts_available={self._speaker.is_available()})",
         )
 
@@ -2589,10 +2605,10 @@ class FreefallWindow(QWidget):
         return self._mode == "background" and bool(self.private_input.text().strip())
 
     def _active_provider(self) -> str:
-        return "fake:demo" if self._fake_mode else str(self._cfg.get("provider", config_store.DEFAULT_PROVIDER))
+        return str(self._cfg.get("provider", config_store.DEFAULT_PROVIDER))
 
     def _active_decider(self) -> str:
-        return "local" if self._fake_mode else str(self._cfg.get("decider", config_store.DEFAULT_DECIDER))
+        return str(self._cfg.get("decider", config_store.DEFAULT_DECIDER))
 
     def _active_stt(self) -> str:
         return str(self._cfg.get("stt", config_store.DEFAULT_STT)).strip() or "off"
@@ -3196,7 +3212,7 @@ class FreefallWindow(QWidget):
         pr.addWidget(self.send_btn)
         pop.addWidget(self.prompt_frame)
 
-        # Complete mode row: Drive, Dry-run, Background, Guide + Fake chip
+        # Complete mode row: Drive, Dry-run, Background, Guide
         mode_row = QHBoxLayout()
         mode_row.setSpacing(5)
         self._mode_group = QButtonGroup(self)
@@ -3220,41 +3236,8 @@ class FreefallWindow(QWidget):
             self._mode_buttons[key] = btn
             mode_row.addWidget(btn, 1)
         self._mode_buttons[self._mode].setChecked(True)
-
-        self.fake_chip = QPushButton("Fake")
-        self.fake_chip.setCheckable(True)
-        self.fake_chip.setChecked(self._fake_mode)
-        self.fake_chip.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.fake_chip.setFixedHeight(28)
-        self.fake_chip.setMinimumWidth(56)
-        self.fake_chip.setToolTip("Offline demo mode (fake:demo + local, no API key needed)")
-        self.fake_chip.toggled.connect(self._on_fake_toggled)
-        mode_row.addWidget(self.fake_chip)
         pop.addLayout(mode_row)
         self._style_mode_buttons()
-
-        # Compact Fake demo active banner
-        self.fake_banner = QFrame()
-        self.fake_banner.setObjectName("fakeBanner")
-        self.fake_banner.setStyleSheet(
-            "QFrame#fakeBanner {"
-            "  background-color: rgba(56, 201, 139, 26);"
-            "  border: 1px solid rgba(56, 201, 139, 108);"
-            "  border-radius: 9px;"
-            "}"
-        )
-        fb = QHBoxLayout(self.fake_banner)
-        fb.setContentsMargins(9, 6, 9, 6)
-        fb.setSpacing(7)
-        fb_icon = QLabel()
-        fb_icon.setPixmap(icons.ui_pixmap("check", icons.LANDED, 13))
-        self.fake_banner_lbl = QLabel("Fake demo active — offline simulation, no API key required")
-        self.fake_banner_lbl.setWordWrap(True)
-        self.fake_banner_lbl.setStyleSheet("font-size: 11px; font-weight: 500; color: #7EE4B8;")
-        fb.addWidget(fb_icon)
-        fb.addWidget(self.fake_banner_lbl, 1)
-        self.fake_banner.setVisible(self._fake_mode)
-        pop.addWidget(self.fake_banner)
 
         # Private app input (visible when Background mode is selected)
         self.private_row = QFrame()
@@ -3544,31 +3527,6 @@ class FreefallWindow(QWidget):
                     "}"
                     "QPushButton:hover { color: #F3F4F7; background-color: rgba(255, 255, 255, 18); }"
                 )
-        if self._fake_mode:
-            self.fake_chip.setStyleSheet(
-                "QPushButton {"
-                "  background-color: rgba(56, 201, 139, 55);"
-                "  color: #63DCA6;"
-                "  border: 1px solid rgba(56, 201, 139, 165);"
-                "  border-radius: 7px;"
-                "  font-size: 11px;"
-                "  font-weight: 700;"
-                "  padding: 0 10px;"
-                "}"
-            )
-        else:
-            self.fake_chip.setStyleSheet(
-                "QPushButton {"
-                "  background-color: #13161E;"
-                "  color: #9AA0AC;"
-                "  border: 1px solid rgba(255, 255, 255, 20);"
-                "  border-radius: 7px;"
-                "  font-size: 11px;"
-                "  font-weight: 500;"
-                "  padding: 0 10px;"
-                "}"
-                "QPushButton:hover { color: #F3F4F7; background-color: rgba(255, 255, 255, 14); }"
-            )
 
     def _clear_mode_examples(self) -> None:
         for w in self._mode_example_widgets:
@@ -3618,37 +3576,19 @@ class FreefallWindow(QWidget):
         self.prompt_input.setCursorPosition(len(text))
 
     def _effective_run_mode(self) -> str:
-        # fake:demo rejects drive/background with dry_run_only; simulate safely in dry-run.
-        if self._fake_mode and self._mode in ("drive", "background"):
-            return "dry-run"
         return self._mode
 
     def _update_mode_card(self) -> None:
         mode = self._mode
-        if self._fake_mode and mode in ("drive", "background"):
-            self.fake_banner_lbl.setText(
-                "Fake demo active — simulates safely in dry-run, no API key required"
-            )
-        else:
-            self.fake_banner_lbl.setText(
-                "Fake demo active — offline simulation, no API key required"
-            )
         if mode == "drive":
             self.mode_card_icon.setPixmap(icons.ui_pixmap("drive", icons.CANOPY, 14))
-            if self._fake_mode:
-                self.mode_card_title.setText("Drive Mode (Fake Demo)")
-                self.mode_card_tag.setText("Simulated · Safe")
-                self.mode_card_body.setText(
-                    "Fake demo active — simulates steps safely without moving your mouse or clicking."
-                )
-            else:
-                self.mode_card_title.setText("Drive Mode")
-                self.mode_card_tag.setText("Full control")
-                self.mode_card_body.setText(
-                    "Controls your desktop through Wayland RemoteDesktop portal with "
-                    "safety confirmations before risky clicks. Press <b>Meta+Esc</b> "
-                    "anytime for emergency stop."
-                )
+            self.mode_card_title.setText("Drive Mode")
+            self.mode_card_tag.setText("Full control")
+            self.mode_card_body.setText(
+                "Controls your desktop through Wayland RemoteDesktop portal with "
+                "safety confirmations before risky clicks. Press <b>Meta+Esc</b> "
+                "anytime for emergency stop."
+            )
             self._add_example_pills(["Describe what is on screen", "Open YouTube in Brave"])
         elif mode == "dry-run":
             self.mode_card_icon.setPixmap(icons.ui_pixmap("shield", icons.LANDED, 14))
@@ -3661,19 +3601,12 @@ class FreefallWindow(QWidget):
             self._add_example_pills(["Describe what is on screen", "Find the Settings button"])
         elif mode == "background":
             self.mode_card_icon.setPixmap(icons.ui_pixmap("lock", icons.SKY, 14))
-            if self._fake_mode:
-                self.mode_card_title.setText("Background Mode (Fake Demo)")
-                self.mode_card_tag.setText("Simulated · Safe")
-                self.mode_card_body.setText(
-                    "Fake demo active — simulates steps safely in dry-run without automating a real app."
-                )
-            else:
-                self.mode_card_title.setText("Background Mode")
-                self.mode_card_tag.setText("Single app · Pointer-free")
-                self.mode_card_body.setText(
-                    "Automates one chosen app through Linux AT-SPI accessibility without "
-                    "moving your mouse pointer or stealing focus. Pick a target app above."
-                )
+            self.mode_card_title.setText("Background Mode")
+            self.mode_card_tag.setText("Single app · Pointer-free")
+            self.mode_card_body.setText(
+                "Automates one chosen app through Linux AT-SPI accessibility without "
+                "moving your mouse pointer or stealing focus. Pick a target app above."
+            )
             self._add_example_pills(["List visible buttons", "Summarize this window"])
         else:
             self.mode_card_icon.setPixmap(icons.ui_pixmap("eye", icons.SKY, 14))
@@ -3688,7 +3621,7 @@ class FreefallWindow(QWidget):
                 "• <b>Push-to-Talk</b>: click the mic icon (<b>Ctrl+Space</b> / <b>F8</b>).<br>"
                 "• <b>Emergency Stop</b>: press <b>Meta+Esc</b> anytime.<br>"
                 "• <b>Modes</b>: <b>Drive</b> (control), <b>Dry-run</b> (plan only), "
-                "<b>Background</b> (one app), <b>Guide</b> (explain), <b>Fake</b> (offline demo)."
+                "<b>Background</b> (one app), <b>Guide</b> (explain)."
             )
             self._add_example_pills(["Show me how to search here", "Explain what is on my screen"])
 
@@ -3731,16 +3664,6 @@ class FreefallWindow(QWidget):
         self._refresh_status_display()
         self._refit()
 
-    def _on_fake_toggled(self, checked: bool) -> None:
-        self._fake_mode = bool(checked)
-        self.fake_banner.setVisible(self._fake_mode)
-        self._style_mode_buttons()
-        self._refresh_key_banner()
-        self._refresh_live_bar()
-        self._update_mode_card()
-        self._refresh_status_display()
-        self._refit()
-
     def _active_pii_redaction(self) -> str:
         return config_store.normalize_pii_redaction(self._cfg.get("pii_redaction"))
 
@@ -3754,9 +3677,6 @@ class FreefallWindow(QWidget):
         return config_store.clamp_pii_padding(self._cfg.get("pii_redaction_padding"))
     def _refresh_key_banner(self) -> None:
         self._missing_key_env: str | None = None
-        if self._fake_mode:
-            self.key_banner.setVisible(False)
-            return
         provider = self._active_provider()
         ok, key_name = config_store.has_key_for_provider(provider)
         if not ok and key_name:
@@ -4558,7 +4478,7 @@ class FreefallWindow(QWidget):
     # ---- Always-On Live Hands-Free Mode ----
     def _live_mode_badge_text(self) -> str:
         mode_name = _MODE_LABELS.get(self._mode, self._mode)
-        return f"Live · Fake ({mode_name})" if self._fake_mode else f"Live · {mode_name}"
+        return f"Live · {mode_name}"
 
     def _live_phase_label(self) -> str:
         if self._live_phase == "acting" and self._live_queued_count > 0:
@@ -4736,10 +4656,10 @@ class FreefallWindow(QWidget):
             return
 
         # Auto-select Drive mode from Dry-run or Guide so Live controls the desktop in real time.
-        if self._mode in ("dry-run", "guide") and not self._fake_mode:
+        if self._mode in ("dry-run", "guide"):
             self._set_mode("drive")
 
-        if self._mode == "background" and not self._fake_mode and not self.private_input.text().strip():
+        if self._mode == "background" and not self.private_input.text().strip():
             self.set_expanded(True)
             self._show_answer(
                 "Background Live mode needs a target app name.",
@@ -4749,16 +4669,15 @@ class FreefallWindow(QWidget):
             self.private_input.setFocus()
             return
 
-        if not self._fake_mode:
-            ok, key_name = config_store.has_key_for_provider(self._active_provider())
-            if not ok and key_name:
-                self._refresh_key_banner()
-                self.set_expanded(True)
-                self.open_settings(focus_key=True, focus_key_env=key_name)
-                return
+        ok, key_name = config_store.has_key_for_provider(self._active_provider())
+        if not ok and key_name:
+            self._refresh_key_banner()
+            self.set_expanded(True)
+            self.open_settings(focus_key=True, focus_key_env=key_name)
+            return
 
         stt_spec = self._active_stt()
-        if not self._fake_mode and stt_spec != "off":
+        if stt_spec != "off":
             stt_key = voice_stt.stt_needs_key(stt_spec)
             if stt_key and not config_store.secret_status(stt_key).is_set:
                 self._refresh_key_banner()
@@ -4767,7 +4686,7 @@ class FreefallWindow(QWidget):
                 return
 
         capture_cmd = live_voice.find_live_capture_cmd()
-        if capture_cmd is None and not self._fake_mode:
+        if capture_cmd is None:
             self._set_state("error", "No mic recorder")
             self._show_answer(
                 "No live audio recorder found. Install pipewire-utils (`pw-record`) or alsa-utils (`arecord`).",
@@ -4803,8 +4722,6 @@ class FreefallWindow(QWidget):
         ]
         if effective_mode == "drive":
             args.append("--drive-consent")
-        if self._fake_mode:
-            args.append("--fake")
         if effective_mode == "background":
             args.extend(["--private", self.private_input.text().strip()])
 
@@ -4847,6 +4764,29 @@ class FreefallWindow(QWidget):
         self._turn_actions = 0
         self._turn_said = False
 
+        # Start streaming Gemini Live STT if configured so WS warms up in parallel with the brain.
+        self._stop_live_stt_stream()
+        try:
+            stt_vendor, stt_model = voice_stt.parse_stt_spec(stt_spec)
+        except ValueError:
+            stt_vendor, stt_model = "off", ""
+        if stt_vendor == "gemini" and gemini_live_stt.is_gemini_live_stt_model(stt_model):
+            gemini_key = child_env.get("GEMINI_API_KEY", "").strip() or child_env.get("GOOGLE_API_KEY", "").strip()
+            if gemini_key:
+                stream = gemini_live_stt.GeminiLiveSttStream(
+                    api_key=gemini_key,
+                    model=stt_model,
+                    language=self._active_stt_language(),
+                    base_url=child_env.get("FREEFALL_GEMINI_BASE_URL", ""),
+                    on_interim=lambda g, s, txt, p, m: self._live_interim_result_sig.emit(g, s, txt, float(p), int(m)),
+                    on_final=lambda g, s, txt, p, m: self._live_stt_result_sig.emit(g, txt, float(p), int(m), s),
+                    on_error=lambda g, s, err: self._live_stt_error_sig.emit(g, err, s),
+                    on_fallback=lambda g, s, wav, p, m: self._on_live_stream_fallback(g, s, wav, float(p), int(m)),
+                    on_log=lambda msg: self._log.write("live", msg),
+                )
+                if stream.start():
+                    self._live_stt_stream = stream
+
         # Start microphone immediately so early speech buffers while backend initializes.
         if capture_cmd is not None:
             mic_ok = self._live_mic.start()
@@ -4862,13 +4802,16 @@ class FreefallWindow(QWidget):
         self.consent_banner.setVisible(False)
         self.confirm_banner.setVisible(False)
         self._is_doctor = False
-        self.set_expanded(True)
+        # why: keep the floating pill compact during Live Drive so the 404x690 drawer never
+        # covers centered desktop apps (e.g. Telegram's chat list) where Drive needs to click.
+        if effective_mode == "drive" and not self._user_expanded_during_live:
+            self.set_expanded(False)
         self._update_mode_card()
         self._refresh_live_bar()
         self._set_state("live", "Listening (starting Drive)..." if capture_cmd is not None else "Starting Live...")
         self._log.write(
             "live",
-            f"Starting Live session (mode={self._mode}, effective_mode={effective_mode}, fake={self._fake_mode})",
+            f"Starting Live session (mode={self._mode}, effective_mode={effective_mode})",
         )
         self._start_process(program, args, child_env)
 
@@ -4896,7 +4839,9 @@ class FreefallWindow(QWidget):
         self._user_expanded_during_live = False
         self._clear_slow_connection()
         self._stop_live_idle_timer()
+        self._clear_coalesced_voice()
         self._live_mic.stop()
+        self._stop_live_stt_stream()
         self._speaker.interrupt()
         if was_active:
             self._play_sound_cue("listen_stop")
@@ -4918,6 +4863,110 @@ class FreefallWindow(QWidget):
             self._set_state("idle", "")
             self._update_mode_card()
         self._refit()
+
+    def _stop_live_stt_stream(self) -> None:
+        stream = self._live_stt_stream
+        self._live_stt_stream = None
+        if stream is not None:
+            stream.stop()
+
+    def _clear_coalesced_voice(self) -> None:
+        self._live_coalesce_timer.stop()
+        self._live_coalesced_parts.clear()
+        self._live_coalesced_peak = 0.0
+        self._live_coalesced_ms = 0
+
+    def _flush_coalesced_voice(self) -> None:
+        parts = [p.strip() for p in self._live_coalesced_parts if p and p.strip()]
+        peak_rms = self._live_coalesced_peak
+        speech_ms = self._live_coalesced_ms
+        self._clear_coalesced_voice()
+        if not self._live_active or not parts:
+            return
+        combined = " ".join(parts).strip()
+        if live_voice.is_non_command_noise(
+            combined,
+            peak_rms,
+            speech_ms,
+            noise_floor=self._live_mic.noise_floor,
+        ):
+            self._log.write("live", f"Ignored ambient noise/filler ({speech_ms}ms, rms={peak_rms:.3f}, text={combined!r})")
+            if (
+                not self._live_turn_active
+                and not self._live_tts_speaking
+                and not self._live_speech_active
+                and self._live_stt_inflight == 0
+            ):
+                self._restore_live_idle_phase()
+                self._sync_live_idle_timer(reset=True)
+                self._refresh_live_bar()
+            return
+        self._log.write("live", f"final voice dispatch: {combined}")
+        self._dispatch_live_task(combined, source="voice", queue=True)
+
+    def _on_live_raw_frame(self, pcm: bytes, _gated: bool) -> None:
+        # Runs on mic capture thread; only pushes into thread-safe queue.Queue.
+        if not self._live_active:
+            return
+        stream = self._live_stt_stream
+        if stream is not None and stream.is_running and stream.continuous:
+            stream.push_continuous_pcm(self._live_gen, pcm)
+
+    def _on_live_speech_audio(self, pcm: bytes) -> None:
+        if not self._live_active or self._live_muted:
+            return
+        stream = self._live_stt_stream
+        if stream is not None and stream.is_running and not stream.continuous:
+            stream.push_pcm(self._live_gen, self._live_utterance_seq, pcm)
+
+    def _on_live_speech_discarded(self) -> None:
+        if not self._live_active or self._live_muted:
+            return
+        self._live_speech_active = False
+        self._action_extractor.reset()
+        self._log.write("live", f"speech discarded (seq={self._live_utterance_seq})")
+        stream = self._live_stt_stream
+        if stream is not None and not stream.continuous and self._live_utterance_seq > 0:
+            stream.cancel_turn(self._live_utterance_seq)
+        if (
+            not self._live_turn_active
+            and not self._live_tts_speaking
+            and self._live_stt_inflight == 0
+        ):
+            self._restore_live_idle_phase()
+            self._sync_live_idle_timer(reset=True)
+            self._refresh_live_bar()
+
+    def _on_live_stream_fallback(
+        self,
+        gen: int,
+        utt_seq: int,
+        wav_bytes: bytes,
+        peak_rms: float,
+        speech_ms: int,
+    ) -> None:
+        if gen != self._live_gen or not self._live_active:
+            return
+        lang = self._active_stt_language()
+        env = config_store.build_child_env(
+            provider=self._active_provider(),
+            decider=self._active_decider(),
+            stt=f"gemini:{voice_stt.GEMINI_REST_FALLBACK_STT_MODEL}",
+            stt_language=lang,
+        )
+        secret_vals = tuple(v for k, v in env.items() if k in _SECRET_ENV_NAMES and v)
+        try:
+            text = voice_stt.transcribe_wav_bytes(
+                wav_bytes,
+                f"gemini:{voice_stt.GEMINI_REST_FALLBACK_STT_MODEL}",
+                language=lang,
+                env=env,
+                timeout=20.0,
+            )
+            self._live_stt_result_sig.emit(gen, text, float(peak_rms), int(speech_ms), utt_seq)
+        except Exception as exc:
+            safe = _redact_log_text(voice_stt.redact_secret(str(exc), secret_vals), secret_vals)
+            self._live_stt_error_sig.emit(gen, safe, utt_seq)
 
     def _on_live_level(self, level: float, _speaking: bool) -> None:
         if not self._live_active or self._live_muted:
@@ -4942,6 +4991,9 @@ class FreefallWindow(QWidget):
         self._speaker.stop()
         self._stop_live_idle_timer()
         self._log.write("live", f"speech start (seq={self._live_utterance_seq})")
+        stream = self._live_stt_stream
+        if stream is not None and stream.is_running:
+            stream.begin_turn(self._live_gen, self._live_utterance_seq)
         if self._live_phase in ("listening", "speaking", "starting", "transcribing"):
             self._live_phase = "hearing"
             self._refresh_live_bar()
@@ -4956,11 +5008,10 @@ class FreefallWindow(QWidget):
     def _on_live_interim(self, wav_bytes: bytes, peak_rms: float, speech_ms: int) -> None:
         if not self._live_active or self._live_muted or self._live_interim_busy:
             return
+        if self._live_stt_stream is not None and self._live_stt_stream.is_running:
+            return
         stt_spec = self._active_stt()
-        stt_key = voice_stt.stt_needs_key(stt_spec)
-        if stt_spec == "off" or (
-            self._fake_mode and stt_key and not config_store.secret_status(stt_key).is_set
-        ):
+        if stt_spec == "off":
             return
 
         gen = self._live_gen
@@ -5004,13 +5055,21 @@ class FreefallWindow(QWidget):
         if gen != self._live_gen or not self._live_active:
             return
         self._live_interim_busy = False
-        if utt_seq != self._live_utterance_seq or utt_seq in self._live_cancelled_seqs:
+        is_continuous = (
+            self._live_stt_stream is not None
+            and self._live_stt_stream.is_running
+            and self._live_stt_stream.continuous
+        )
+        if (not is_continuous and utt_seq != self._live_utterance_seq) or utt_seq in self._live_cancelled_seqs:
             return
         cleaned = (text or "").strip()
         if live_voice.is_likely_hallucination(cleaned, peak_rms, speech_ms):
             return
         if live_voice.is_voice_stop_command(cleaned):
             self._live_cancelled_seqs.add(utt_seq)
+            self._clear_coalesced_voice()
+            if self._live_stt_stream is not None:
+                self._live_stt_stream.cancel_turn(utt_seq)
             self._live_speech_active = False
             self._live_pending_tasks.clear()
             self._live_queued_count = 0
@@ -5031,12 +5090,12 @@ class FreefallWindow(QWidget):
             self._set_state("live", "Listening (Live)")
             return
 
+        # Show interim words for immediate feedback only; dispatch the complete utterance at end of speech
+        # so multi-clause requests (e.g. "open Telegram and enter the first chat") are never split into steer.
+        if self._live_coalesce_timer.isActive():
+            self._live_coalesce_timer.start()
         self._live_last_transcript = f"Hearing: {cleaned}"
         self._refresh_live_bar()
-        clauses = self._action_extractor.extract_interim(cleaned, is_pause=speech_ms >= 500)
-        for clause in clauses:
-            self._log.write("live", f"interim action dispatched: {clause}")
-            self._dispatch_live_task(clause, source="live-stream", queue=True)
 
     def _on_live_utterance(self, wav_bytes: bytes, peak_rms: float, speech_ms: int) -> None:
         if not self._live_active or self._live_muted:
@@ -5044,15 +5103,26 @@ class FreefallWindow(QWidget):
         self._live_speech_active = False
         self._stop_live_idle_timer()
         stt_spec = self._active_stt()
-        stt_key = voice_stt.stt_needs_key(stt_spec)
-        if stt_spec == "off" or (self._fake_mode and stt_key and not config_store.secret_status(stt_key).is_set):
+        if stt_spec == "off":
             self._live_last_transcript = (
-                "Fake Live active — type a prompt above or configure STT in Settings for voice."
+                "Voice input is off — type a prompt above or configure STT in Settings."
             )
             if not self._live_turn_active and not self._live_tts_speaking and self._live_stt_inflight == 0:
                 self._restore_live_idle_phase()
                 self._sync_live_idle_timer(reset=True)
             self._refresh_live_bar()
+            return
+
+        stream = self._live_stt_stream
+        if stream is not None and stream.is_running:
+            self._live_stt_inflight += 1
+            if self._live_phase != "acting":
+                self._live_phase = "transcribing"
+                self._refresh_live_bar()
+            if stream.continuous:
+                stream.flush_turn(self._live_gen, self._live_utterance_seq, peak_rms, speech_ms)
+            else:
+                stream.end_turn(self._live_gen, self._live_utterance_seq, peak_rms, speech_ms)
             return
 
         gen = self._live_gen
@@ -5097,7 +5167,12 @@ class FreefallWindow(QWidget):
         if gen != self._live_gen or not self._live_active:
             return
         self._live_stt_inflight = max(0, self._live_stt_inflight - 1)
-        is_current = utt_seq is None or utt_seq == self._live_utterance_seq
+        is_continuous = (
+            self._live_stt_stream is not None
+            and self._live_stt_stream.is_running
+            and self._live_stt_stream.continuous
+        )
+        is_current = is_continuous or utt_seq is None or utt_seq == self._live_utterance_seq
         if is_current:
             self._live_speech_active = False
             extractor = self._action_extractor
@@ -5123,8 +5198,13 @@ class FreefallWindow(QWidget):
             return
 
         cleaned = (text or "").strip()
-        if live_voice.is_likely_hallucination(cleaned, peak_rms, speech_ms):
-            self._log.write("live", f"Ignored silence hallucination ({speech_ms}ms, rms={peak_rms:.3f})")
+        if live_voice.is_non_command_noise(
+            cleaned,
+            peak_rms,
+            speech_ms,
+            noise_floor=self._live_mic.noise_floor,
+        ):
+            self._log.write("live", f"Ignored ambient noise/filler ({speech_ms}ms, rms={peak_rms:.3f}, text={cleaned!r})")
             if is_current:
                 self._action_extractor.reset()
             if can_restore:
@@ -5135,6 +5215,7 @@ class FreefallWindow(QWidget):
 
         if live_voice.is_voice_stop_command(cleaned):
             self._speaker.stop()
+            self._clear_coalesced_voice()
             self._live_pending_tasks.clear()
             self._live_queued_count = 0
             self._live_turn_active = False
@@ -5152,6 +5233,20 @@ class FreefallWindow(QWidget):
             self._log.write("live", f"Voice stop command: {cleaned}")
             self._refresh_live_bar()
             self._set_state("live", "Listening (Live)")
+            return
+
+        stream = self._live_stt_stream
+        if stream is not None and stream.is_running and stream.continuous:
+            # why: do not run extract_final here, since its leading-connector trim would drop "y "/"luego "
+            # from the start of continuation fragments after a pause.
+            if is_current:
+                self._action_extractor.reset()
+            self._live_coalesced_parts.append(cleaned)
+            self._live_coalesced_peak = max(self._live_coalesced_peak, peak_rms)
+            self._live_coalesced_ms += max(0, speech_ms)
+            self._live_coalesce_timer.start()
+            self._live_last_transcript = f"Hearing: {' '.join(self._live_coalesced_parts)}"
+            self._refresh_live_bar()
             return
 
         tail = extractor.extract_final(cleaned)
@@ -5172,7 +5267,12 @@ class FreefallWindow(QWidget):
         if gen != self._live_gen or not self._live_active:
             return
         self._live_stt_inflight = max(0, self._live_stt_inflight - 1)
-        is_current = utt_seq is None or utt_seq == self._live_utterance_seq
+        is_continuous = (
+            self._live_stt_stream is not None
+            and self._live_stt_stream.is_running
+            and self._live_stt_stream.continuous
+        )
+        is_current = is_continuous or utt_seq is None or utt_seq == self._live_utterance_seq
         self._log.write("live", f"STT error: {err}" if is_current else f"Ignored stale STT error (seq={utt_seq}): {err}")
         if not is_current:
             return
@@ -5580,7 +5680,7 @@ class FreefallWindow(QWidget):
 
         if self._running or self._voice_transcribing:
             return
-        if self._mode == "background" and not self._fake_mode and not self.private_input.text().strip():
+        if self._mode == "background" and not self.private_input.text().strip():
             self._show_answer(
                 "Background mode needs a target app name in the Private app field.",
                 title="Target app required",
@@ -5588,13 +5688,12 @@ class FreefallWindow(QWidget):
             )
             self.private_input.setFocus()
             return
-        if not self._fake_mode:
-            ok, key_name = config_store.has_key_for_provider(self._active_provider())
-            if not ok and key_name:
-                self._refresh_key_banner()
-                self.set_expanded(True)
-                self.open_settings(focus_key=True, focus_key_env=key_name)
-                return
+        ok, key_name = config_store.has_key_for_provider(self._active_provider())
+        if not ok and key_name:
+            self._refresh_key_banner()
+            self.set_expanded(True)
+            self.open_settings(focus_key=True, focus_key_env=key_name)
+            return
 
         backend = _find_freefall_backend()
         if backend is None:
@@ -5625,8 +5724,6 @@ class FreefallWindow(QWidget):
         ]
         if effective_mode == "drive":
             args.append("--drive-consent")
-        if self._fake_mode:
-            args.append("--fake")
         if effective_mode == "background":
             args.extend(["--private", self.private_input.text().strip()])
 
@@ -5660,7 +5757,7 @@ class FreefallWindow(QWidget):
             self.clearFocus()
         self._log.write(
             "run",
-            f"Launch task (mode={self._mode}, effective_mode={effective_mode}, fake={self._fake_mode}, "
+            f"Launch task (mode={self._mode}, effective_mode={effective_mode}, "
             f"provider={self._active_provider()}): {text}",
         )
         self._start_process(program, args, child_env)
@@ -6001,9 +6098,6 @@ class FreefallWindow(QWidget):
                     if capture_cmd is not None:
                         mic_ok = self._live_mic.start()
                         self._log.write("live", "mic started (fallback)" if mic_ok else "mic failed to start")
-                    elif self._fake_mode:
-                        self._live_last_transcript = "No mic recorder — type prompts above in Fake Live mode."
-                        self._refresh_live_bar()
                 pending = self._live_pending_tasks
                 self._live_pending_tasks = []
                 if len(pending) > 1:
@@ -6467,7 +6561,6 @@ class TrayController:
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Freefall floating desktop GUI (Linux)")
     parser.add_argument("--wayland", action="store_true", help="Force native Wayland QPA instead of xcb")
-    parser.add_argument("--fake", action="store_true", help="Start with Fake demo mode enabled")
     parser.add_argument("--doctor", action="store_true", help="Run system doctor immediately on launch")
     parser.add_argument("--expanded", action="store_true", help="Start with the command popover expanded")
     parser.add_argument(
@@ -6540,7 +6633,6 @@ def main(argv: list[str] | None = None) -> int:
 
     smoke_img_path = args.smoke_screenshot or args.smoke_resized_screenshot
     window = FreefallWindow(
-        fake_default=args.fake,
         start_expanded=bool(
             args.expanded
             or smoke_img_path

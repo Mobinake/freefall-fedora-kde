@@ -16,6 +16,27 @@ _GUI_DIR = Path(__file__).resolve().parent
 if str(_GUI_DIR) not in sys.path:
     sys.path.insert(0, str(_GUI_DIR))
 
+_TEST_DATA_DIR: tempfile.TemporaryDirectory[str] | None = None
+_ORIG_XDG_DATA_HOME: str | None = None
+
+
+def setUpModule() -> None:  # noqa: N802
+    global _TEST_DATA_DIR, _ORIG_XDG_DATA_HOME
+    _ORIG_XDG_DATA_HOME = os.environ.get("XDG_DATA_HOME")
+    _TEST_DATA_DIR = tempfile.TemporaryDirectory(prefix="freefall-skydive-tests-")
+    os.environ["XDG_DATA_HOME"] = _TEST_DATA_DIR.name
+
+
+def tearDownModule() -> None:  # noqa: N802
+    global _TEST_DATA_DIR, _ORIG_XDG_DATA_HOME
+    if _ORIG_XDG_DATA_HOME is None:
+        os.environ.pop("XDG_DATA_HOME", None)
+    else:
+        os.environ["XDG_DATA_HOME"] = _ORIG_XDG_DATA_HOME
+    if _TEST_DATA_DIR is not None:
+        _TEST_DATA_DIR.cleanup()
+        _TEST_DATA_DIR = None
+
 import config_store  # noqa: E402
 
 
@@ -170,7 +191,7 @@ class SkydiveHelperAndWidgetTests(unittest.TestCase):
 
     def test_pill_states_idle_starting_listening_acting_stay_persistent(self) -> None:
         gui = self._ensure_gui()
-        win = gui.FreefallWindow(fake_default=True, start_expanded=True, warmup_tts=False)
+        win = gui.FreefallWindow(start_expanded=True, warmup_tts=False)
         try:
             # Idle state: inline editable pill input with "Control computer"
             self.assertEqual(win.pill_input.placeholderText(), "Control computer")
@@ -199,7 +220,6 @@ class SkydiveHelperAndWidgetTests(unittest.TestCase):
             self.assertGreater(win.pill_waveform.current_level(), 0.5)
 
             # Acting state in Drive mode keeps user's expanded state and keeps waveform/orb/stop visibly ON.
-            win._fake_mode = False
             win._set_mode("drive")
             win._live_backend_ready = True
             win._user_expanded_during_live = False
@@ -238,9 +258,8 @@ class SkydiveHelperAndWidgetTests(unittest.TestCase):
 
     def test_acting_respects_explicit_user_expand_during_live(self) -> None:
         gui = self._ensure_gui()
-        win = gui.FreefallWindow(fake_default=True, start_expanded=False, warmup_tts=False)
+        win = gui.FreefallWindow(start_expanded=False, warmup_tts=False)
         try:
-            win._fake_mode = False
             win._set_mode("drive")
             win._live_active = True
             win._live_backend_ready = True
@@ -254,7 +273,7 @@ class SkydiveHelperAndWidgetTests(unittest.TestCase):
 
     def test_slow_connection_badge_appears_and_clears_on_activity(self) -> None:
         gui = self._ensure_gui()
-        win = gui.FreefallWindow(fake_default=True, start_expanded=False, warmup_tts=False)
+        win = gui.FreefallWindow(start_expanded=False, warmup_tts=False)
         try:
             win._live_active = True
             win._live_phase = "acting"
@@ -276,7 +295,7 @@ class SkydiveDetachedCardsTests(unittest.TestCase):
         import freefall_gui  # noqa: PLC0415
 
         QApplication.instance() or QApplication([])
-        return freefall_gui.FreefallWindow(fake_default=True, start_expanded=False, warmup_tts=False)
+        return freefall_gui.FreefallWindow(start_expanded=False, warmup_tts=False)
 
     def test_confirm_card_drops_below_collapsed_pill_and_blocks_keyboard_approve(self) -> None:
         from PySide6.QtCore import Qt  # noqa: PLC0415
@@ -406,7 +425,6 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
         import freefall_gui  # noqa: PLC0415
 
         QApplication.instance() or QApplication([])
-        kwargs.setdefault("fake_default", False)
         kwargs.setdefault("start_expanded", False)
         kwargs.setdefault("initial_mode", "drive")
         kwargs.setdefault("warmup_tts", False)
@@ -578,7 +596,7 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
         import time  # noqa: PLC0415
         import freefall_gui  # noqa: PLC0415
 
-        self.assertEqual(freefall_gui.LIVE_IDLE_TIMEOUT_MS, 15_000)
+        self.assertEqual(freefall_gui.LIVE_IDLE_TIMEOUT_MS, 60_000)
         win = self._make_window()
         try:
             sent: list[dict] = []
@@ -592,10 +610,10 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             win._running = True
             win._process = MagicMock()
 
-            # live.ready with no pending tasks starts 15s idle timer & shows countdown in subchip.
+            # live.ready with no pending tasks starts 60s idle timer & shows countdown in subchip.
             win._dispatch_event({"event": "live.ready"})
             self.assertTrue(win._live_idle_timer.isActive())
-            self.assertEqual(win.subchip_label.text(), "Listening · 15s")
+            self.assertEqual(win.subchip_label.text(), "Listening · 60s")
 
             # Anim tick updates subchip countdown when remaining seconds change.
             win._live_idle_deadline = time.monotonic() + 11.2
@@ -716,10 +734,10 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             self.assertFalse(win._live_active)
             self.assertFalse(win._live_idle_timer.isActive())
             self.assertIn({"op": "quit"}, sent)
-            self.assertEqual(win._detail, "Live stopped (15s idle)")
+            self.assertEqual(win._detail, "Live stopped (60s idle)")
             self.assertTrue(
                 any(
-                    "Auto-stopping Live session after 15s inactivity" in str(c)
+                    "Auto-stopping Live session after 60s inactivity" in str(c)
                     for c in win._log.write.call_args_list
                 )
             )
@@ -1004,20 +1022,6 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             self.assertFalse(win._live_speech_active)
             self.assertEqual(win._live_phase, "listening")
             self.assertTrue(win._live_idle_timer.isActive())
-
-            # Fake mode without required STT key also restores listening + timer.
-            win._fake_mode = True
-            win._on_live_speech_start()
-            fake_status = MagicMock(is_set=False)
-            with (
-                patch.object(win, "_active_stt", return_value="openai"),
-                patch("voice_stt.stt_needs_key", return_value="OPENAI_API_KEY"),
-                patch("config_store.secret_status", return_value=fake_status),
-            ):
-                win._on_live_utterance(b"RIFF0000", 0.09, 600)
-            self.assertFalse(win._live_speech_active)
-            self.assertEqual(win._live_phase, "listening")
-            self.assertTrue(win._live_idle_timer.isActive())
         finally:
             win.close()
 
@@ -1082,6 +1086,68 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             win.confirm_banner.setVisible(True)
             win._reply_confirm(True)
             self.assertFalse(win._expanded)
+        finally:
+            win.close()
+
+    def test_short_burst_speech_discarded_restores_listening_and_idle_timer(self) -> None:
+        win = self._make_window()
+        try:
+            win._write_stdin_json = lambda _p: None  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_mic.start = MagicMock(return_value=True)  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_gen = 1
+            win._live_stt_stream = MagicMock()  # type: ignore[assignment]
+            win._live_stt_stream.continuous = False
+            win._dispatch_event({"event": "live.ready"})
+
+            win._on_live_speech_start()
+            seq = win._live_utterance_seq
+            self.assertTrue(win._live_speech_active)
+            self.assertEqual(win._live_phase, "hearing")
+            self.assertFalse(win._live_idle_timer.isActive())
+
+            win._on_live_speech_discarded()
+            self.assertFalse(win._live_speech_active)
+            self.assertEqual(win._live_phase, "listening")
+            self.assertTrue(win._live_idle_timer.isActive())
+            win._live_stt_stream.cancel_turn.assert_called_with(seq)
+        finally:
+            win.close()
+
+    def test_continuous_coalescing_joins_fragments_and_stop_cancels_immediately(self) -> None:
+        win = self._make_window()
+        try:
+            sent: list[dict] = []
+            win._write_stdin_json = lambda payload: sent.append(payload)  # type: ignore[method-assign]
+            win._speaker.stop = MagicMock()  # type: ignore[method-assign]
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_gen = 1
+            mock_stream = MagicMock()
+            mock_stream.is_running = True
+            mock_stream.continuous = True
+            win._live_stt_stream = mock_stream  # type: ignore[assignment]
+
+            win._on_live_stt_result(1, "Quiero que abras Telegram", 0.04, 1200, utt_seq=1001)
+            self.assertEqual(sent, [])
+            self.assertTrue(win._live_coalesce_timer.isActive())
+
+            win._on_live_stt_result(1, "y entres en el primer chat", 0.04, 1100, utt_seq=1002)
+            self.assertEqual(sent, [])
+            win._flush_coalesced_voice()
+            self.assertEqual(
+                sent,
+                [{"op": "task", "text": "Quiero que abras Telegram y entres en el primer chat", "queue": True}],
+            )
+
+            # Stop command cancels immediately without waiting for coalescing.
+            win._on_live_stt_result(1, "Abre Brave", 0.04, 800, utt_seq=1003)
+            self.assertTrue(win._live_coalesce_timer.isActive())
+            win._on_live_interim_result(1, 1004, "para", 0.06, 400)
+            self.assertFalse(win._live_coalesce_timer.isActive())
+            self.assertEqual(win._live_coalesced_parts, [])
+            self.assertEqual(sent[-1], {"op": "cancel"})
         finally:
             win.close()
 
