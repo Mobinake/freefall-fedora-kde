@@ -159,25 +159,21 @@ export OPENROUTER_API_KEY=...
 ## Verification Status
 
 ### Automated checks
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-protocol` — **3/3** lib + **5/5** spec passed (T3)
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core` — **89/89** lib + **10/10** `brain_e2e` + **33/33** `session_fake` + **4/4** spec passed (T3)
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire --lib` — **118/118** passed, 0 warnings (T3)
-- `QT_QPA_PLATFORM=offscreen FREEFALL_DISABLE_GLOBAL_HOTKEY=1 python3 -W default -m unittest discover -s clients/linux/gui -p 'test_*.py' -q` — **131 passed, 0 failed** (`3.616s`, includes `floating_cards` visibility regression test)
-- `PYTHONPATH="src:<tmp_pytest>" .scratch/appimage/Freefall.AppDir/python/bin/python3 -m pytest -p no:cacheprovider -q -o addopts="" tests/test_no_wait_for.py tests/test_protocol_spec.py tests/test_skydive_steering.py tests/test_linux_return_safety.py tests/test_drive_draw_and_turns.py tests/test_gate_always_ask_everyday_and_focus.py tests/test_gate_preview.py tests/test_task_asked.py` — **568 passed, 0 failed** (`7.42s`, bundled CPython 3.12.16)
-- `python3 scripts/ci/gate.py leaks` — passed (`leaks: ok`)
+- `cargo fmt --manifest-path clients/Cargo.toml --all --check` — passed
+- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-protocol -p freefall-client-core -p freefall-linux --features pipewire` — **319/319 passed** (`103` + `10` + `2` + `37` + `4` + `1` + `150` + `2` + `1` + `1` + `3` + `5`, includes `linux/tests/help.rs`)
+- `cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings` — passed, 0 warnings
+- `QT_QPA_PLATFORM=offscreen FREEFALL_DISABLE_GLOBAL_HOTKEY=1 python3 -W default -m unittest discover -s clients/linux/gui -p 'test_*.py'` — **162 passed, 0 failed** (`7.444s`)
+- `.venv/bin/pytest` — all 8 `AGENTS.md` suites + `test_say_stream.py` + `test_open_loop_guard.py` (`15/15`) passed
+- `ruff check` on merge-resolved Python files — passed
+- `python3 scripts/ci/gate.py leaks && python3 scripts/ci/gate.py conflicts` — passed (`leaks: ok`, `conflicts: ok`)
 - `sh -n clients/linux/packaging/AppRun && bash -n clients/linux/packaging/build-appimage.sh && bash -n clients/linux/packaging/install-desktop.sh` — passed
 
-### Live Fedora 45 host checks (`Freefall-x86_64.AppImage`)
-- Rebuilt AppImage: `75M`, SHA-256 `a0c2b2d5ff5c3106a51c2b6aa89f34007e0e64d0e0b32603fc74fb669a3ca5f8`, path-leak check passed (`clean: no /freefall-builder-home or /freefall-src`)
-- Bundled GUI import check (`freefall_gui`, `sound_cues`, `global_hotkey`, `voice_stt`, `live_voice`, `tts_engine`, `doctor_parser`, `apps_catalog`, `config_store`, `icons`) — **10/10 OK**
-- Bundled AppDir `freefall_gui` floating-cards smoke test (`QT_QPA_PLATFORM=offscreen`, `win.show()`, `_APP_STYLESHEET`) — **PASS** (`fc_after_confirm=True confirm_vis=True fc_after_answer=True answer_vis=True`)
-- Bundled brain/client check — `Brain.steer == True`, `freefall-linux` (`3813584 bytes`) contains `input.steer` and links `/lib64/libpipewire-0.3.so.0` + `/lib64/libc.so.6`
-- `./clients/linux/packaging/install-desktop.sh` — installed `~/.local/share/applications/ai.freefall.app.desktop`, `32..512` PNG + SVG icons, refreshed `ksycoca6` (`en_AG.utf8`, `es_AR.utf8`)
-- `Freefall-x86_64.AppImage doctor` (with `~/.config/freefall/secrets.env` loaded) — exit `0`, 0 warn, 0 fail (Wayland `wayland-1`, PipeWire, `xdg-desktop-portal` + KDE backend, AT-SPI, `OPENROUTER_API_KEY` all ok)
-- Offline `--fake --mode dry-run --events-json --confirm-stdin --stdin-tasks` with mid-flight `{"op":"steer"}` + `{"op":"quit"}` — exit `0`; emitted `live.ready`, `task.updated(active)`, `task.steered` (`"now check the top bar instead"`), 5/5 `command.result ok=true`, `turn.done(ok=true)`, `done(exit_code=0)`
-- Real OpenRouter `deepseek/deepseek-v4.1-flash-1214` + `jev:openrouter:typesafe/jev-1.16` Spanish greeting dry-run (`--stdin-tasks`) — exit `0`; emitted `say: "¡Hola! ¿En qué puedo ayudarte hoy?"`, 2/2 `command.result ok=true`, `turn.done(ok=true)`, `done(exit_code=0)`
-- Real OpenRouter URL open dry-run (`--fake --mode dry-run`, `"Abre https://renfe.es y confirma brevemente en español"`) — exit `0`; 4/4 `command.result ok=true` (expected `unverified` turn status in dry-run because the fake screenshot does not change)
-- Offscreen GUI visual QA screenshots (`_APP_STYLESHEET` applied): all 7 states (`01_idle_pill.png`, `02_listening_waveform.png`, `03_acting_orb.png`, `04_slow_connection.png`, `05_approval_card.png`, `06_answer_card.png`, `07_expanded_drawer.png`) verified clean after fixing `floating_cards` visibility in `freefall_gui.py`
+### Live Fedora 45 host checks (`Freefall-x86_64.AppImage`, release `linux-v0.3.1`)
+- Rebuilt AppImage: `109M`, SHA-256 `c4cd33fb4714b1beea46b3586432abfc859a3e9a0ee57fde8249caf186e01943`, path-leak check passed (`clean: no /freefall-builder-home or /freefall-src`)
+- `./clients/linux/packaging/install-desktop.sh` — installed `~/.local/share/applications/ai.freefall.app.desktop`, `32..512` PNG + SVG icons, refreshed `ksycoca6`
+- `Freefall-x86_64.AppImage doctor` — Wayland `wayland-1`, PipeWire, `xdg-desktop-portal` + KDE backend, AT-SPI, and local PII redaction (`rfdetr:v11`, runtime ready, weights installed) all ok
+- Offline `FREEFALL_PROVIDER=fake:demo FREEFALL_DECIDER=local Freefall-x86_64.AppImage --fake --mode dry-run --yes --text "hello"` — brain verified, 5/5 `ok=true`
+- `Freefall-x86_64.AppImage --help` — exit `0` with upstream and fork flags
 
 ### Not yet tested
 - Live OpenRouter multi-step Drive action turn (non-dry-run).
