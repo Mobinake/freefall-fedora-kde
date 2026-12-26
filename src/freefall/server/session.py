@@ -8,7 +8,7 @@ import sys
 import time
 import unicodedata
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
@@ -400,6 +400,12 @@ class Session:
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self._validated_jpeg: tuple[bytes, bytes, int, int, dict, tuple | None] | None = None
+        self._pii_pending: tuple[float, int, bytes, int, int] | None = None
+        self._pii_wake: asyncio.Event | None = None
+        self._pii_idle: asyncio.Event | None = None
+        self._pii_worker_task: asyncio.Task | None = None
+        self._last_screen_seq: int = 0
+        self._pending_frame_meta: OrderedDict[int, dict] = OrderedDict()
         self._frame_meta_changed = asyncio.Event()
         self.pii_redactor = None
         self.pii_redaction_error: str | None = None
@@ -809,7 +815,8 @@ class Session:
             self.audio.extend(payload)
             self.feed_early(payload)
             return None
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+        max_seq = max(self.ring.seq, self._last_screen_seq)
+        if kind != 1 or ((self.ring.newest() is not None or self._last_screen_seq > 0) and seq <= max_seq):
             raise ValueError("invalid frame kind or sequence")
         return ts, seq, bytes(payload)
 
@@ -852,6 +859,25 @@ class Session:
             return None
         return w, h, cached, pii_key
 
+    @staticmethod
+    def _apply_frame_meta(meta: dict, d: dict, client_ts: float | None) -> None:
+        meta.update({k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d})
+        # When the pixels were captured (client clock). Only a real time at or
+        # before the frame's own `ts` counts: _settle trusts it to place the
+        # frame after an input.
+        cap = d.get("captured")
+        if (
+            isinstance(cap, (int, float))
+            and not isinstance(cap, bool)
+            and math.isfinite(cap)
+            and isinstance(client_ts, (int, float))
+            and cap <= client_ts
+        ):
+            meta["captured"] = float(cap)
+        # The JPEG comes first: until this arrives, _settle cannot tell whether
+        # the frame says when it was captured.
+        meta["meta_received"] = True
+
     def _commit_screen_frame(
         self,
         raw_payload: bytes,
@@ -863,6 +889,7 @@ class Session:
         seq: int,
         pii_key: tuple | None,
     ) -> None:
+        self._last_screen_seq = max(self._last_screen_seq, seq)
         if self.cfg.ring_size and self._pii_cache_key() == pii_key:
             self._validated_jpeg = (raw_payload, out_payload, w, h, dict(pii_meta), pii_key)
         else:
@@ -873,6 +900,11 @@ class Session:
         meta.update(pii_meta)
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
+        pending = self._pending_frame_meta.pop(seq, None)
+        for stale_seq in [k for k in self._pending_frame_meta if k < seq]:
+            del self._pending_frame_meta[stale_seq]
+        if pending is not None:
+            self._apply_frame_meta(meta, pending, ts)
         self.ring.push(
             Frame(
                 out_payload,
@@ -884,6 +916,8 @@ class Session:
             ),
             seq=seq,
         )
+        if meta.get("meta_received"):
+            self._frame_meta_changed.set()
 
     def _record_pii_error(self, exc: BaseException) -> str:
         msg = str(exc) or type(exc).__name__
@@ -976,6 +1010,66 @@ class Session:
             self._validated_jpeg = None
             return
         self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
+
+    async def wait_pii(self) -> None:
+        if self._pii_worker_task is not None and not self._pii_worker_task.done() and self._pii_idle is not None:
+            await self._pii_idle.wait()
+
+    async def _pii_worker_loop(self) -> None:
+        try:
+            while not self.closing and not self.guard_stopped:
+                if self._pii_pending is None:
+                    self._pii_idle.set()
+                    await self._pii_wake.wait()
+                    self._pii_wake.clear()
+                    continue
+                while self._pii_pending is not None and not self.closing and not self.guard_stopped:
+                    self._pii_idle.clear()
+                    ts, seq, raw_payload, w, h = self._pii_pending
+                    self._pii_pending = None
+                    pii_key = self._pii_cache_key()
+                    previous = self._validated_jpeg
+                    if previous is not None and raw_payload == previous[0] and previous[5] == pii_key:
+                        out_payload, pii_meta = previous[1], dict(previous[4])
+                    else:
+                        # Re-run once if self.pii_redactor changes mid-await so stale
+                        # output from the previous redactor is never committed or cached.
+                        for _attempt in range(2):
+                            redactor = self.pii_redactor
+                            pii_key = self._pii_cache_key()
+                            if redactor is None:
+                                out_payload, pii_meta = raw_payload, {}
+                                break
+                            try:
+                                out_payload, pii_res = await asyncio.to_thread(
+                                    redactor.redact_jpeg, raw_payload, quality=self.cfg.jpeg_quality
+                                )
+                            except Exception as exc:
+                                # why: fail-closed — never cache or push unredacted frames on redaction failure.
+                                self._pii_pending = None
+                                self._validated_jpeg = None
+                                await self._handle_pii_failure(exc)
+                                return
+                            if self._pii_cache_key() == pii_key:
+                                pii_meta = {
+                                    "pii_redacted": True,
+                                    "pii_boxes": len(pii_res.boxes),
+                                    "pii_ms": round(pii_res.elapsed_ms, 1),
+                                }
+                                break
+                        else:
+                            # why: redactor changed repeatedly during inference; drop rather than commit stale frame.
+                            self._validated_jpeg = None
+                            continue
+                    if self.closing or self.guard_stopped:
+                        break
+                    if self.ring.newest() is not None and seq <= self.ring.seq:
+                        continue
+                    self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
+                self._pii_idle.set()
+        finally:
+            if self._pii_idle is not None:
+                self._pii_idle.set()
 
     async def wait_for_frame_meta(self, *frames):
         """Native clients send the JPEG first, then its mapping in a separate message."""
@@ -1149,7 +1243,30 @@ class Session:
         if isinstance(msg, bytes):
             live = self.live
             was_overrun = live is not None and live.audio_overrun
-            await self.media_async(msg)
+            parsed = self._parse_media(msg)
+            if parsed is not None:
+                ts, seq, raw_payload = parsed
+                checked = self._validate_and_guard_frame(raw_payload)
+                if checked is not None and not self.closing and not self.guard_stopped:
+                    w, h, cached, pii_key = checked
+                    worker_idle = self._pii_pending is None and (
+                        self._pii_worker_task is None
+                        or self._pii_worker_task.done()
+                        or (self._pii_idle is not None and self._pii_idle.is_set())
+                    )
+                    if self.pii_redactor is None and worker_idle:
+                        self._commit_screen_frame(raw_payload, raw_payload, w, h, {}, ts, seq, pii_key)
+                    elif cached is not None and worker_idle:
+                        self._commit_screen_frame(raw_payload, cached[0], w, h, cached[1], ts, seq, pii_key)
+                    else:
+                        self._last_screen_seq = max(self._last_screen_seq, seq)
+                        self._pii_pending = (ts, seq, raw_payload, w, h)
+                        if self._pii_worker_task is None or self._pii_worker_task.done():
+                            self._pii_wake = asyncio.Event()
+                            self._pii_idle = asyncio.Event()
+                            self._pii_worker_task = asyncio.create_task(self._pii_worker_loop())
+                        self._pii_idle.clear()
+                        self._pii_wake.set()
             if live is not None and live.audio_overrun and not was_overrun:
                 await self.emit("error", code="audio", message="Live lost audio. Check before retrying.")
             return
@@ -1159,33 +1276,34 @@ class Session:
             raise ValueError("invalid event data")
         match event["type"]:
             case "media.frame.meta":
-                if type(d["seq"]) is not int or (
+                seq = d["seq"]
+                if type(seq) is not int or (
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
+                found = False
                 for f in self.ring.latest(self.cfg.ring_size):
-                    if f.seq == d["seq"]:
-                        f.meta.update(
-                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
-                        )
-                        # When the pixels were captured (client clock). Only a
-                        # real time at or before the frame's own `ts` counts:
-                        # _settle trusts it to place the frame after an input.
-                        cap = d.get("captured")
-                        ts = f.meta.get("client_ts")
-                        if (
-                            isinstance(cap, (int, float))
-                            and not isinstance(cap, bool)
-                            and math.isfinite(cap)
-                            and isinstance(ts, (int, float))
-                            and cap <= ts
-                        ):
-                            f.meta["captured"] = float(cap)
-                        # The JPEG comes first: until this arrives, _settle
-                        # cannot tell whether the frame says when it was captured.
-                        f.meta["meta_received"] = True
+                    if f.seq == seq:
+                        self._apply_frame_meta(f.meta, d, f.meta.get("client_ts"))
                         # wait_for_frame_meta: a line waits for this mapping.
                         self._frame_meta_changed.set()
+                        found = True
+                if not found and seq > self.ring.seq:
+                    pending = self._pending_frame_meta.get(seq)
+                    if pending is None:
+                        pending = {}
+                        self._pending_frame_meta[seq] = pending
+                    pending.update(
+                        {
+                            k: d[k]
+                            for k in ("display", "scale", "changed_rect", "region", "windows", "captured")
+                            if k in d
+                        }
+                    )
+                    self._pending_frame_meta.move_to_end(seq)
+                    max_pending = max(16, self.cfg.ring_size * 4)
+                    while len(self._pending_frame_meta) > max_pending:
+                        self._pending_frame_meta.popitem(last=False)
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
@@ -2505,6 +2623,12 @@ class Session:
         # A task list must not start its next task while the session closes
         # (the provider warm-up below can take a moment): it reads this.
         self.closing = True
+        self._pii_pending = None
+        self._pending_frame_meta.clear()
+        if self._pii_worker_task is not None and not self._pii_worker_task.done():
+            self._pii_worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._pii_worker_task
         for future in list(self.pending.values()):
             if not future.done():
                 future.set_result(None)

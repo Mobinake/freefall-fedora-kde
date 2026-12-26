@@ -303,8 +303,8 @@ def test_session_media_async_heartbeat_uses_redacted_cache():
         redactor = _FakeRedactor(box=(10, 10, 30, 30))
         s.pii_redactor = redactor
         raw = _solid_jpeg()
-        asyncio.run(s.receive(_packet(1, raw)))
-        asyncio.run(s.receive(_packet(2, raw)))
+        asyncio.run(s.media_async(_packet(1, raw)))
+        asyncio.run(s.media_async(_packet(2, raw)))
         assert redactor.jpeg_calls == 1
         first, latest = s.ring.latest(2)
         assert first.changed is True
@@ -345,8 +345,8 @@ def test_session_media_async_fail_closed_emits_error_and_does_not_cache():
     try:
         s.pii_redactor = _FakeRedactor(error=PiiRedactionError("runtime missing"))
         raw = _solid_jpeg()
-        asyncio.run(s.receive(_packet(1, raw)))
-        asyncio.run(s.receive(_packet(2, raw)))
+        asyncio.run(s.media_async(_packet(1, raw)))
+        asyncio.run(s.media_async(_packet(2, raw)))
         assert s.ring.newest() is None
         assert s.pii_redaction_error == "runtime missing"
         assert s._validated_jpeg is None
@@ -357,7 +357,7 @@ def test_session_media_async_fail_closed_emits_error_and_does_not_cache():
         # Once redaction works again, the previously failed frame is re-processed (never served unredacted).
         good = _FakeRedactor(box=(10, 10, 30, 30))
         s.pii_redactor = good
-        asyncio.run(s.receive(_packet(3, raw)))
+        asyncio.run(s.media_async(_packet(3, raw)))
         assert good.jpeg_calls == 1
         assert s.ring.newest() is not None
         assert s.ring.newest().meta["pii_redacted"] is True
@@ -400,7 +400,7 @@ def test_session_media_async_redactor_swap_mid_await_never_caches_stale_frame():
                 return jpeg_bytes, RedactionResult(boxes=(), elapsed_ms=1.0, model=self.model_spec)
 
         s.pii_redactor = _SwappingPassthroughRedactor()
-        asyncio.run(s.receive(_packet(1, raw)))
+        asyncio.run(s.media_async(_packet(1, raw)))
         assert r2.jpeg_calls == 1
         first = s.ring.newest()
         assert first is not None
@@ -408,7 +408,7 @@ def test_session_media_async_redactor_swap_mid_await_never_caches_stale_frame():
         assert max(_decode_rgb(first.jpeg).getpixel((20, 20))) < 5
 
         # Identical heartbeat must reuse R2's redacted frame (never R1's raw passthrough).
-        asyncio.run(s.receive(_packet(2, raw)))
+        asyncio.run(s.media_async(_packet(2, raw)))
         assert r2.jpeg_calls == 1
         latest = s.ring.newest()
         assert latest is not None
@@ -416,6 +416,255 @@ def test_session_media_async_redactor_swap_mid_await_never_caches_stale_frame():
         assert latest.jpeg != raw
     finally:
         s.tasks.close()
+
+
+class _BlockingRedactor(_FakeRedactor):
+    def __init__(self, *, block_calls: int = 1, **kwargs) -> None:
+        super().__init__(**kwargs)
+        import threading
+
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._block_calls = block_calls
+
+    def redact_jpeg(self, jpeg_bytes: bytes, *, quality: int = 70):
+        call_no = self.jpeg_calls + 1
+        if call_no <= self._block_calls:
+            self.started.set()
+            self.release.wait(timeout=5.0)
+        return super().redact_jpeg(jpeg_bytes, quality=quality)
+
+
+def test_session_receive_decouples_pii_redaction_and_allows_nonblocking_steer():
+    from types import SimpleNamespace
+
+    from freefall.server.session import Session
+
+    ws = _FakeWs()
+    s = Session(Config(log_sessions=False, jpeg_quality=95), ws=ws)
+    redactor = _BlockingRedactor(box=(10, 10, 30, 30))
+    s.pii_redactor = redactor
+    raw = _solid_jpeg()
+
+    async def run():
+        steered: list[str] = []
+        loop = asyncio.get_running_loop()
+        s.job = loop.create_future()
+        s._active_brain = SimpleNamespace(steer=lambda text: steered.append(text) or "Steered")
+        try:
+            async with asyncio.timeout(0.2):
+                await s.receive(_packet(1, raw))
+            assert s.ring.newest() is None
+            assert await asyncio.to_thread(redactor.started.wait, 1.0)
+            assert s.ring.newest() is None
+
+            async with asyncio.timeout(0.2):
+                await s.receive(json.dumps({"type": "input.steer", "data": {"text": "click cancel"}}))
+            assert steered == ["click cancel"]
+            assert any(e["type"] == "task.steered" and e["data"]["text"] == "click cancel" for e in ws.events)
+            assert s.ring.newest() is None
+        finally:
+            redactor.release.set()
+            await s.wait_pii()
+            if s.job is not None and not s.job.done():
+                s.job.set_result(None)
+            await s.close()
+
+    asyncio.run(run())
+    latest = s.ring.newest()
+    assert latest is not None
+    assert latest.seq == 1
+    assert latest.meta["pii_redacted"] is True
+    assert max(_decode_rgb(latest.jpeg).getpixel((20, 20))) < 5
+
+
+def test_session_receive_pii_worker_latest_wins_drops_superseded_frames():
+    from freefall.server.session import Session
+
+    s = Session(Config(log_sessions=False, jpeg_quality=95))
+    redactor = _BlockingRedactor(box=(10, 10, 30, 30), block_calls=1)
+    s.pii_redactor = redactor
+    frames = [
+        _solid_jpeg((255, 0, 0)),
+        _solid_jpeg((0, 255, 0)),
+        _solid_jpeg((0, 0, 255)),
+        _solid_jpeg((255, 255, 0)),
+    ]
+
+    async def run():
+        try:
+            await s.receive(_packet(1, frames[0]))
+            assert await asyncio.to_thread(redactor.started.wait, 1.0)
+            for seq, raw in enumerate(frames[1:], start=2):
+                await s.receive(_packet(seq, raw))
+            assert s._pii_pending is not None
+            assert s._pii_pending[1] == 4
+            assert s._last_screen_seq == 4
+            redactor.release.set()
+            await s.wait_pii()
+
+            # Heartbeat matching the latest committed frame uses cache without re-running redactor.
+            await s.receive(_packet(5, frames[3]))
+            await s.wait_pii()
+        finally:
+            redactor.release.set()
+            await s.close()
+
+    asyncio.run(run())
+    assert redactor.jpeg_calls == 2
+    committed = s.ring.latest(5)
+    assert [f.seq for f in committed] == [1, 4, 5]
+    assert all(f.meta["pii_redacted"] is True for f in committed)
+    assert committed[1].changed is True
+    assert committed[2].changed is False
+    assert committed[2].jpeg is committed[1].jpeg
+
+
+def test_session_receive_out_of_order_frame_meta_sync_and_bounded_eviction():
+    from freefall.server.session import Session
+
+    s = Session(Config(log_sessions=False, jpeg_quality=95, ring_size=4))
+    redactor = _BlockingRedactor(box=(10, 10, 30, 30), block_calls=1)
+    s.pii_redactor = redactor
+    raw1 = _solid_jpeg((255, 0, 0))
+    raw25 = _solid_jpeg((0, 255, 0))
+
+    async def run():
+        try:
+            await s.receive(_packet(1, raw1))
+            assert await asyncio.to_thread(redactor.started.wait, 1.0)
+
+            await s.receive(
+                json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "data": {
+                            "seq": 1,
+                            "display": 2,
+                            "scale": 2.0,
+                            "changed_rect": [1, 2, 3, 4],
+                            "windows": [{"title": "Editor"}],
+                            "captured": 0.1,
+                        },
+                    }
+                )
+            )
+            assert 1 in s._pending_frame_meta
+            assert not s._frame_meta_changed.is_set()
+
+            redactor.release.set()
+            await s.wait_pii()
+            assert s._frame_meta_changed.is_set()
+            assert 1 not in s._pending_frame_meta
+
+            first = s.ring.newest()
+            assert first is not None and first.seq == 1
+            assert first.meta["display"] == 2
+            assert first.meta["scale"] == 2.0
+            assert first.meta["changed_rect"] == [1, 2, 3, 4]
+            assert first.meta["windows"] == [{"title": "Editor"}]
+            assert first.meta["captured"] == 0.1
+            assert first.meta["meta_received"] is True
+            assert first.meta["pii_redacted"] is True
+
+            # Bounded eviction holds under metadata flood (max_pending = max(16, ring_size * 4) = 16).
+            for seq in range(10, 35):
+                await s.receive(
+                    json.dumps(
+                        {
+                            "type": "media.frame.meta",
+                            "data": {"seq": seq, "display": seq, "changed_rect": [seq, 0, 1, 1]},
+                        }
+                    )
+                )
+            assert len(s._pending_frame_meta) == 16
+            assert list(s._pending_frame_meta.keys()) == list(range(19, 35))
+
+            await s.receive(_packet(25, raw25))
+            await s.wait_pii()
+            latest = s.ring.newest()
+            assert latest is not None and latest.seq == 25
+            assert latest.meta["display"] == 25
+            assert latest.meta["changed_rect"] == [25, 0, 1, 1]
+            assert latest.meta["meta_received"] is True
+            assert list(s._pending_frame_meta.keys()) == list(range(26, 35))
+        finally:
+            redactor.release.set()
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_session_receive_pii_worker_fail_closed_and_redactor_swap_recovery():
+    from freefall.capture.pii_redactor import PiiRedactionError
+    from freefall.server.session import Session
+
+    ws = _FakeWs()
+    s = Session(Config(log_sessions=False, jpeg_quality=95), ws=ws)
+    raw = _solid_jpeg()
+
+    async def run():
+        try:
+            s.pii_redactor = _FakeRedactor(error=PiiRedactionError("runtime missing"))
+            await s.receive(_packet(1, raw))
+            await s.wait_pii()
+            await s.receive(_packet(2, raw))
+            await s.wait_pii()
+
+            assert s.ring.newest() is None
+            assert s._validated_jpeg is None
+            assert s._pii_pending is None
+            assert s.pii_redaction_error == "runtime missing"
+            pii_errors = [e for e in ws.events if e["type"] == "error" and e["data"].get("code") == "pii_redaction"]
+            assert len(pii_errors) == 1
+            assert "runtime missing" in pii_errors[0]["data"]["message"]
+
+            good = _FakeRedactor(box=(10, 10, 30, 30))
+            s.pii_redactor = good
+            await s.receive(_packet(3, raw))
+            await s.wait_pii()
+            assert good.jpeg_calls == 1
+            latest = s.ring.newest()
+            assert latest is not None and latest.seq == 3
+            assert latest.meta["pii_redacted"] is True
+            assert latest.jpeg != raw
+            assert max(_decode_rgb(latest.jpeg).getpixel((20, 20))) < 5
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_session_close_cancels_pii_worker_and_clears_pending_state():
+    from freefall.server.session import Session
+
+    s = Session(Config(log_sessions=False, jpeg_quality=95))
+    redactor = _BlockingRedactor(box=(10, 10, 30, 30), block_calls=1)
+    s.pii_redactor = redactor
+    raw1 = _solid_jpeg((255, 0, 0))
+    raw2 = _solid_jpeg((0, 255, 0))
+
+    async def run():
+        try:
+            await s.receive(_packet(1, raw1))
+            assert await asyncio.to_thread(redactor.started.wait, 1.0)
+            await s.receive(_packet(2, raw2))
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": 3, "display": 1}}))
+
+            assert s._pii_worker_task is not None and not s._pii_worker_task.done()
+            assert s._pii_pending is not None
+            assert len(s._pending_frame_meta) == 1
+
+            await s.close()
+            assert s.closing is True
+            assert s._pii_worker_task.done()
+            assert s._pii_pending is None
+            assert len(s._pending_frame_meta) == 0
+            assert s.ring.newest() is None
+        finally:
+            redactor.release.set()
+
+    asyncio.run(run())
 
 
 def test_cli_pii_model_status_and_runtime_missing(monkeypatch, capsys):
