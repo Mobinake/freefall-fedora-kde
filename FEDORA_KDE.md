@@ -159,21 +159,20 @@ export OPENROUTER_API_KEY=...
 ## Verification Status
 
 ### Automated checks
-- `cargo fmt --manifest-path clients/Cargo.toml --all --check` — passed
-- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-protocol -p freefall-client-core -p freefall-linux --features pipewire` — **319/319 passed** (`103` + `10` + `2` + `37` + `4` + `1` + `150` + `2` + `1` + `1` + `3` + `5`, includes `linux/tests/help.rs`)
-- `cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings` — passed, 0 warnings
-- `QT_QPA_PLATFORM=offscreen FREEFALL_DISABLE_GLOBAL_HOTKEY=1 python3 -W default -m unittest discover -s clients/linux/gui -p 'test_*.py'` — **162 passed, 0 failed** (`7.444s`)
-- `.venv/bin/pytest` — all 8 `AGENTS.md` suites + `test_say_stream.py` + `test_open_loop_guard.py` (`15/15`) passed
-- `ruff check` on merge-resolved Python files — passed
+- `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-protocol -p freefall-client-core -p freefall-linux --features pipewire` — **335/335 passed** on Ubuntu 22.04 with pinned PipeWire `1.0.5` headers (`111` + `11` + `2` + `2` + `37` + `4` + `1` + `155` + `2` + `1` + `1` + `3` + `5`)
+- `cargo clippy --locked --manifest-path clients/Cargo.toml -p freefall-protocol -p freefall-client-core -p freefall-linux --all-targets -- -D warnings` — passed, 0 warnings
+- `cargo fmt --manifest-path clients/Cargo.toml --all --check` — 3 pre-existing lines in `clients/linux/src/launcher.rs` (untouched by sync `855d3ee`)
+- `QT_QPA_PLATFORM=offscreen FREEFALL_DISABLE_GLOBAL_HOTKEY=1 python3 -W default -m unittest discover -s clients/linux/gui -p 'test_*.py'` — **180 passed, 0 failed** (`8.629s`)
+- `.venv/bin/pytest` — all 8 `AGENTS.md` suites (**580 passed**), gate/safety/table_proof suites (**1759 + 298 + 866 passed, 9 skipped**), and conflict/fork/upstream suites (**502 passed, 12 skipped**; `test_firstrun.py` passes with clean `HOME`). Upstream `tests/test_open_same_address_once.py` (2 tests) diverges intentionally from the fork's stricter `open_loop_guard` (`tests/test_open_loop_guard.py` passes).
+- `ruff check` on all 8 touched Python files — passed
 - `python3 scripts/ci/gate.py leaks && python3 scripts/ci/gate.py conflicts` — passed (`leaks: ok`, `conflicts: ok`)
-- `sh -n clients/linux/packaging/AppRun && bash -n clients/linux/packaging/build-appimage.sh && bash -n clients/linux/packaging/install-desktop.sh` — passed
 
-### Live Fedora 45 host checks (`Freefall-x86_64.AppImage`, release `linux-v0.3.1`)
-- Rebuilt AppImage: `109M`, SHA-256 `c4cd33fb4714b1beea46b3586432abfc859a3e9a0ee57fde8249caf186e01943`, path-leak check passed (`clean: no /freefall-builder-home or /freefall-src`)
-- `./clients/linux/packaging/install-desktop.sh` — installed `~/.local/share/applications/ai.freefall.app.desktop`, `32..512` PNG + SVG icons, refreshed `ksycoca6`
-- `Freefall-x86_64.AppImage doctor` — Wayland `wayland-1`, PipeWire, `xdg-desktop-portal` + KDE backend, AT-SPI, and local PII redaction (`rfdetr:v11`, runtime ready, weights installed) all ok
+### Live Fedora 45 host checks (`Freefall-x86_64.AppImage`, release `linux-v0.3.1`, upstream `855d3ee`)
+- Rebuilt AppImage on Ubuntu 22.04 (`glibc <= 2.34`, limit `2.35`): `108.6M`, SHA-256 `6c511cffdaced74cda365c0db856fafa1d9ac2bc8ca599165d2fb51a273ce240`, path-leak check passed (`clean: no /freefall-builder-home or /freefall-src`)
+- `./clients/linux/packaging/install-desktop.sh` — installed `~/.local/share/applications/ai.freefall.app.desktop`, `32..512` PNG + SVG icons, refreshed `ksycoca6` (`en_AG.utf8`, `es_AR.utf8`)
+- `Freefall-x86_64.AppImage doctor` — Wayland, PipeWire, portal, AT-SPI, and local PII redaction (`rfdetr:v11`, runtime ready, weights installed, threshold `0.15`, padding `0`) ok
 - Offline `FREEFALL_PROVIDER=fake:demo FREEFALL_DECIDER=local Freefall-x86_64.AppImage --fake --mode dry-run --yes --text "hello"` — brain verified, 5/5 `ok=true`
-- `Freefall-x86_64.AppImage --help` — exit `0` with upstream and fork flags
+- `Freefall-x86_64.AppImage --help` — exit `0`
 
 ### Not yet tested
 - Live OpenRouter multi-step Drive action turn (non-dry-run).
