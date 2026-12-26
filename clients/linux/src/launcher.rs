@@ -12,11 +12,49 @@ const FREEFALL_ID: &str = "ai.freefall.app";
 
 const APP_ALIASES: &[(&str, &[&str])] = &[
     ("telegram", &["org.telegram.desktop", "telegram desktop", "telegram"]),
+    (
+        "telegram desktop",
+        &["org.telegram.desktop", "telegram desktop", "telegram"],
+    ),
     ("chrome", &["google chrome", "google-chrome", "chromium"]),
     ("google chrome", &["google chrome", "google-chrome", "chromium"]),
     ("chromium", &["chromium", "chromium browser", "google chrome"]),
-    ("brave", &["brave browser", "brave-browser", "brave"]),
+    (
+        "brave",
+        &[
+            "brave browser",
+            "brave-browser",
+            "brave origin",
+            "brave-origin",
+            "com.brave.origin",
+            "brave-origin-stable",
+            "brave",
+        ],
+    ),
+    (
+        "brave origin",
+        &[
+            "brave origin",
+            "brave-origin",
+            "com.brave.origin",
+            "brave-origin-stable",
+        ],
+    ),
     ("firefox", &["firefox", "org.mozilla.firefox", "mozilla firefox"]),
+    ("kate", &["kate", "org.kde.kate"]),
+    ("spectacle", &["spectacle", "org.kde.spectacle"]),
+    ("ark", &["ark", "org.kde.ark"]),
+    ("gwenview", &["gwenview", "org.kde.gwenview"]),
+    ("discover", &["discover", "org.kde.discover"]),
+    (
+        "system monitor",
+        &[
+            "system monitor",
+            "monitor del sistema",
+            "plasma-systemmonitor",
+            "org.kde.plasma-systemmonitor",
+        ],
+    ),
     (
         "terminal",
         &[
@@ -80,6 +118,7 @@ pub struct DesktopEntry {
     pub exec: String,
     pub startup_wm_class: String,
     pub keywords: String,
+    pub dbus_activatable: bool,
 }
 
 impl DesktopEntry {
@@ -386,6 +425,9 @@ pub fn discover_apps(app_dirs: &[PathBuf], locales: &[String]) -> Vec<DesktopEnt
                 }
             }
             .replace(';', " ");
+            let dbus_activatable = data
+                .get("DBusActivatable")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
             results.push(DesktopEntry {
                 desktop_id: desktop_id.to_string(),
                 name: name.to_string(),
@@ -394,6 +436,7 @@ pub fn discover_apps(app_dirs: &[PathBuf], locales: &[String]) -> Vec<DesktopEnt
                 exec: exec.to_string(),
                 startup_wm_class,
                 keywords,
+                dbus_activatable,
             });
         }
     }
@@ -635,6 +678,40 @@ pub fn tokenize_exec(exec_line: &str) -> Vec<String> {
     tokens
 }
 
+const APPIMAGE_ENV_VARS: &[&str] = &[
+    "APPIMAGE",
+    "APPDIR",
+    "ARGV0",
+    "OWD",
+    "PYTHONNOUSERSITE",
+    "FREEFALL_APPIMAGE",
+    "FREEFALL_OWNER_TOKEN",
+    "FREEFALL_OWNER_BRAIN",
+];
+
+fn gtk_launch_id(desktop_id: &str) -> String {
+    // why: discover_apps strips exactly one `.desktop` suffix, and reverse-DNS IDs
+    // that already end in `.desktop` (like `org.telegram.desktop`) cause gtk-launch
+    // to fail with exit 2 unless `.desktop` is re-appended unconditionally.
+    format!("{desktop_id}.desktop")
+}
+
+fn app_exec_fallback(entry: &DesktopEntry) -> Result<LaunchPlan, String> {
+    let mut argv = tokenize_exec(&entry.exec);
+    if argv.is_empty() {
+        return Err(format!(
+            "bad_command: desktop entry {} has no executable",
+            entry.desktop_id
+        ));
+    }
+    let program = argv.remove(0);
+    Ok(LaunchPlan::App {
+        display_name: entry.display_name().to_string(),
+        program,
+        args: argv,
+    })
+}
+
 /// Build a shell-free launch plan for a URL or desktop application query.
 pub fn launch_plan(target: &str, apps: &[DesktopEntry], has_gtk_launch: bool) -> Result<LaunchPlan, String> {
     let trimmed = target.trim();
@@ -653,22 +730,10 @@ pub fn launch_plan(target: &str, apps: &[DesktopEntry], has_gtk_launch: bool) ->
             return Ok(LaunchPlan::App {
                 display_name,
                 program: "gtk-launch".into(),
-                args: vec![entry.desktop_id.clone()],
+                args: vec![gtk_launch_id(&entry.desktop_id)],
             });
         }
-        let mut argv = tokenize_exec(&entry.exec);
-        if argv.is_empty() {
-            return Err(format!(
-                "bad_command: desktop entry {} has no executable",
-                entry.desktop_id
-            ));
-        }
-        let program = argv.remove(0);
-        return Ok(LaunchPlan::App {
-            display_name,
-            program,
-            args: argv,
-        });
+        return app_exec_fallback(entry);
     }
     if let Ok(url) = validate_url(trimmed) {
         return Ok(LaunchPlan::Url(url));
@@ -688,15 +753,310 @@ fn command_in_path(name: &str) -> bool {
     })
 }
 
-fn spawn_detached(program: &str, args: &[String]) -> Result<(), String> {
-    Command::new(program)
-        .args(args)
+fn configure_detached_command(program: &str, args: &[String]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    for var in APPIMAGE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+fn spawn_detached(program: &str, args: &[String]) -> Result<(), String> {
+    configure_detached_command(program, args)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("open_failed: could not launch {program}: {e}"))
+}
+
+fn spawn_checked(program: &str, args: &[String], wait_ms: u64) -> Result<(), String> {
+    let mut child = configure_detached_command(program, args)
+        .spawn()
+        .map_err(|e| format!("open_failed: could not launch {program}: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "open_failed: {program} exited with status {}",
+                    status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
+                ));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("open_failed: failed waiting for {program}: {e}")),
+        }
+    }
+}
+
+/// Window entry reported by KWin's `/WindowsRunner` (`org.kde.krunner1.Match`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KWinWindowMatch {
+    pub id: String,
+    pub title: String,
+    pub icon: String,
+    pub relevance: f64,
+}
+
+fn is_excluded_window(m: &KWinWindowMatch) -> bool {
+    let icon_l = m.icon.to_ascii_lowercase();
+    let title_l = m.title.to_ascii_lowercase();
+    icon_l.contains("freefall") || icon_l == FREEFALL_ID || title_l == "freefall" || title_l.starts_with("freefall ")
+}
+
+fn app_match_tokens(entry: &DesktopEntry, query: &str) -> (Vec<String>, Vec<String>) {
+    let mut id_tokens = Vec::new();
+    let mut name_tokens = Vec::new();
+    let push_uniq = |vec: &mut Vec<String>, s: String| {
+        if !s.is_empty() && !vec.contains(&s) {
+            vec.push(s);
+        }
+    };
+
+    push_uniq(&mut id_tokens, entry.desktop_id.to_ascii_lowercase());
+    push_uniq(&mut id_tokens, normalize(&entry.desktop_id));
+    if !entry.startup_wm_class.is_empty() {
+        push_uniq(&mut id_tokens, entry.startup_wm_class.to_ascii_lowercase());
+        push_uniq(&mut id_tokens, normalize(&entry.startup_wm_class));
+    }
+    let exe = exec_basename(&entry.exec);
+    if !exe.is_empty() {
+        push_uniq(&mut id_tokens, exe.to_ascii_lowercase());
+        push_uniq(&mut id_tokens, normalize(&exe));
+    }
+
+    push_uniq(&mut name_tokens, normalize(&entry.name));
+    push_uniq(&mut name_tokens, normalize(&entry.localized_name));
+    push_uniq(&mut name_tokens, normalize(query));
+    let qn = normalize(query);
+    if let Some((_, aliases)) = APP_ALIASES.iter().find(|(k, _)| *k == qn) {
+        for alias in *aliases {
+            push_uniq(&mut id_tokens, alias.to_ascii_lowercase());
+            push_uniq(&mut id_tokens, normalize(alias));
+            push_uniq(&mut name_tokens, normalize(alias));
+        }
+    }
+    for n in name_tokens.clone() {
+        push_uniq(&mut id_tokens, n);
+    }
+    (id_tokens, name_tokens)
+}
+
+fn title_ends_with_app(title: &str, app_norm: &str) -> bool {
+    if app_norm.is_empty() {
+        return false;
+    }
+    let t_norm = normalize(title);
+    if t_norm == app_norm {
+        return true;
+    }
+    for sep in [" — ", " - ", " – "] {
+        if let Some((_, suffix)) = title.rsplit_once(sep)
+            && normalize(suffix) == app_norm
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Select the best KWin `/WindowsRunner` match for `entry`, rejecting unrelated
+/// apps (such as an IDE/chat window whose title merely mentions the app name)
+/// and always excluding Freefall itself.
+pub fn select_kwin_window_match<'a>(
+    matches: &'a [KWinWindowMatch],
+    entry: &DesktopEntry,
+    query: &str,
+) -> Option<&'a KWinWindowMatch> {
+    let (id_tokens, name_tokens) = app_match_tokens(entry, query);
+    let mut best: Option<(i32, f64, &'a KWinWindowMatch)> = None;
+
+    for m in matches {
+        if m.id.is_empty() || is_excluded_window(m) {
+            continue;
+        }
+        let icon_raw = m.icon.trim().to_ascii_lowercase();
+        let icon_norm = normalize(&m.icon);
+        let icon_matched = !icon_raw.is_empty()
+            && id_tokens
+                .iter()
+                .any(|tok| icon_raw == *tok || icon_norm == *tok);
+        let title_exact = name_tokens.iter().any(|tok| title_ends_with_app(&m.title, tok));
+
+        // why: WindowsRunner searches window titles too, so an IDE/editor window
+        // titled "freefall / Análisis Telegram" must never be selected unless its
+        // own icon matches the target app or its icon is empty with an exact suffix.
+        let tier = if icon_matched && title_exact {
+            300
+        } else if icon_matched {
+            200
+        } else if icon_raw.is_empty() && title_exact {
+            100
+        } else {
+            continue;
+        };
+
+        let replace = match best {
+            None => true,
+            Some((bt, br, _)) => tier > bt || (tier == bt && m.relevance > br),
+        };
+        if replace {
+            best = Some((tier, m.relevance, m));
+        }
+    }
+    best.map(|(_, _, m)| m)
+}
+
+#[cfg(target_os = "linux")]
+mod kwin {
+    use super::*;
+    use zbus::blocking::Connection;
+    use zbus::zvariant::{OwnedValue, Value};
+
+    const KWIN_DEST: &str = "org.kde.KWin";
+    const RUNNER_PATH: &str = "/WindowsRunner";
+    const RUNNER_IFACE: &str = "org.kde.krunner1";
+
+    fn value_to_f64(v: &Value<'_>) -> Option<f64> {
+        match v {
+            Value::F64(f) => Some(*f),
+            Value::I32(i) => Some(*i as f64),
+            Value::U32(u) => Some(*u as f64),
+            _ => None,
+        }
+    }
+
+    fn decode_krunner_matches(val: &OwnedValue) -> Vec<KWinWindowMatch> {
+        let Ok(arr) = zbus::zvariant::Array::try_from(val.clone()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in arr.iter() {
+            let Ok(st) = zbus::zvariant::Structure::try_from(item) else {
+                continue;
+            };
+            let fields = st.fields();
+            if fields.len() < 5 {
+                continue;
+            }
+            let (Some(id), Some(title), Some(icon)) = (
+                match &fields[0] {
+                    Value::Str(s) => Some(s.as_str().to_string()),
+                    _ => None,
+                },
+                match &fields[1] {
+                    Value::Str(s) => Some(s.as_str().to_string()),
+                    _ => None,
+                },
+                match &fields[2] {
+                    Value::Str(s) => Some(s.as_str().to_string()),
+                    _ => None,
+                },
+            ) else {
+                continue;
+            };
+            let relevance = value_to_f64(&fields[4]).unwrap_or(0.0);
+            out.push(KWinWindowMatch {
+                id,
+                title,
+                icon,
+                relevance,
+            });
+        }
+        out
+    }
+
+    fn query_runner(conn: &Connection, query: &str) -> Vec<KWinWindowMatch> {
+        let Ok(reply) = conn.call_method(
+            Some(KWIN_DEST),
+            RUNNER_PATH,
+            Some(RUNNER_IFACE),
+            "Match",
+            &(query,),
+        ) else {
+            return Vec::new();
+        };
+        let Ok(body) = reply.body().deserialize::<OwnedValue>() else {
+            return Vec::new();
+        };
+        decode_krunner_matches(&body)
+    }
+
+    fn run_match(conn: &Connection, match_id: &str) -> bool {
+        conn.call_method(
+            Some(KWIN_DEST),
+            RUNNER_PATH,
+            Some(RUNNER_IFACE),
+            "Run",
+            &(match_id, ""),
+        )
+        .is_ok()
+    }
+
+    pub fn activate_window(entry: &DesktopEntry, query: &str) -> bool {
+        let Ok(conn) = Connection::session() else {
+            return false;
+        };
+        let mut queries = Vec::new();
+        for cand in [entry.display_name(), entry.name.as_str(), query] {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() && !queries.contains(&trimmed) {
+                queries.push(trimmed);
+            }
+        }
+        let exe = exec_basename(&entry.exec);
+        if !exe.is_empty() && !queries.contains(&exe.as_str()) {
+            queries.push(exe.as_str());
+        }
+        for q in queries {
+            let matches = query_runner(&conn, q);
+            if let Some(best) = select_kwin_window_match(&matches, entry, query) {
+                return run_match(&conn, &best.id);
+            }
+        }
+        false
+    }
+
+    pub fn wait_and_activate(entry: &DesktopEntry, query: &str, timeout_ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            if activate_window(entry, query) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+
+    pub fn raise_browser_after_url(apps: &[DesktopEntry], timeout_ms: u64) -> bool {
+        let browsers = ["brave", "firefox", "chrome", "chromium"];
+        let candidates: Vec<&DesktopEntry> = browsers.iter().filter_map(|q| find_best_app(q, apps)).collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            for (entry, q) in candidates.iter().zip(browsers.iter()) {
+                if activate_window(entry, q) {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
 }
 
 /// Real Linux launcher using `xdg-open` for URLs and `gtk-launch` (with
@@ -707,9 +1067,15 @@ impl Launcher for LinuxLauncher {
     fn open(&self, target: &str) -> Result<String, String> {
         let apps = discover_apps(&default_app_dirs(), &locale_candidates());
         let has_gtk_launch = command_in_path("gtk-launch");
-        match launch_plan(target, &apps, has_gtk_launch)? {
+        let trimmed = target.trim();
+        let plan = launch_plan(target, &apps, has_gtk_launch)?;
+        match plan {
             LaunchPlan::Url(url) => {
                 spawn_detached("xdg-open", std::slice::from_ref(&url))?;
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = kwin::raise_browser_after_url(&apps, 1500);
+                }
                 Ok(url)
             }
             LaunchPlan::App {
@@ -717,7 +1083,38 @@ impl Launcher for LinuxLauncher {
                 program,
                 args,
             } => {
+                let matched_entry = find_best_app(trimmed, &apps);
+                #[cfg(target_os = "linux")]
+                if let Some(entry) = matched_entry
+                    && kwin::activate_window(entry, trimmed)
+                {
+                    return Ok(display_name);
+                }
+                if program == "gtk-launch" {
+                    if let Err(_err) = spawn_checked(&program, &args, 350)
+                        && let Some(entry) = matched_entry
+                        && let Ok(LaunchPlan::App {
+                            display_name: fb_name,
+                            program: fb_prog,
+                            args: fb_args,
+                        }) = app_exec_fallback(entry)
+                    {
+                        spawn_detached(&fb_prog, &fb_args)?;
+                        #[cfg(target_os = "linux")]
+                        let _ = kwin::wait_and_activate(entry, trimmed, 2500);
+                        return Ok(fb_name);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(entry) = matched_entry {
+                        let _ = kwin::wait_and_activate(entry, trimmed, 2500);
+                    }
+                    return Ok(display_name);
+                }
                 spawn_detached(&program, &args)?;
+                #[cfg(target_os = "linux")]
+                if let Some(entry) = matched_entry {
+                    let _ = kwin::wait_and_activate(entry, trimmed, 2500);
+                }
                 Ok(display_name)
             }
         }
@@ -835,6 +1232,7 @@ mod tests {
                 exec: "flatpak run org.telegram.desktop -- %u".into(),
                 startup_wm_class: "TelegramDesktop".into(),
                 keywords: "chat".into(),
+                dbus_activatable: false,
             },
             DesktopEntry {
                 desktop_id: "google-chrome".into(),
@@ -844,6 +1242,7 @@ mod tests {
                 exec: "/usr/bin/google-chrome-stable %U".into(),
                 startup_wm_class: "google-chrome".into(),
                 keywords: "browser".into(),
+                dbus_activatable: false,
             },
             DesktopEntry {
                 desktop_id: "org.kde.konsole".into(),
@@ -853,6 +1252,7 @@ mod tests {
                 exec: "konsole %f".into(),
                 startup_wm_class: "konsole".into(),
                 keywords: "shell;terminal".into(),
+                dbus_activatable: false,
             },
             DesktopEntry {
                 desktop_id: "org.kde.dolphin".into(),
@@ -862,6 +1262,7 @@ mod tests {
                 exec: "dolphin %u".into(),
                 startup_wm_class: "dolphin".into(),
                 keywords: "files;archivos".into(),
+                dbus_activatable: false,
             },
             DesktopEntry {
                 desktop_id: "code".into(),
@@ -871,6 +1272,7 @@ mod tests {
                 exec: "/usr/share/code/code %F".into(),
                 startup_wm_class: "Code".into(),
                 keywords: "vscode;editor".into(),
+                dbus_activatable: false,
             },
         ];
 
@@ -917,6 +1319,7 @@ mod tests {
             exec: "/usr/bin/telegram-desktop %U".into(),
             startup_wm_class: "TelegramDesktop".into(),
             keywords: String::new(),
+            dbus_activatable: true,
         }];
 
         assert_eq!(
@@ -924,7 +1327,7 @@ mod tests {
             Ok(LaunchPlan::App {
                 display_name: "Telegram".into(),
                 program: "gtk-launch".into(),
-                args: vec!["org.telegram.desktop".into()],
+                args: vec!["org.telegram.desktop.desktop".into()],
             })
         );
         assert_eq!(
@@ -946,5 +1349,145 @@ mod tests {
         assert!(launch_plan("file:///etc/passwd", &apps, true).is_err());
         assert!(launch_plan("javascript:alert(1)", &apps, true).is_err());
         assert!(launch_plan("unknown app name", &apps, true).is_err());
+    }
+
+    #[test]
+    fn find_best_app_resolves_brave_origin_and_kde_aliases() {
+        let apps = vec![
+            DesktopEntry {
+                desktop_id: "brave-origin".into(),
+                name: "Brave Origin".into(),
+                localized_name: String::new(),
+                generic_name: "Web Browser".into(),
+                exec: "/usr/bin/brave-origin-stable %U".into(),
+                startup_wm_class: "brave-origin".into(),
+                keywords: String::new(),
+                dbus_activatable: false,
+            },
+            DesktopEntry {
+                desktop_id: "org.kde.plasma-systemmonitor".into(),
+                name: "System Monitor".into(),
+                localized_name: "Monitor del sistema".into(),
+                generic_name: String::new(),
+                exec: "plasma-systemmonitor".into(),
+                startup_wm_class: String::new(),
+                keywords: String::new(),
+                dbus_activatable: false,
+            },
+        ];
+        assert_eq!(find_best_app("brave", &apps).unwrap().desktop_id, "brave-origin");
+        assert_eq!(
+            find_best_app("system monitor", &apps).unwrap().desktop_id,
+            "org.kde.plasma-systemmonitor"
+        );
+        assert_eq!(gtk_launch_id("org.telegram.desktop"), "org.telegram.desktop.desktop");
+        assert_eq!(gtk_launch_id("org.kde.dolphin"), "org.kde.dolphin.desktop");
+    }
+
+    #[test]
+    fn spawn_checked_reports_nonzero_exit_and_scrubs_appimage_env() {
+        let args = vec!["-c".to_string(), "exit 2".to_string()];
+        assert!(spawn_checked("/bin/sh", &args, 300).is_err());
+        let ok_args = vec![
+            "-c".to_string(),
+            "test -z \"${APPIMAGE:-}\" && test -z \"${APPDIR:-}\"".to_string(),
+        ];
+        assert!(spawn_checked("/bin/sh", &ok_args, 300).is_ok());
+    }
+
+    #[test]
+    fn select_kwin_window_match_prefers_target_and_rejects_unrelated_windows() {
+        let tg = DesktopEntry {
+            desktop_id: "org.telegram.desktop".into(),
+            name: "Telegram".into(),
+            localized_name: String::new(),
+            generic_name: "Messaging".into(),
+            exec: "Telegram -- %U".into(),
+            startup_wm_class: "TelegramDesktop".into(),
+            keywords: "chat".into(),
+            dbus_activatable: true,
+        };
+        let matches = vec![
+            KWinWindowMatch {
+                id: "ide".into(),
+                title: "freefall / Análisis Telegram — Antigravity".into(),
+                icon: "antigravity".into(),
+                relevance: 0.9,
+            },
+            KWinWindowMatch {
+                id: "ff".into(),
+                title: "Freefall".into(),
+                icon: "ai.freefall.app".into(),
+                relevance: 1.0,
+            },
+            KWinWindowMatch {
+                id: "tg".into(),
+                title: "Telegram".into(),
+                icon: "org.telegram.desktop".into(),
+                relevance: 0.8,
+            },
+        ];
+        assert_eq!(select_kwin_window_match(&matches, &tg, "Telegram").unwrap().id, "tg");
+
+        let only_ide = vec![KWinWindowMatch {
+            id: "ide".into(),
+            title: "Análisis de Telegram".into(),
+            icon: String::new(),
+            relevance: 0.8,
+        }];
+        assert!(select_kwin_window_match(&only_ide, &tg, "Telegram").is_none());
+
+        let suffix_only = vec![KWinWindowMatch {
+            id: "tg-chat".into(),
+            title: "Saved Messages — Telegram".into(),
+            icon: String::new(),
+            relevance: 0.6,
+        }];
+        assert_eq!(
+            select_kwin_window_match(&suffix_only, &tg, "telegram").unwrap().id,
+            "tg-chat"
+        );
+    }
+
+    #[test]
+    fn select_kwin_window_match_handles_kde_and_brave_apps() {
+        let dolphin = DesktopEntry {
+            desktop_id: "org.kde.dolphin".into(),
+            name: "Dolphin".into(),
+            localized_name: "Dolphin".into(),
+            generic_name: "File Manager".into(),
+            exec: "dolphin %u".into(),
+            startup_wm_class: "dolphin".into(),
+            keywords: String::new(),
+            dbus_activatable: true,
+        };
+        let brave = DesktopEntry {
+            desktop_id: "brave-origin".into(),
+            name: "Brave Origin".into(),
+            localized_name: String::new(),
+            generic_name: "Web Browser".into(),
+            exec: "/usr/bin/brave-origin-stable %U".into(),
+            startup_wm_class: "brave-origin".into(),
+            keywords: String::new(),
+            dbus_activatable: false,
+        };
+        let d_matches = vec![KWinWindowMatch {
+            id: "d1".into(),
+            title: "Documentos — Dolphin".into(),
+            icon: "org.kde.dolphin".into(),
+            relevance: 0.8,
+        }];
+        assert_eq!(
+            select_kwin_window_match(&d_matches, &dolphin, "dolphin").unwrap().id,
+            "d1"
+        );
+
+        let b_matches = vec![KWinWindowMatch {
+            id: "b1".into(),
+            title: "Wikipedia - Brave Origin".into(),
+            icon: "brave-origin".into(),
+            relevance: 0.8,
+        }];
+        assert_eq!(select_kwin_window_match(&b_matches, &brave, "brave").unwrap().id, "b1");
     }
 }

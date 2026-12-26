@@ -87,6 +87,11 @@ fn another_freefall(error: String) -> String {
     }
 }
 
+fn redact_cmd_for_log(line: &str) -> String {
+    let cleaned = without_typed_text(line);
+    cleaned.trim().chars().take(120).collect()
+}
+
 /// Classify an `open` target as URL vs app for `observed` protocol fields.
 fn is_open_url(target: &str) -> bool {
     let lower = target.trim().to_ascii_lowercase();
@@ -947,21 +952,28 @@ impl<T: Transport> Client<T> {
         let outcome = self.run(c);
         self.last_action_at = Some(Instant::now());
         let at = self.now();
+        let summary = redact_cmd_for_log(&c.line);
         match outcome {
-            Ok(observed) => CommandResult {
-                cmd_id: c.cmd_id.clone(),
-                ok: true,
-                at,
-                error: None,
-                observed: Some(observed),
-            },
-            Err(error) => CommandResult {
-                cmd_id: c.cmd_id.clone(),
-                ok: false,
-                at,
-                error: Some(error),
-                observed: None,
-            },
+            Ok(observed) => {
+                eprintln!("log: cmd {} {} -> ok=true", c.cmd_id, summary);
+                CommandResult {
+                    cmd_id: c.cmd_id.clone(),
+                    ok: true,
+                    at,
+                    error: None,
+                    observed: Some(observed),
+                }
+            }
+            Err(error) => {
+                eprintln!("log: cmd {} {} -> ok=false ({})", c.cmd_id, summary, error);
+                CommandResult {
+                    cmd_id: c.cmd_id.clone(),
+                    ok: false,
+                    at,
+                    error: Some(error),
+                    observed: None,
+                }
+            }
         }
     }
 
