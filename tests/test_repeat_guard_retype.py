@@ -13,10 +13,11 @@ import asyncio
 
 import pytest
 
-from freefall.brain.loop import RunResult
+from freefall.brain.loop import CLICK_JITTER_PX, CLICK_MOVED_REPEAT_WARN, MOVED_REPEAT_WARN, RunResult
 from freefall.decide.fake import FakeDecider
 from freefall.server.session import failure_message
-from test_brain import _clicks, _live, _screen_moves_after_each_action
+from freefall.types import Frame
+from test_brain import DISPLAY, _clicks, _live, _screen_moves_after_each_action
 
 # The local decider's step_done has no opinion: a fixed 0.5.
 NO_OPINION = FakeDecider({"risk": 0})
@@ -257,3 +258,140 @@ def test_identical_actions_with_moving_background_eventually_warn_and_stop():
     assert sum(e.kind == "scroll" for e in backend.posted) == 11
     assert "exactly the same actions" in provider.calls[11]["messages"][1].content
     assert not any("exactly the same actions" in c["messages"][1].content for c in provider.calls[:11])
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        ["click 300 155\n", "click 304 159\n", "click 300 155 left x1\n"],
+        ["double 300 155\n", "double 305 160\n", "double 301 153\n"],
+    ],
+)
+def test_click_and_double_jitter_within_threshold_warn_and_stop(turns):
+    brain, provider, backend, _ = _live(turns, decider=NO_OPINION, max_turns=6)
+    result = asyncio.run(brain.run("click the button"))
+    assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
+    expected_mouse_downs = 4 if turns[0].startswith("double") else 2
+    assert _clicks(backend) == expected_mouse_downs
+    assert "You wrote exactly the same actions as last turn" in provider.calls[2]["messages"][1].content
+
+
+def test_click_beyond_jitter_threshold_is_not_treated_as_same_action():
+    outside_x = 300 + CLICK_JITTER_PX + 1
+    brain, provider, backend, _ = _live(
+        ["click 300 155\n", f"click {outside_x} 155\n", 'done "ok"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
+    )
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("click the target"))
+    assert result.status == "done" and _clicks(backend) == 2
+    assert not any("exactly the same actions" in c["messages"][1].content for c in provider.calls)
+
+
+def test_turn_meaningful_move_filters_small_pill_and_same_window_click_churn():
+    brain, _, _, _ = _live('done "ok"\n')
+    base = Frame(b"\xff\xd8b", 1280, 831, brain.clock.now(), display=DISPLAY, meta={"windows": 1})
+    brain.ring.push(base)
+    brain._turn_base_frame = base
+    brain._turn_start_seq = base.seq
+    brain._changing_areas = [[20, 20, 400, 300]]
+    changes0 = brain.ring.changes
+
+    def push_frame(rect, *, windows=None, width=1280, height=831):
+        meta = {}
+        if windows is not None:
+            meta["windows"] = windows
+        if rect is not None:
+            meta["changed_rect"] = rect
+        brain.ring.push(Frame(b"\xff\xd8f", width, height, brain.clock.now(), display=DISPLAY, meta=meta))
+
+    # Small change (<2% of 1280x831) and empty changed_rect are filtered out.
+    brain._turn_action_verbs = ["click"]
+    push_frame([0, 0, 100, 100], windows=1)
+    assert brain._turn_meaningful_move(changes0) is False
+
+    brain._turn_start_seq = brain.ring.seq
+    push_frame([], windows=1)
+    assert brain._turn_meaningful_move(changes0) is False
+
+    # Already-changing area is filtered out read-only (record=False leaves _changing_areas untouched).
+    brain._turn_start_seq = brain.ring.seq
+    push_frame([30, 30, 300, 250], windows=1)
+    assert brain._turn_meaningful_move(changes0) is False
+    assert brain._changing_areas == [[20, 20, 400, 300]]
+
+    # Same-window >=2% and <5% area (200x200 = 3.76% of 1280x831): filtered for click, meaningful for scroll.
+    brain._turn_base_frame = Frame(b"\xff\xd8b", 1280, 831, brain.clock.now(), display=DISPLAY, meta={"windows": 1})
+    brain._turn_start_seq = brain.ring.seq
+    push_frame([600, 400, 200, 200], windows=1)
+    brain._turn_action_verbs = ["click"]
+    assert brain._turn_meaningful_move(changes0) is False
+    brain._turn_action_verbs = ["scroll"]
+    assert brain._turn_meaningful_move(changes0) is True
+    assert brain._changing_areas == [[20, 20, 400, 300]]
+
+    # Meaningful changes: changed_rect is None, window count change, frame resize, or >=5% same-window click.
+    brain._turn_action_verbs = ["click"]
+    for rect, windows, width, height in [
+        (None, 1, 1280, 831),
+        ([0, 0, 40, 40], 2, 1280, 831),
+        ([0, 0, 40, 40], 1, 1024, 768),
+        ([500, 300, 400, 300], 1, 1280, 831),
+    ]:
+        brain._turn_start_seq = brain.ring.seq
+        push_frame(rect, windows=windows, width=width, height=height)
+        assert brain._turn_meaningful_move(changes0) is True
+
+
+def test_click_moved_repeat_warn_stops_earlier_than_scroll_and_emits_warning():
+    clicks = [f"click {300 + (i % 4)} {155 + (i % 4)}\n" for i in range(12)]
+    brain, provider, backend, _ = _live(clicks, decider=NO_OPINION, max_turns=16)
+    run = brain.executor.execute
+
+    async def large_moving_change(cmd, frame):
+        res = await run(cmd, frame)
+        brain.ring.push(
+            Frame(
+                b"\xff\xd8moved" + bytes([brain.ring.seq]),
+                1280,
+                831,
+                brain.ring.newest().t,
+                display=DISPLAY,
+                meta={"windows": 1, "changed_rect": [0, 0, 400, 300]},
+            )
+        )
+        return res
+
+    brain.executor.execute = large_moving_change
+    result = asyncio.run(brain.run("click the chat row"))
+    assert CLICK_MOVED_REPEAT_WARN < MOVED_REPEAT_WARN
+    assert result.status == "stuck"
+    assert result.turns == CLICK_MOVED_REPEAT_WARN + 2
+    assert _clicks(backend) == CLICK_MOVED_REPEAT_WARN + 1
+    assert "You wrote exactly the same actions" in provider.calls[CLICK_MOVED_REPEAT_WARN + 1]["messages"][1].content
+    assert not any("You wrote exactly the same actions" in c["messages"][1].content for c in provider.calls[: CLICK_MOVED_REPEAT_WARN + 1])
+
+
+def test_click_with_small_same_window_churn_stops_even_faster():
+    brain, provider, backend, _ = _live("click 300 155\n", decider=NO_OPINION, max_turns=10)
+    run = brain.executor.execute
+
+    async def small_churn(cmd, frame):
+        res = await run(cmd, frame)
+        brain.ring.push(
+            Frame(
+                b"\xff\xd8churn" + bytes([brain.ring.seq]),
+                1280,
+                831,
+                brain.ring.newest().t,
+                display=DISPLAY,
+                meta={"windows": 1, "changed_rect": [0, 0, 200, 200]},
+            )
+        )
+        return res
+
+    brain.executor.execute = small_churn
+    result = asyncio.run(brain.run("open the chat"))
+    assert result.status == "stuck" and result.turns == 3 and _clicks(backend) == 2
+    assert "You wrote exactly the same actions" in provider.calls[2]["messages"][1].content

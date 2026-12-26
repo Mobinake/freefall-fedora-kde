@@ -6,12 +6,16 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
 
 import brain_host
+from freefall.brain.loop import STOPPED_BEFORE_SEND
 from freefall.brain.prompt import build_context, system_prompt
+from freefall.clock import ActionTiming
+from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
@@ -396,3 +400,286 @@ def test_session_steer_during_instant_job_waits_without_busy_error():
             await s.close()
 
     asyncio.run(run())
+
+
+# ------------------------------------------------------------------ Mid-flight steer interruption & epoch tests
+
+
+def test_mid_turn_brain_steer_interrupts_and_clears_stale_state():
+    brain, _, _, _ = make(['done "ok"\n'])
+    frame = brain.ring.newest()
+    brain._in_turn = True
+    brain.extra_images = [SimpleNamespace(label="crop")]
+    brain._inspect_source = frame
+    brain._retry_zoom = (frame, list(brain.extra_images))
+    brain._last_mutating_cmd = parse_line("click 300 155")
+
+    brain.steer("no, click the other button")
+
+    assert brain.interrupted.is_set()
+    assert "steer" in brain._interrupted_reasons()
+    assert brain.extra_images == []
+    assert brain._inspect_source is None
+    assert brain._retry_zoom is None
+    assert brain._steered_avoid_action == "click 300 155"
+
+
+def test_steer_avoid_blocks_repeat_without_killswitch_preserves_on_zero_cmd_retry_and_clears_on_pivot(monkeypatch):
+    from freefall.providers.base import ProviderError
+
+    brain_host.as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        s = _session(["open"])
+        s.ring.push(Frame(b"test800", 800, 600, 1))
+        s.cfg.provider = "fake:demo"
+        s.cfg.early_done_threshold = None
+        s.cfg.app_response_timeout_s = 0.01
+        sent_lines: list[str] = []
+
+        async def fake_request(key, kind, timeout, *, cmds):
+            sent_lines.append(cmds[0]["line"])
+            return {"ok": True}
+
+        s.request = fake_request
+
+        class ScriptedProvider(FakeProvider):
+            def __init__(self):
+                super().__init__(script='done "ok"\n')
+                self.turn_calls = 0
+
+            async def stream(self, messages, tools=None, **kw):
+                self.turn_calls += 1
+                self.calls.append({"messages": messages})
+                if self.turn_calls == 1:
+                    reply = "click 300 155\n"
+                elif self.turn_calls == 2:
+                    raise ProviderError("HTTP 503 from fake", status=503, retry_after=0.01)
+                elif self.turn_calls == 3:
+                    # Tries the steered-away click (with jitter) then pivots.
+                    reply = "click 302 157\nclick 500 400\n"
+                else:
+                    reply = 'done "pivoted"\n'
+                for ch in reply:
+                    yield ch
+
+        provider = ScriptedProvider()
+        brain = s.brain(model=provider)
+        brain.decider = FakeDecider({"risk": 0, "step_done": 0.9})
+        avoid_during_retry: list[str | None] = []
+
+        async def no_sleep(_wait_s):
+            avoid_during_retry.append(brain._steered_avoid_action)
+
+        brain._blip_sleep = no_sleep
+        orig_settle = brain._settle
+
+        async def settle_and_steer():
+            if brain._turn_no == 1:
+                brain.steer("not that chat, click 500 400")
+            return await orig_settle()
+
+        brain._settle = settle_and_steer
+        try:
+            result = await brain.run("open the chat")
+            assert result.status == "done"
+            assert not brain.killswitch.stopped
+            assert avoid_during_retry == ["click 300 155"]
+            assert brain._steered_avoid_action is None
+            assert sent_lines == ["click 300 155", "click 500 400"]
+            assert "steered you away" in provider.calls[3]["messages"][1].content
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_steer_epoch_mismatch_drops_queued_commands_in_brain_and_session_brain(monkeypatch):
+    brain_host.as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        # 1. Brain._dispatch()
+        brain, _, backend, _ = make(['done "ok"\n'])
+        frame = brain.ring.newest()
+        brain._in_turn = True
+        brain._turn_steer_epoch = 0
+        brain._steer_epoch = 1
+        t1 = ActionTiming(1, 0, "click 100 100")
+        await brain._dispatch(parse_line("click 100 100"), t1, frame)
+        assert t1.extra.get("skipped") == "interrupted"
+        assert backend.posted == []
+
+        # 2. SessionBrain._dispatch() drops before _start_cmd() allocates cmd_id or emits safety.started
+        s = _session(["open"])
+        emitted: list[tuple[str, dict]] = []
+
+        async def capture_emit(kind, **data):
+            emitted.append((kind, data))
+
+        s.emit = capture_emit
+        sb = s.brain(model=FakeProvider(script='done "ok"\n'))
+        sb._in_turn = True
+        sb._turn_steer_epoch = 0
+        sb._steer_epoch = 1
+        t2 = ActionTiming(1, 0, "click 100 100")
+        try:
+            await sb._dispatch(parse_line("click 100 100"), t2, frame)
+            assert t2.extra.get("skipped") == "interrupted"
+            assert s.serial == 0
+            assert not any(k == "computer.safety.started" for k, _ in emitted)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_brain_run_skips_early_done_when_steer_is_pending():
+    brain, provider, _, _ = make(
+        ["click 10 10\n", 'done "ok"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        dry_run=False,
+        max_turns=4,
+        app_response_timeout_s=0.01,
+        early_done_threshold=0.85,
+    )
+    early_calls = 0
+
+    async def spy_early_done():
+        nonlocal early_calls
+        early_calls += 1
+        return 0.1
+
+    brain._early_done = spy_early_done
+    orig_settle = brain._settle
+
+    async def steer_on_first_settle():
+        if brain._turn_no == 1:
+            brain.steer("pivot before next turn")
+        return await orig_settle()
+
+    brain._settle = steer_on_first_settle
+    result = asyncio.run(brain.run("do task"))
+    assert result.status == "done"
+    assert early_calls == 0
+
+
+def test_brain_run_races_early_done_against_steer_and_cancels_pre_steer_turn():
+    brain, provider, backend, _ = make(
+        ["click 10 10\n", "click 99 99\n", 'done "pivoted"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        dry_run=False,
+        max_turns=4,
+        app_response_timeout_s=0.01,
+        early_done_threshold=0.85,
+    )
+    early_cancelled = False
+    stale_zoom = SimpleNamespace(label="stale zoom")
+
+    async def slow_early_done():
+        nonlocal early_cancelled
+        brain.extra_images = [stale_zoom]
+        try:
+            await asyncio.sleep(5.0)
+            return 0.1
+        except asyncio.CancelledError:
+            early_cancelled = True
+            raise
+
+    brain._early_done = slow_early_done
+
+    async def run():
+        async def fire_steer():
+            for _ in range(100):
+                if brain._hold is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert brain._hold is not None
+            brain.steer("stop old turn and pivot")
+
+        steer_task = asyncio.create_task(fire_steer())
+        try:
+            return await brain.run("do task")
+        finally:
+            await asyncio.gather(steer_task, return_exceptions=True)
+
+    result = asyncio.run(run())
+    assert result.status == "done"
+    assert early_cancelled is True
+    assert stale_zoom not in brain.extra_images
+    ran_cmds = [t.command for t in result.timings]
+    assert "click 99 99" not in ran_cmds
+    assert ran_cmds == ["click 10 10", 'done "pivoted"']
+
+
+@pytest.mark.parametrize("after_lines", [["click 10 10"], ["done"]])
+def test_wait_line_aborts_immediately_on_steer_both_paths(after_lines):
+    brain, _, _, _ = make(['done "ok"\n'], dry_run=False)
+    frame = brain.ring.newest()
+    cmd = parse_line("wait 5000")
+    brain._lines_after = lambda: [SimpleNamespace(verb=v) for v in after_lines]
+
+    async def run():
+        async def fire_steer():
+            await asyncio.sleep(0.03)
+            brain.steer("abort wait now")
+
+        task = asyncio.create_task(fire_steer())
+        t0 = time.monotonic()
+        res = await brain._wait_line(cmd, frame, SimpleNamespace(action="allow", reason="ok", risk=0.0, backend="local", fast=False, confirmed=False))
+        elapsed = time.monotonic() - t0
+        await task
+        return res, elapsed
+
+    res, elapsed = asyncio.run(run())
+    assert elapsed < 0.5
+    assert res.error == STOPPED_BEFORE_SEND
+    assert not brain.killswitch.stopped
+
+
+@pytest.mark.parametrize("hook_name", ["_settle", "_verify_done"])
+def test_done_turn_rechecks_steer_after_settle_and_verify_done(hook_name):
+    brain, provider, _, _ = make(
+        ['done "first"\n', 'done "after steer"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        dry_run=False,
+        max_turns=4,
+        app_response_timeout_s=0.01,
+        early_done_threshold=None,
+    )
+    orig = getattr(brain, hook_name)
+    steered_once = False
+
+    async def hook(*args, **kwargs):
+        nonlocal steered_once
+        out = await orig(*args, **kwargs)
+        if not steered_once:
+            steered_once = True
+            brain.steer("also check destination")
+        return out
+
+    setattr(brain, hook_name, hook)
+    result = asyncio.run(brain.run("check trains"))
+    assert result.status == "done"
+    assert result.summary == "after steer"
+    assert len(provider.calls) == 2
+    assert "also check destination" in provider.calls[1]["messages"][1].content
+
+
+def test_build_context_elevates_latest_steer_update_first():
+    frame = Frame(jpeg=b"img", width=800, height=600, t=1.0)
+    ctx = build_context(
+        task="Search trains",
+        frame=frame,
+        turn=3,
+        max_turns=10,
+        held="none",
+        confirmed=[],
+        feedback=[],
+        steer_updates=["old steer 1", "old steer 2", "newest priority steer"],
+    )
+    latest_marker = "LIVE USER UPDATE — LATEST PRIORITY STEER"
+    earlier_marker = "Earlier live updates: old steer 1 | old steer 2"
+    assert latest_marker in ctx
+    assert "newest priority steer" in ctx
+    assert earlier_marker in ctx
+    assert ctx.index(latest_marker) < ctx.index("newest priority steer") < ctx.index(earlier_marker)

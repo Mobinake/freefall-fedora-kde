@@ -68,6 +68,8 @@ How to work:
 - Start with the single most useful command immediately; speed matters.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
+- Never repeat clicks at the same coordinates or area when the previous click did not open or change the target: check what changed, pick a clearly different target, or use keyboard/scroll navigation instead.
+- Do not append redundant wait MS or inspect X Y W H after ordinary clicks: you automatically get a fresh screenshot each turn. Reserve wait for slow loads/animations and inspect for unreadable small text or icons.
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
 {draw_in_app}
@@ -345,10 +347,11 @@ def build_context(
     lines = [f"{'User asks' if guide else 'Task'}: {task}"]
     if steer_updates:
         lines.append(
-            "LIVE USER UPDATE (the user spoke this while you were working — adapt immediately without "
-            "undoing good progress; if they ask to switch tasks or stop this step and move to another "
-            "app/action, pivot right away): " + " | ".join(steer_updates[-6:])
+            "LIVE USER UPDATE — LATEST PRIORITY STEER (act on this right now; drop any conflicting prior "
+            "click/target, and adapt immediately without undoing good progress): " + steer_updates[-1]
         )
+        if len(steer_updates) > 1:
+            lines.append("Earlier live updates: " + " | ".join(steer_updates[-6:-1]))
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
     if tasks_summary and tasks_summary != "none":

@@ -921,8 +921,13 @@ class SessionBrain(Brain):
             # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
-        if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
+        if (
+            self.interrupted.is_set()
+            or self.killswitch.stopped
+            or (self._in_turn and self._steer_epoch != self._turn_steer_epoch)
+        ) and not self._releasing:
             self._not_run(cmd)
+            timing.extra["skipped"] = "interrupted"
             if assessment:
                 assessment.cancel()
             return
@@ -956,10 +961,10 @@ class SessionBrain(Brain):
             self._done_summary = None
             self.killswitch.trigger("command failed or denied")
             return
-        if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):
-            # The repeat guard skipped it, or a stop landed while it was gated
-            # and it was never sent: the stop or interrupt already in force
-            # decides what happens next.
+        if timing.extra.get("repeat_skipped") or timing.extra.get("skipped") or timing.extra.get("steer_skipped"):
+            # The repeat guard skipped it, a live steer blocked a repeated click,
+            # or a stop landed while it was gated and it was never sent: the
+            # stop, steer, or interrupt already in force decides what happens next.
             return
         error = timing.extra.get("error")
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):

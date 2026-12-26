@@ -385,7 +385,7 @@ def early_wait_rule() -> dict:
 # re-reads the element and refuses one that changed) and lines that post no
 # input. A pixel click, a key or typing after a wait gets the whole wait.
 EARLY_END_OK = frozenset(
-    {"el_press", "el_type", "el_focus", "say", "answer", "el_answer", "done", "note", "task", "wait"}
+    {"el_press", "el_type", "el_focus", "say", "answer", "el_answer", "done", "note", "task", "wait", "inspect"}
 )
 # Re-plans one step may make while the early check says "not ready".
 MAX_EARLY_WAITS = 2

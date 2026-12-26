@@ -420,6 +420,12 @@ def test_a_wait_line_may_end_early_only_before_element_lines_and_lines_that_post
         assert not settle.may_end_early(lines("el_press", verb)), verb
 
 
+def test_a_wait_line_may_end_early_before_inspect():
+    assert "inspect" in settle.EARLY_END_OK
+    assert settle.may_end_early(lines("inspect"))
+    assert settle.may_end_early(lines("inspect", "done"))
+
+
 def test_wait_reason_maps_the_three_questions_at_the_threshold():
     from freefall.decide.base import Answer
 
