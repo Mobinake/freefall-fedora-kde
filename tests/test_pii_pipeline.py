@@ -667,6 +667,43 @@ def test_session_close_cancels_pii_worker_and_clears_pending_state():
     asyncio.run(run())
 
 
+def test_session_receive_pii_failure_blocks_respawn_and_clears_pending():
+    from freefall.capture.pii_redactor import PiiRedactionError
+    from freefall.server.session import Session
+
+    ws = _FakeWs()
+    s = Session(Config(log_sessions=False, jpeg_quality=95), ws=ws)
+    raw = _solid_jpeg()
+    bad = _FakeRedactor(error=PiiRedactionError("model crashed"))
+
+    async def run():
+        try:
+            s.pii_redactor = bad
+            await s.receive(_packet(1, raw))
+            await s.wait_pii()
+            assert bad.jpeg_calls == 1
+            assert s.pii_redaction_error == "model crashed"
+            assert s._pii_pending is None
+            first_task = s._pii_worker_task
+            assert first_task is not None and first_task.done()
+
+            # Same failing redactor must NOT respawn worker or enqueue unredacted bytes.
+            await s.receive(_packet(2, raw))
+            assert s._pii_worker_task is first_task
+            assert s._pii_pending is None
+            assert bad.jpeg_calls == 1
+
+            # Clearing redactor without clearing pii_redaction_error must NOT bypass fail-closed.
+            s.pii_redactor = None
+            await s.receive(_packet(3, raw))
+            assert s.ring.newest() is None
+            assert s._pii_pending is None
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_cli_pii_model_status_and_runtime_missing(monkeypatch, capsys):
     from freefall.capture import pii_redactor
     from freefall.cli import main

@@ -409,6 +409,7 @@ class Session:
         self._frame_meta_changed = asyncio.Event()
         self.pii_redactor = None
         self.pii_redaction_error: str | None = None
+        self._pii_failed_key: tuple | None = None
         self._pii_error_sent: bool = False
         if getattr(cfg, "pii_redaction", "off") == "on":
             from ..capture.pii_redactor import LocalPiiRedactor
@@ -1048,6 +1049,8 @@ class Session:
                                 # why: fail-closed — never cache or push unredacted frames on redaction failure.
                                 self._pii_pending = None
                                 self._validated_jpeg = None
+                                self._pii_failed_key = pii_key
+                                self._record_pii_error(exc)
                                 await self._handle_pii_failure(exc)
                                 return
                             if self._pii_cache_key() == pii_key:
@@ -1068,6 +1071,7 @@ class Session:
                     self._commit_screen_frame(raw_payload, out_payload, w, h, pii_meta, ts, seq, pii_key)
                 self._pii_idle.set()
         finally:
+            self._pii_pending = None
             if self._pii_idle is not None:
                 self._pii_idle.set()
 
@@ -1247,7 +1251,10 @@ class Session:
             if parsed is not None:
                 ts, seq, raw_payload = parsed
                 checked = self._validate_and_guard_frame(raw_payload)
-                if checked is not None and not self.closing and not self.guard_stopped:
+                pii_blocked = self.pii_redaction_error is not None and (
+                    self.pii_redactor is None or self._pii_cache_key() == self._pii_failed_key
+                )
+                if checked is not None and not self.closing and not self.guard_stopped and not pii_blocked:
                     w, h, cached, pii_key = checked
                     worker_idle = self._pii_pending is None and (
                         self._pii_worker_task is None
