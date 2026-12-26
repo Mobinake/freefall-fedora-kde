@@ -394,7 +394,7 @@ impl StdinControl {
         StdinControl { shared, stop_flag }
     }
 
-    fn wait_consent(&self) -> bool {
+    fn wait_consent(&self, idle: &mut dyn FnMut()) -> bool {
         let (lock, cv) = &*self.shared;
         let Ok(mut state) = lock.lock() else {
             return false;
@@ -404,10 +404,20 @@ impl StdinControl {
             if let Some(approved) = state.take_consent(start_invalid) {
                 return approved;
             }
-            state = match cv.wait(state) {
-                Ok(guard) => guard,
+            let (guard, timeout) = match cv.wait_timeout(state, Duration::from_millis(250)) {
+                Ok(res) => res,
                 Err(_) => return false,
             };
+            if timeout.timed_out() {
+                drop(guard);
+                idle();
+                state = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return false,
+                };
+            } else {
+                state = guard;
+            }
         }
     }
 
@@ -448,7 +458,7 @@ impl StdinControl {
         Gate::new(
             consent::default_path(),
             yes,
-            Box::new(move |_| Some(if ctl.wait_consent() { "y" } else { "n" }.to_string())),
+            Box::new(move |_, idle| Some(if ctl.wait_consent(idle) { "y" } else { "n" }.to_string())),
         )
         .sharing(sharing)
     }
@@ -568,6 +578,16 @@ pub fn main() -> i32 {
     let allow_drive = flags.drive_consent && flags.confirm_stdin;
     let mut a = match runner::parse_args_with_options(&args, allow_drive) {
         Ok(a) => a,
+        Err(e) if e == runner::USAGE => {
+            println!("{e}");
+            println!("{MAX_WIDTH_USAGE}");
+            println!("{EVENTS_JSON_USAGE}");
+            println!("{CONFIRM_STDIN_USAGE}");
+            println!("{DRIVE_CONSENT_USAGE}");
+            println!("{STDIN_TASKS_USAGE}");
+            println!("{STOP_USAGE}");
+            return 0;
+        }
         Err(e) => {
             eprintln!("{e}");
             let is_help = e.starts_with("usage:") || e.contains("\nusage:");
@@ -579,7 +599,7 @@ pub fn main() -> i32 {
                 eprintln!("{STDIN_TASKS_USAGE}");
                 eprintln!("{STOP_USAGE}");
             }
-            if flags.events_json && e != runner::USAGE {
+            if flags.events_json {
                 emit_json(&LiveEvent::Error { code: None, message: e });
                 emit_json(&LiveEvent::Done { exit_code: 2 });
             }

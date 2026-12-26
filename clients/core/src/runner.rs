@@ -456,7 +456,6 @@ fn run_with_transport<T: Transport>(
             name: name.clone(),
         };
     }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
@@ -505,7 +504,7 @@ fn run_with_transport<T: Transport>(
                     private: a.private.clone(),
                 });
             }
-            gate.check(&recipients, &mut output)?;
+            gate.check(&recipients, &mut output, &mut || c.keep_alive(KEEP_ALIVE_READ))?;
         }
         c.cfg.drive_consent = want_drive_consent;
         let sent = c.capture_once()?;
