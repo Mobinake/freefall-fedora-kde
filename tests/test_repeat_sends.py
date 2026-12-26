@@ -152,6 +152,29 @@ def test_a_send_button_click_is_a_send():
     assert len(asked) == 1 and "sends again" in asked[0][1]
 
 
+def test_a_click_whose_smallest_element_is_a_hidden_send_is_a_send():
+    """The click lands on a visible row, but the smallest element at the point
+    is a "Send" button out of view (`offscreen`), which main listed as a row:
+    the second such click asks before it sends again."""
+    from freefall.elements import parse_table
+
+    row = dict(n=1, role="AXRow", title="Sam", x=0, y=0, w=400, h=200)
+    send = dict(role="AXButton", title="Send", x=90, y=90, w=20, h=20)
+
+    class Store:
+        def for_frame(self, w, h):
+            return parse_table(dict(table="t1", frame_seq=1, frame=[w, h], elements=[row], offscreen=[send]))
+
+        async def wait_for(self, seq, w, h, timeout=None):
+            return self.for_frame(w, h)
+
+    brain, _, asked, _ = _brain(['type "a"\nclick 100 100\n', 'type "b"\nclick 100 100\n'], max_turns=2)
+    brain.elements = Store()
+    brain.notes_app = lambda: "WhatsApp"
+    asyncio.run(brain.run("tell Sam it works"))
+    assert len(asked) == 1 and "sends again" in asked[0][1], asked
+
+
 def test_return_in_a_search_field_is_not_a_send():
     brain, _, asked, _ = _brain(['type "a"\npress return\n', 'type "b"\npress return\n'], max_turns=2)
     brain._focused = lambda: [{"role": "AXSearchField", "title": "Search"}]

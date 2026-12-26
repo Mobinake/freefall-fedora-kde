@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from brain_host import as_brain_host
+from owner_only import WINDOWS, open_up, owner_only
 from PIL import Image
 
 from freefall.capture.gate import ChangeGate, downscale, encode_jpeg, fit_size
@@ -239,8 +240,10 @@ def test_only_irreversible_actions_ask():
     gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
     for line in ("press cmd+q", "press cmd+w"):
         assert run(gate.check(parse_line(line))).action == "confirm", line
+    # The Force Quit window: refused unless the user's request names it
+    # (tests/test_system_items_ask.py).
+    assert run(gate.check(parse_line("press cmd+option+escape"))).action == "deny"
     for line in (
-        "press cmd+option+escape",
         "press cmd+v",
         "drag 1 2 3 4",
         "hold cmd",
@@ -1130,11 +1133,13 @@ def test_run_logs_are_owner_only(tmp_path):
     from freefall.clock import SessionClock
     from freefall.telemetry import Telemetry, read_run
 
+    if WINDOWS:
+        open_up(tmp_path, "write")  # so runs/ is private only if Telemetry makes it so
     t = Telemetry(tmp_path / "runs", SessionClock())
     t.event("x", text="typed secret")
     t.close()
-    assert (tmp_path / "runs").stat().st_mode & 0o777 == 0o700
-    assert t.path.stat().st_mode & 0o777 == 0o600
+    assert owner_only(tmp_path / "runs", 0o700)
+    assert owner_only(t.path, 0o600)
     assert read_run(t.path)[0]["text"] == "typed secret"
 
 

@@ -354,7 +354,7 @@ def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
 
 @pytest.fixture(params=["gemini", "gemini-computer-use"])
 def gemini_provider(request, monkeypatch):
-    return get_provider(f"{request.param}:gemini-4-neon", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    return get_provider(f"{request.param}:gemini-4-carbon", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
 
 
 def gemini_reply(*chunks):
@@ -446,7 +446,7 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     assert default_thinking("gemini-3.8-flash") == {"thinkingLevel": "low"}
     assert default_thinking("gemini-3-pro") is None
     assert default_thinking("gemini-4-hydrogen") == {"thinkingLevel": "low"}
-    assert default_thinking("gemini-4-neon") == {"thinkingLevel": "low"}
+    assert default_thinking("gemini-4-carbon") == {"thinkingLevel": "low"}
     assert default_thinking("gemini-4-live") is None
 
     def handler(request):
@@ -483,6 +483,17 @@ def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypa
     with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+def test_post_json_and_openrouter_list_models_reject_invalid_json(mock):
+    from freefall.providers._http import post_json
+    from freefall.providers.openrouter import list_models
+
+    mock(lambda r: httpx.Response(200, text="<html>bad gateway</html>", headers={"content-type": "text/html"}))
+    with pytest.raises(ProviderError, match="invalid JSON"):
+        asyncio.run(post_json("https://api.example.com/v1/test", headers={}, payload={}))
+    with pytest.raises(ProviderError, match="invalid JSON"):
+        asyncio.run(list_models("https://openrouter.ai/api/v1"))
 
 
 def test_openai_compatible_uses_unit_temperature_for_kimi_models():

@@ -122,7 +122,13 @@ public final class ClientSession {
     public var confirmCountdown: Double
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
-    public var speakLive: Bool { didSet { if oldValue, !speakLive { voice.flush() } } }
+    /// Always false while `Freefall.voiceOutput` is off: Live replies in text.
+    public var speakLive: Bool {
+        didSet {
+            if !Freefall.voiceOutput { speakLive = false; return }  // never touches the lazy player
+            if oldValue, !speakLive { voice?.flush() }
+        }
+    }
     public var events = SessionEvents()
     public let clock = SessionClock()
     public let executor: Executor
@@ -144,6 +150,10 @@ public final class ClientSession {
     var tap: UserInputTap?
     /// Replaced in tests, so no real input tap is needed.
     var makeTap: (SessionClock) -> UserInputTap = { UserInputTap(clock: $0) }
+    /// Drive's ask for post-event and Input Monitoring access (prompts at
+    /// most once each, and only when the preflight says no). Replaceable in tests.
+    var requestPostAccess: () -> Bool = { CGEventPoster.ensurePostAccess() }
+    var requestListenAccess: () -> Bool = { UserInputTap.ensureListenAccess() }
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
@@ -179,11 +189,62 @@ public final class ClientSession {
     /// held, or Live on). The app owns the microphone, so it answers; nil
     /// counts Live alone. Read on the main thread, where brain events land.
     public var microphoneOpen: (() -> Bool)?
-    lazy var voice = VoicePlayer()
+    /// Live voice playback; nil, and never made, while `Freefall.voiceOutput` is off.
+    lazy var voice: VoicePlayer? = Freefall.voiceOutput ? VoicePlayer() : nil
     var lastState: ClientState?
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var lastRanCmd: String?  // cmd_id of the last command this client finished
+    var lastFinishedAt: Double?  // session clock, when `lastRanCmd` finished
+    /// The container (sheet, dialog, menu, popover, window) of each focus
+    /// read, so Return and Space are refused when focus moved into a new one
+    /// after the gate read it (`FocusGuard`). The reader is replaced in tests.
+    var focusGuard = FocusGuard<AXContainer>()
+    var readFocusContainer: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusContainer(of: $0) }
+    /// The focused pop-up button's container while keys go to its open menu
+    /// (`FocusGuard.allows(opener:)`). Replaceable in tests.
+    var readFocusOpener: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusOpener(of: $0) }
+    /// The open menu an item sits in, as a focus read's container would name
+    /// it. Replaceable in tests.
+    var menuOfItem: (AXNode) -> AXContainer? = { item in
+        item.parent.flatMap { $0.role == "AXMenu" ? AXContainer($0.element) : nil }
+    }
+    /// A menu item's name now, as the stale check compares it. Replaceable in tests.
+    var titleOfItem: (AXNode) -> String = { AXSearch.menuItemTitle($0) }
+    /// The open menu read with each focus read (`AXSearch.menuSnapshot`).
+    /// Replaceable in tests.
+    var readMenuSnapshot: (NSRunningApplication?) -> MenuSnapshot? = { AXSearch.menuSnapshot(of: $0) }
+    /// Recent open-menu reads, newest last, at most `menuSnapshotsKept`.
+    var menuSnapshots: [(t: Double, snapshot: MenuSnapshot)] = []
+    static let menuSnapshotsKept = 16
+    /// The menu items each published element table listed, by the frame it
+    /// was for: rects in that frame's pixels. At most `frameMenuItemsKept` frames.
+    var frameMenuItems: [UInt32: [(rect: CGRect, title: String)]] = [:]
+    static let frameMenuItemsKept = 8
+
+    func recordMenu(_ m: MenuSnapshot, at t: Double) {
+        menuSnapshots.append((t, m))
+        if menuSnapshots.count > Self.menuSnapshotsKept { menuSnapshots.removeFirst(menuSnapshots.count - Self.menuSnapshotsKept) }
+    }
+
+    func recordFrameMenuItems(seq: UInt32, entries: [ElementEntry<AXNode>]) {
+        let items = entries.filter { $0.info.role == "AXMenuItem" }.map {
+            (rect: CGRect(x: $0.info.x, y: $0.info.y, width: $0.info.w, height: $0.info.h),
+             title: ($0.info.title ?? "").isEmpty ? ($0.info.label ?? "") : ($0.info.title ?? ""))
+        }
+        frameMenuItems[seq] = items
+        while frameMenuItems.count > Self.frameMenuItemsKept, let oldest = frameMenuItems.keys.min() { frameMenuItems[oldest] = nil }
+    }
+
+    /// The open-menu stale exemption's item check: the item under the point
+    /// now has the name the item there had on the line's frame, by every
+    /// record of that frame that knows one (the frame's element table, the
+    /// last open-menu read at or before it). No record: not proven, so the
+    /// click stays stale.
+    static func menuItemUnchanged(now: String, atFrame: [String?]) -> Bool {
+        let known = atFrame.compactMap { $0 }
+        return !known.isEmpty && known.allSatisfy { $0 == now }
+    }
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
     var stateTimer: Timer?
@@ -214,7 +275,7 @@ public final class ClientSession {
     public init(config: SessionConfig, overlay: OverlayController? = nil) {
         self.config = config
         confirmCountdown = config.confirmCountdown
-        speakLive = config.speakLive
+        speakLive = Freefall.voiceOutput && config.speakLive
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
@@ -241,13 +302,14 @@ public final class ClientSession {
             return self.capturer?.bound
         }
         simulation.targetBrowser = browser
-        if let s = config.speech { setSpeech(s, key: config.speechKey) }
+        if Freefall.voiceOutput, let s = config.speech { setSpeech(s, key: config.speechKey) }
     }
 
     /// Swap the voice (Settings > Voice changed): stops the old one first.
+    /// Makes no speaker, and reads no key, while `Freefall.voiceOutput` is off.
     public func setSpeech(_ settings: SpeechSettings?, key: () -> String?) {
         speaker?.stop()
-        speaker = settings.flatMap { Speech.make($0, openAIKey: key) }
+        speaker = Freefall.voiceOutput ? settings.flatMap { Speech.make($0, openAIKey: key) } : nil
         if let cloud = speaker as? OpenAISpeech {
             cloud.onError = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         }
@@ -282,13 +344,15 @@ public final class ClientSession {
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
         connection.onMedia = { [weak self] m in
-            guard let self, self.mayTalk, m.kind == .voice, self.speakLive, !self.stopped else { return }
-            self.voice.play(m.payload)
+            guard let self, self.mayTalk, m.kind == .voice, Freefall.voiceOutput, self.speakLive, !self.stopped else { return }
+            self.voice?.play(m.payload)
         }
         connection.onClose = { [weak self] why in
             self?.events.disconnected(why)
             self?.close()
         }
+        // Drive posts to the HID stream: ask macOS for it, or it is never granted.
+        if config.mode == .drive { _ = requestPostAccess() }
         // Connect only after the takeover tap is installed in drive mode.
         if config.inputTap || config.mode == .drive {
             let t = makeTap(clock)
@@ -302,7 +366,9 @@ public final class ClientSession {
             }
             if !t.start() {
                 if config.mode == .drive {
-                    events.disconnected("Drive requires Input Monitoring")
+                    // So Freefall is listed under Input Monitoring to turn on.
+                    _ = requestListenAccess()
+                    events.disconnected(InputReadiness.driveNeedsInputMonitoring)
                     return
                 }
                 events.log("input tap unavailable; user takeover detection is off")
@@ -805,7 +871,7 @@ public final class ClientSession {
 
     public func stopLive() {
         send(EventType.liveStop, [String: String]())
-        voice.flush()
+        voice?.flush()
     }
 
     func answerAX(_ q: AXQuery) {
@@ -818,12 +884,14 @@ public final class ClientSession {
         let t0 = Date()
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
-            let (name, els) = AXSearch.elements(of: app, mapping: mapping)
+            // windows_only: the replan check wants window rects now, not the element walk.
+            let (name, els) = q.windows_only == true ? (app?.localizedName, []) : AXSearch.elements(of: app, mapping: mapping)
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
+            let covers = AXSearch.coverRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
-                                                          frame: mapping.map { [$0.shotW, $0.shotH] }))
+                                                          frame: mapping.map { [$0.shotW, $0.shotH] }, covers: covers))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
             }
         }
@@ -869,8 +937,10 @@ public final class ClientSession {
         // was restarted while holding) is over.
         if framesHeld != nil { heldFrames(nil, since: 0) }
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
+        // During a task, something on screen must say so (review-1 reads these lines).
+        if IndicatorWatch.check(.frame) { events.log("indicator miss: frame \(f.seq), \(IndicatorWatch.counts)") }
         send(EventType.mediaFrameMeta, f.meta)
-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
+        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, changedRects: f.changedRects)
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
@@ -923,6 +993,9 @@ public final class ClientSession {
 
     func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
         guard connection.isOpen else { return }
+        // This read's own menu items, for the open-menu stale check, also
+        // when the table goes out as unchanged.
+        recordFrameMenuItems(seq: seq, entries: entries)
         let size = [mapping.shotW, mapping.shotH]
         if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
             send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
@@ -996,6 +1069,33 @@ public final class ClientSession {
         publishState(force: true)
     }
 
+    /// A client.state now, even if nothing changed, with focus read again in
+    /// the app now in front: the app gave the keyboard back to that app
+    /// before an ask, and the brain plans the ask's first line on this report.
+    /// `then` runs on the main thread once it went out (the ask follows it).
+    public func reportStateNow(then: @escaping () -> Void = {}) {
+        guard mayTalk else { then(); return }
+        let trusted = AXPermission.trusted
+        let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+        let after = lastRanCmd
+        let readContainer = readFocusContainer
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let f = trusted ? AXSearch.focus(of: app) : nil
+            let container = trusted ? readContainer(app) : nil
+            DispatchQueue.main.async {
+                guard let self else { then(); return }
+                if trusted {
+                    self.lastFocus = f
+                    self.lastFocusAfter = after
+                    self.focusGuard.record(container, at: self.clock.now())
+                }
+                self.lastState = nil
+                self.publishState(force: true)
+                then()
+            }
+        }
+    }
+
     func publishState(force: Bool = false) {
         guard mayTalk else { return }
         let front = Apps.frontmost
@@ -1015,12 +1115,20 @@ public final class ClientSession {
             readingFocus = true
             let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
             let after = lastRanCmd
+            let readContainer = readFocusContainer
+            let readMenu = readMenuSnapshot
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let f = AXSearch.focus(of: app)
+                let container = readContainer(app)
+                let menu = readMenu(app)
                 DispatchQueue.main.async {
-                    self?.lastFocus = f
-                    self?.lastFocusAfter = after
-                    self?.readingFocus = false
+                    guard let self else { return }
+                    self.lastFocus = f
+                    self.lastFocusAfter = after
+                    let t = self.clock.now()
+                    self.focusGuard.record(container, at: t)
+                    if let menu { self.recordMenu(menu, at: t) }
+                    self.readingFocus = false
                 }
             }
         }
@@ -1121,7 +1229,7 @@ public final class ClientSession {
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
-                if !l.on { voice.flush() }
+                if !l.on { voice?.flush() }
                 overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -1133,7 +1241,7 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
-                if a.interrupted == true { voice.flush() }
+                if a.interrupted == true { voice?.flush() }
                 if a.who == "user", a.active, !busy { overlay?.model.set(state: .listening) }
                 events.liveActivity(a)
             }
@@ -1208,10 +1316,11 @@ public final class ClientSession {
                            clip: inkClip(m)))
     }
 
-    /// A `say` line: the bubble, and the voice unless Live is talking itself.
+    /// A `say` line: the bubble. Spoken too only with `Freefall.voiceOutput`
+    /// on, and never while Live is talking itself.
     func say(_ text: String) {
         overlay?.model.say(text)
-        if live == nil, !stopped { speaker?.speak(text) }
+        if Freefall.voiceOutput, live == nil, !stopped { speaker?.speak(text) }
         events.say(text)
     }
 
@@ -1377,6 +1486,8 @@ public final class ClientSession {
         let cmd = queue.removeFirst()
         inFlight = cmd
         busy = true
+        // The user can see that Freefall acts, and Stop it.
+        if IndicatorWatch.check(.command) { events.log("indicator miss: cmd \(cmd.cmd_id), \(IndicatorWatch.counts)") }
         // An Insert's `type` line, checked before any backend is picked.
         if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
             insertPending = false
@@ -1399,6 +1510,17 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        // Drive with no shared app: Freefall in front would take this line's
+        // keys or clicks. Give the keyboard back to the user's app first.
+        if let back = freefallInFront(command, backend: backend) {
+            giveBack(cmd, to: back, ticket: ticket)
+            return
+        }
+        // The same with the command box holding the keyboard while the user's app is in front.
+        if boxHoldsKeys(command, backend: backend) {
+            releaseBox(cmd, ticket: ticket)
+            return
+        }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
             return
@@ -1413,9 +1535,40 @@ public final class ClientSession {
         // own frame: a screen that changed since is not a reason to fail it
         // (public #938).
         let readsItsFrame: Bool = { if case .inspect = command { return true } else { return false } }()
-        if !readsItsFrame, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-            return
+        if !readsItsFrame, let pt = command.point {
+            let now = clock.now()
+            var stale = history.isStale(seq: cmd.frame_seq, now: now, point: pt)
+            // A drag picks up at command.point but releases at a second target.
+            if case .drag(_, _, let x, let y) = command {
+                stale = stale || history.isStale(seq: cmd.frame_seq, now: now, point: (x, y))
+            }
+            // An open menu changes the screen around its items as the pointer
+            // moves over it: a click on one of its items is not stale for
+            // that, when the menu was already open on the line's frame (the
+            // last focus read before it was in that menu) and the item under
+            // the point is still the one there on that frame. A menu that
+            // opened after the frame was never seen: its items may sit
+            // elsewhere (real-119 r119g: "click the select, click Dark" in one
+            // batch pressed Automatic). And a long menu that scrolled, a
+            // type-select or a rebuilt menu can put another item, say Move
+            // to Trash, under the point. The item is read again through
+            // Accessibility when it is pressed (Executor.openMenuItemAt).
+            if stale, case .click = command, let seq = cmd.frame_seq, let m = frames[seq] ?? latest,
+               let shown = history.entries.last(where: { $0.seq == seq })?.ts {
+                let g = m.toGlobal(Double(pt.x), Double(pt.y))
+                let at = CGPoint(x: g.x, y: g.y)
+                if let item = backend.openMenuItemAt(at), let menu = menuOfItem(item),
+                   let seen = focusGuard.lastRead(atOrBefore: shown), seen.container == menu,
+                   Self.menuItemUnchanged(now: titleOfItem(item),
+                                          atFrame: [frameMenuItems[seq]?.first(where: { $0.rect.contains(CGPoint(x: pt.x, y: pt.y)) })?.title,
+                                                    menuSnapshots.last(where: { $0.t <= shown && $0.snapshot.menu == menu })?.snapshot.title(at: at)]) {
+                    stale = false
+                }
+            }
+            if stale {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
         if case .wait(let ms) = command {
@@ -1442,15 +1595,176 @@ public final class ClientSession {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
             o.model.fly(to: CGPoint(x: g.x, y: g.y))
         }
+        let recheck = focusCheck(cmd, command, backend: backend)
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
+            // Return or Space: re-read focus right before posting. In a new
+            // sheet, dialog or window since the gate's read: post nothing.
+            if let check = recheck, !check.allowsNow() {
+                let refused = Self.focusMoved()
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    self.finish(cmd, refused)
+                }
+                return
+            }
             let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
             }
         }
+    }
+
+    /// The focus check before a Return or Space line posts (`FocusGuard`),
+    /// taken on the main thread: the app to re-read, and the focus reads the
+    /// gate could have used, from the last one before the line's frame (else
+    /// before the previous command finished). nil for other lines, and for
+    /// dry-run, which posts nothing.
+    struct FocusCheck {
+        let app: NSRunningApplication?
+        let guardReads: FocusGuard<AXContainer>
+        let since: Double
+        let read: (NSRunningApplication?) -> AXContainer?
+        var readOpener: (NSRunningApplication?) -> AXContainer? = { _ in nil }
+        /// Reads focus now (call it on the executor queue) and compares.
+        func allowsNow() -> Bool {
+            let fresh = read(app)
+            if guardReads.allows(fresh, since: since) { return true }
+            // Only when that failed: the open menu of the focused pop-up.
+            guard let opener = readOpener(app) else { return false }
+            return guardReads.allows(fresh, since: since, opener: opener)
+        }
+    }
+
+    func focusCheck(_ cmd: WireCommand, _ command: Command, backend: Executor) -> FocusCheck? {
+        guard FocusGuard<AXContainer>.guards(command), backend !== simulation, backend.mode != .dryRun else { return nil }
+        let frameTime = cmd.frame_seq.flatMap { seq in history.entries.last(where: { $0.seq == seq })?.ts }
+        return FocusCheck(app: AXSearch.app(target: config.targetApp, bound: capturer?.bound), guardReads: focusGuard,
+                          since: frameTime ?? lastFinishedAt ?? -Double.infinity, read: readFocusContainer,
+                          readOpener: readFocusOpener)
+    }
+
+    static func focusMoved() -> ExecOutcome {
+        var out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+        out.localNote = "focus moved to a new sheet, dialog or window; nothing pressed"
+        return out
+    }
+
+    // MARK: - Drive: Freefall in front at an action
+
+    /// The app Freefall should give the keyboard back to: the last app other
+    /// than Freefall that became active (set by the app). Nil: none known.
+    public var appToGiveBack: () -> pid_t? = { nil }
+    var ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    var frontPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+    var activateApp: (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.activate() ?? false }
+    var giveBackWait: TimeInterval = 1.0
+    var giveBackPoll: TimeInterval = 0.02
+    var giveBackAfter: (TimeInterval, @escaping () -> Void) -> Void = { delay, run in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: run)
+    }
+    /// Once per `giveBackEvery`: an app that will not come forward is not
+    /// asked again for every line (the lines then run as before).
+    var lastGiveBack: Double?
+    static let giveBackEvery: Double = 10
+
+    static let freefallWasInFront = ExecOutcome(
+        ok: false, error: "stale_target", via: "none",
+        observed: ["detail": "Freefall was in front; the app the user was in is in front again, nothing was posted"])
+
+    /// Lines whose keys or pointer go to the app in front in Drive.
+    static func postsToFront(_ c: Command) -> Bool {
+        switch c {
+        case .move, .click, .double, .drag, .scroll, .type, .press, .hold, .holdMouse,
+             .pressElement, .typeElement, .focusElement:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// The app to bring back, when a Drive line with no shared app would go
+    /// to Freefall itself: Freefall in front (its command box, or macOS
+    /// activating it late after the box asked), a known other app, and no
+    /// such attempt in the last `giveBackEvery` seconds.
+    func freefallInFront(_ command: Command, backend: Executor) -> pid_t? {
+        guard backend.mode == .drive, config.targetApp == nil, Self.postsToFront(command),
+              frontPID() == ownPID, let back = appToGiveBack(), back != ownPID else { return nil }
+        if let t = lastGiveBack, clock.now() - t < Self.giveBackEvery { return nil }
+        return back
+    }
+
+    /// Bring `back` forward, wait until it is in front (or `giveBackWait`),
+    /// send a fresh client.state, and refuse the line with `stale_target`:
+    /// the brain planned it with Freefall in front, so it looks again.
+    func giveBack(_ cmd: WireCommand, to back: pid_t, ticket: UUID) {
+        lastGiveBack = clock.now()
+        events.log("cmd \(cmd.cmd_id): Freefall was in front; giving the keyboard back")
+        guard activateApp(back) else {
+            reportStateNow { [weak self] in self?.finishIfCurrent(cmd, Self.freefallWasInFront, ticket: ticket) }
+            return
+        }
+        let deadline = clock.now() + giveBackWait
+        func poll() {
+            guard generation == ticket else { return }
+            if frontPID() == back || !(clock.now() < deadline) {
+                reportStateNow { [weak self] in self?.finishIfCurrent(cmd, Self.freefallWasInFront, ticket: ticket) }
+                return
+            }
+            giveBackAfter(giveBackPoll) { poll() }
+        }
+        poll()
+    }
+
+    // MARK: - Drive: the command box holds the keyboard at a key line
+
+    /// The command box, a non-activating panel, is the key window (set by
+    /// the app). Replaceable in tests.
+    public var commandBoxHasKeyboard: () -> Bool = { CommandBoxKeyboard.shared.held }
+    /// Closes the command box (set by the app); the app in front then has the keyboard again.
+    public var closeCommandBox: () -> Void = {}
+
+    static let commandBoxHadKeyboard = ExecOutcome(
+        ok: false, error: "stale_target", via: "none",
+        observed: ["detail": "the Freefall command box had the keyboard; it was closed, nothing was posted"])
+
+    /// Lines whose keys go to the key window in Drive. Clicks are not among
+    /// them: a click on another app's window takes the keyboard from the box
+    /// by itself, and one on the box is refused by the executor.
+    static func postsKeys(_ c: Command) -> Bool {
+        switch c {
+        case .type, .press, .hold, .typeElement:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// A Drive key line with no shared app while the command box has the
+    /// keyboard (the user opened it during a task, Freefall not in front):
+    /// its keys would type into the box. Once per `giveBackEvery`, as
+    /// `freefallInFront`; after that the executor still refuses such keys.
+    func boxHoldsKeys(_ command: Command, backend: Executor) -> Bool {
+        guard backend.mode == .drive, config.targetApp == nil, Self.postsKeys(command),
+              commandBoxHasKeyboard() else { return false }
+        if let t = lastGiveBack, clock.now() - t < Self.giveBackEvery { return false }
+        return true
+    }
+
+    /// Close the box, send a fresh client.state, and refuse the line with
+    /// `stale_target`, so the brain plans it again with the user's app keyed.
+    func releaseBox(_ cmd: WireCommand, ticket: UUID) {
+        lastGiveBack = clock.now()
+        events.log("cmd \(cmd.cmd_id): the command box had the keyboard; closing it")
+        closeCommandBox()
+        reportStateNow { [weak self] in self?.finishIfCurrent(cmd, Self.commandBoxHadKeyboard, ticket: ticket) }
+    }
+
+    func finishIfCurrent(_ cmd: WireCommand, _ out: ExecOutcome, ticket: UUID) {
+        guard generation == ticket else { return }
+        finish(cmd, out)
     }
 
     /// What the brain gets for one command: `error` and `observed` only,
@@ -1498,6 +1812,7 @@ public final class ClientSession {
         inFlight = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
+        lastFinishedAt = clock.now()
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so
@@ -1539,7 +1854,7 @@ public final class ClientSession {
         queue.removeAll()
         insertPending = false
         if scope == .escape {
-            voice.flush()
+            voice?.flush()
             escapePressed()
         }
         inFlight = nil

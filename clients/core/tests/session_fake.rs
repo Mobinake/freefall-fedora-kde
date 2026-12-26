@@ -1382,6 +1382,9 @@ fn dry_run_types_nothing_so_it_is_never_refused() {
     assert!(c.capture_once().unwrap());
     brain.expect("media");
     brain.expect("media.frame.meta");
+    // The focused password field reaches the brain by role only.
+    let state = brain.expect("client.state");
+    assert_eq!(state["ax_focus"], json!({"role": privacy::SECURE_ROLE, "title": ""}));
     brain.expect("ax.elements");
     let r = command(
         &mut brain,

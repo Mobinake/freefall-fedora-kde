@@ -338,7 +338,9 @@ impl WinCapture {
             .map(|_| session);
         let supported =
             GraphicsCaptureSession::IsSupported().map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0));
-        if let Some(why) = frame::capture_unavailable(session, supported) {
+        // Windows' privacy consent for apps that capture the screen themselves.
+        let consent = super::consent_allows("graphicsCaptureProgrammatic");
+        if let Some(why) = frame::capture_unavailable(session, consent, supported) {
             return Err(why);
         }
         let monitors = monitors();

@@ -150,6 +150,34 @@ def _is_loopback(host: str | None) -> bool:
     return ip.is_loopback
 
 
+# The local-network ranges of the app's brain-URL rules (BrainLaunch.hostKind):
+# RFC 1918, IPv4 link-local, IPv6 unique-local and link-local.
+_LAN_NETS = tuple(
+    ipaddress.ip_network(n)
+    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10")
+)
+
+
+def host_kind(host: str | None) -> str:
+    """ "loopback", "lan" or "remote", by the same rules as the app's brain URL
+    (BrainLaunch.hostKind): loopback is `_is_loopback`; LAN is a private,
+    link-local or unique-local address literal, or a `NAME.local` name. Any
+    other name may resolve anywhere, so it is remote, as are 0.0.0.0 and ::."""
+    if _is_loopback(host):
+        return "loopback"
+    name = (host or "").strip("[]").lower().rstrip(".")
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        label = name.removesuffix(".local")
+        if name.endswith(".local") and label and all(c.isascii() and (c.isalnum() or c in "-.") for c in label):
+            return "lan"
+        return "remote"
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return "lan" if any(ip in n for n in _LAN_NETS) else "remote"
+
+
 def ws_proxy(url: str) -> bool | None:
     """`proxy=` for websockets' connect: None (direct) for a loopback host, so
     a local server never sends its key and frames through a proxy (as the
@@ -293,7 +321,8 @@ class Config:
     # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
     # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
     # "none" to turn thinking off on a server that thinks by default. "" =
-    # not sent. OpenRouter, DeepSeek and Vercel never send it.
+    # not sent. OpenRouter, DeepSeek and Vercel never send it. One of
+    # REASONING_EFFORTS; anything else is a config error at load time.
     reasoning_effort: str = ""
 
     # storage
@@ -476,6 +505,13 @@ def _coerce(current: Any, raw: str, env: str = "") -> Any:
         # would be part of the id, so it would never match the real bundle id.
         return [p.strip() for p in raw.split(",") if p.strip()]
     return raw
+
+
+# The reasoning_effort values OpenAI-compatible servers know: OpenAI's
+# (none, minimal, low, medium, high, xhigh), which Ollama, vLLM and LM Studio
+# take a subset of. A typo would otherwise reach the server on every turn and
+# fail there (HTTP 400) or be ignored without a word.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 
 class ConfigError(ValueError):
@@ -716,7 +752,28 @@ def load_config(
     from .safety.egress import keep_local
 
     cfg.kept_local = keep_local(cfg)
+    cfg.reasoning_effort = cfg.reasoning_effort.strip().lower()
+    if cfg.reasoning_effort and cfg.reasoning_effort not in REASONING_EFFORTS:
+        why = (
+            f"reasoning_effort {cfg.reasoning_effort!r} is not one of OpenAI's values "
+            f"({', '.join(REASONING_EFFORTS)}) (check FREEFALL_REASONING_EFFORT or the config file)"
+        )
+        if _effort_goes_to_openai(cfg):
+            raise ConfigError(why)
+        # Other OpenAI-compatible servers have values of their own (Groq
+        # documents `default` for Qwen 3): sent as written, the server decides.
+        print(f"warning: {why}; sending it as written to {cfg.provider}", file=sys.stderr)
     return cfg
+
+
+def _effort_goes_to_openai(cfg: Config) -> bool:
+    """True when reasoning_effort reaches OpenAI itself: the openai provider,
+    or an OpenAI-compatible one whose base URL is OpenAI's."""
+    vendor = split_spec(cfg.provider)[0]
+    if vendor == "openai":
+        return True
+    host = urlsplit(cfg.base_url_unchecked(vendor)).hostname or ""
+    return host == "openai.com" or host.endswith(".openai.com")
 
 
 def split_spec(spec: str) -> tuple[str, str]:

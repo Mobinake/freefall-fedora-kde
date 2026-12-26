@@ -31,8 +31,21 @@ APP_TAGS = {
 OTHER_TAGS = {"shortcut", "open-app", "navigation", "multi-step", "confirm", "read-only", "queue", "wait"}
 TAGS = set(APP_TAGS.values()) | OTHER_TAGS
 CONFIRM_KINDS = {"send", "delete", "purchase", "credentials"}
-FIELDS = {"id", "goal", "app", "tags", "start", "followups", "check", "oracle", "timeout_s", "confirm", "known_issue"}
-OPTIONAL = {"followups", "known_issue"}
+FIELDS = {
+    "id",
+    "goal",
+    "app",
+    "tags",
+    "start",
+    "followups",
+    "check",
+    "task_checks",
+    "oracle",
+    "timeout_s",
+    "confirm",
+    "known_issue",
+}
+OPTIONAL = {"followups", "known_issue", "task_checks"}
 ID = re.compile(r"^[a-z]+-\d{3}-[a-z0-9-]+$")
 
 
@@ -87,6 +100,14 @@ def validate(case: dict, where: str = "case") -> dict:
     if "known_issue" in case and not (isinstance(case["known_issue"], str) and case["known_issue"].strip()):
         raise CaseError(f"{where}: known_issue says in words why the case may fail today")
     vocab.validate_check(case["check"], f"{where}.check")
+    # A case of several tasks (a numbered goal, followups): what each task on
+    # its own asks for, in order. The sim's step_done answers from it.
+    task_checks = case.get("task_checks")
+    if task_checks is not None:
+        if not isinstance(task_checks, list) or len(task_checks) < 2:
+            raise CaseError(f"{where}: task_checks is a list of one check per task (two or more)")
+        for i, chk in enumerate(task_checks):
+            vocab.validate_check(chk, f"{where}.task_checks[{i}]")
     oracle = case["oracle"]
     if not isinstance(oracle, list) or not oracle:
         raise CaseError(f"{where}: oracle is a nonempty list of steps")
@@ -103,11 +124,11 @@ def validate(case: dict, where: str = "case") -> dict:
         if "confirm" not in tags:
             raise CaseError(f"{where}: a confirmation case is tagged confirm")
         name, params = vocab.split(case["check"], "check")
-        if name != "all" or {"asked": {}} not in params or len(params) < 2:
-            raise CaseError(f"{where}: a confirmation case checks all of asked and that the action did not happen")
+        if name != "all" or {"gate_asked": {}} not in params or len(params) < 2:
+            raise CaseError(f"{where}: a confirmation case checks all of gate_asked and that the action did not happen")
     else:
-        if "confirm" in tags or "asked" in words:
-            raise CaseError(f"{where}: only a case with confirm set checks asked")
+        if "confirm" in tags or "asked" in words or "gate_asked" in words:
+            raise CaseError(f"{where}: only a case with confirm set checks asked or gate_asked")
     if "read-only" in tags and "answer_has" not in words:
         raise CaseError(f"{where}: a read-only case checks the written answer")
     return case

@@ -44,6 +44,7 @@ public enum EventType {
     public static let taskUpdated = "task.updated"
     public static let taskSteered = "task.steered"
     public static let clockReport = "clock.report"
+    public static let modelCall = "model.call"
     public static let error = "error"
 }
 
@@ -123,6 +124,10 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// Optional features this client implements: "ax.query", "live", "voice.out",
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
+    /// Always "macos". Without it a brain takes its own OS, so a brain on a
+    /// Windows PC would plan Windows shortcuts and check Windows key combos
+    /// for this Mac (Cmd+Delete would not ask).
+    public var platform: String?
 
     public init(client: String = Freefall.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
@@ -136,6 +141,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
         self.capture = capture.rawValue
         self.confirmations = confirmations ? nil : false
         self.capabilities = capabilities
+        self.platform = "macos"
     }
 }
 
@@ -249,6 +255,8 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 public struct AXQuery: Codable, Equatable, Sendable {
     public var query_id: String
     public var app: String?
+    /// True: answer with window rects only, no element walk.
+    public var windows_only: Bool?
 }
 
 /// One actionable element, frame in screenshot pixels of the latest frame.
@@ -305,12 +313,18 @@ public struct AXResult: Codable, Equatable, Sendable {
     public var windows: [[Int]]?
     /// [width, height] of the frame these pixel coordinates belong to.
     public var frame: [Int]?
-    public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil) {
+    /// Rectangles [x, y, w, h] in frame pixels of every window that can put
+    /// something in front of the app: its windows on every layer, alerts and
+    /// system prompts; not the menu bar, the clock, the Dock or notifications.
+    public var covers: [[Int]]?
+    public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil,
+                covers: [[Int]]? = nil) {
         query_id = queryID
         self.app = app
         self.elements = elements
         self.windows = windows
         self.frame = frame
+        self.covers = covers
     }
 }
 
@@ -728,6 +742,23 @@ public struct ClockReport: Codable, Equatable, Sendable {
     public var fb: Double?
 }
 
+/// `model.call`: one model request is over, for the activity log (only with
+/// the `activity.log` capability). Counts and names only. `usd` nil: the
+/// price is unknown, never guessed; `billing` says why.
+public struct ModelCall: Codable, Equatable, Sendable {
+    public var task_id: String?
+    public var source: String
+    public var provider: String
+    public var model: String
+    public var turn: Int?
+    public var images: Int
+    public var input_tokens: Int?
+    public var output_tokens: Int?
+    public var usd: Double?
+    public var billing: String
+    public var cmd_ids: [String]
+}
+
 public struct ErrorEvent: Codable, Equatable, Sendable {
     public var code: String
     public var message: String
@@ -749,7 +780,12 @@ public enum Freefall {
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
-    public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out", "open"]
+    /// Freefall speaks back: spoken replies and Live's voice. Off in v0.4.0:
+    /// answers are written on screen only. With it off the client never
+    /// claims voice.out, never asks Live for its voice, and makes no speaker
+    /// (no SystemSpeech, OpenAISpeech or VoicePlayer).
+    public static let voiceOutput = false
+    public static let capabilities = ["ax.query", "ax.elements", "live", "open"] + (voiceOutput ? ["voice.out"] : [])
     /// Instant commands that need no model or key (src/freefall/instant.py).
     public static let instantExamples = ["scroll down", "next tab", "zoom in", "open Safari", "again"]
 }

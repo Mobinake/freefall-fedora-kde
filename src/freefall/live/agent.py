@@ -29,17 +29,26 @@ from ..audio.utterance import is_stop
 from ..commands import MAX_ACT_LINES, POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..platforms import local_platform
+from ..redact import describe_error
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
+from .echo import TranscriptEcho
 from .resolve import Found, Resolver
 
 _LIVE_PLATFORM = local_platform()
 _LIVE_OS = {"linux": "Linux", "windows": "Windows PC"}.get(_LIVE_PLATFORM, "Mac")
 _LIVE_MOD = "ctrl" if _LIVE_PLATFORM in ("linux", "windows") else "cmd"
 
+_DEFAULT_TURN = "Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates."
+_SPOKEN_TURN = (
+    "Wait for a clear request directed to you. Ignore background chatter, your own voice and screen changes alone. "
+    "Let the user finish before acting. Respond once in a short, complete sentence unless asked for detail. "
+    "Avoid narrating routine steps and never read out coordinates."
+)
+
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {_LIVE_OS}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+{_DEFAULT_TURN}
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
@@ -74,6 +83,7 @@ PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+HEARD_ECHO = "refused: that was Freefall's own words coming back, not the user; nothing runs until the user speaks"
 
 TOOLS = [
     ToolSpec(
@@ -152,6 +162,7 @@ class LiveMetrics:
     frames_skipped: int = 0
     crops_sent: int = 0
     audio_s: float = 0.0
+    dropped_audio_chunks: int = 0
     tool_calls: list[dict] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     decisions: int = 0
@@ -329,6 +340,7 @@ class LiveAgent:
         self.repeated_calls = 0
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
+        self.audio_overrun = False
         self.act_lock = asyncio.Lock()
         # Bumped when an act or draw line is denied. A call queued behind the
         # denied one (waiting on act_lock) sees it change and does not run.
@@ -345,10 +357,23 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+        # Freefall's own recent words (replies, say lines). A final user
+        # transcript made of them is its own voice or text coming back
+        # (another app reading it out, a speaker): it is not shown as the
+        # user, and tool calls from that turn are refused.
+        self.echo = TranscriptEcho()
+        self.echo_turn = False
+        self.speech_start_t = NOT_PLAYING
+        self._tool_start: dict[str, float] = {}
+        self._echoed: set[str] = set()  # call ids cancelled as an echo's
+        self.echoes_dropped = 0
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        prompt = LIVE_PROMPT
+        if self.speak and self.backend.name.startswith("openai-realtime:"):
+            prompt = prompt.replace(_DEFAULT_TURN, _SPOKEN_TURN)
+        await self.backend.connect(prompt, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -382,10 +407,13 @@ class LiveAgent:
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
+        if not pcm:
+            return
         try:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
-            pass
+            self.audio_overrun = True
+            self.metrics.dropped_audio_chunks += 1
 
     # ------------------------------------------------------------------- pumps
     async def _send_failed(self, what: str, exc: Exception) -> None:
@@ -412,6 +440,9 @@ class LiveAgent:
             except Exception as exc:
                 await self._send_failed("audio", exc)
                 return
+            # Warn again only after the sender has cleared the backlog.
+            if self.audio_overrun and self.audio_q.empty():
+                self.audio_overrun = False
 
     def frame_gap(self) -> float:
         """Seconds between frames right now (see __init__)."""
@@ -498,7 +529,7 @@ class LiveAgent:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.metrics.errors.append(f"{type(exc).__name__}: {exc}"[:200])
+                self.metrics.errors.append(describe_error(exc, 200))
             if ev.kind == "closed":
                 if self.s.live is self:
                     await self.s.live_stop(disconnected=True)
@@ -525,16 +556,23 @@ class LiveAgent:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_after_stop": ev.name})
                 await self._reply(ev, {"ok": False, "error": HEARD_STOP})
                 return
+            if self.echo_turn:
+                self.trace.append({"t": round(s.clock.now(), 3), "refused_echo": ev.name})
+                await self._reply(ev, {"ok": False, "error": HEARD_ECHO})
+                return
             t = asyncio.create_task(self._tool(ev))
             self.tasks.add(t)
             if ev.call_id:
                 self._tool_tasks[ev.call_id] = t
+                self._tool_start[ev.call_id] = s.clock.now()
 
             def _done(task: asyncio.Task, cid: str = ev.call_id) -> None:
                 self.tasks.discard(task)
                 if cid:
                     self._cancelled_calls.discard(cid)
                     self._barged.discard(cid)
+                    self._echoed.discard(cid)
+                    self._tool_start.pop(cid, None)
                     # Cancelled before it answered: still never run again.
                     self._answered.setdefault(cid, {"ok": False, "error": "cancelled"})
                     if self._tool_tasks.get(cid) is task:
@@ -553,6 +591,11 @@ class LiveAgent:
             # A final transcript is the whole utterance, so the next partial
             # starts a new caption, even with no speech start in between.
             self.user_text = "" if ev.final else text
+            if ev.final and self.echo.is_echo(ev.text, s.clock.now()):
+                await self._heard_echo(ev.text)
+                return
+            if ev.final:
+                self.echo_turn = False
             self.trace.append({"t": round(s.clock.now(), 3), "user": text[-200:]})
             await s.emit("live.transcript", role="user", text=text[-400:], final=ev.final)
             # The whole utterance, or its last piece ("wait, " + "stop"): a
@@ -574,18 +617,23 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self.echo_turn = False
+                self.speech_start_t = s.clock.now()
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
+            # What was already said can still come back as an echo.
+            self.echo.note(self.agent_text, s.clock.now())
             self.agent_text = ""
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
+                self.echo.note(self.agent_text, s.clock.now())
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
@@ -611,6 +659,19 @@ class LiveAgent:
             self.metrics.interrupts += 1
             self.trace.append({"t": round(s.clock.now(), 3), "barge_in": True})
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
+
+    async def _heard_echo(self, text: str) -> None:
+        """A final user transcript that is Freefall's own recent words: not
+        shown as the user, tool calls started since that speech began are
+        cancelled, and new ones are refused until the user speaks again."""
+        s = self.s
+        self.echo_turn = True
+        self.echoes_dropped += 1
+        self.trace.append({"t": round(s.clock.now(), 3), "echo_dropped": text[-200:]})
+        for cid, task in list(self._tool_tasks.items()):
+            if not task.done() and self._tool_start.get(cid, NOT_PLAYING) >= self.speech_start_t:
+                self._echoed.add(cid)
+                task.cancel()
 
     async def _spoken_stop(self) -> None:
         """The user's whole utterance was a stop word ("stop", "arrête"...):
@@ -649,14 +710,23 @@ class LiveAgent:
                 self._cancelled_calls.discard(ev.call_id)
                 raise
             barged = ev.call_id in self._barged
+            echoed = ev.call_id in self._echoed
             self._barged.discard(ev.call_id)
-            result = {"ok": False, "error": BARGED_IN if barged else "stopped by the user"}
+            self._echoed.discard(ev.call_id)
+            # A user stop (Esc twice, the stop key) asks for no new reply.
+            result = (
+                {"ok": False, "error": HEARD_ECHO}
+                if echoed
+                else {"ok": False, "error": BARGED_IN}
+                if barged
+                else {"ok": False, "cancelled": True, "error": "stopped by the user"}
+            )
             await self._reply(ev, result)
             raise
         except TypeError as exc:
             result = {"ok": False, "error": f"bad arguments: {exc}"[:200]}
         except Exception as exc:
-            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+            result = {"ok": False, "error": describe_error(exc, 200)}
         done = self.s.clock.now()
         self.last_tool_t = done
         self.metrics.tool_calls.append(
@@ -848,6 +918,7 @@ class LiveAgent:
         return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
 
     async def tool_say(self, text: str = "") -> dict:
+        self.echo.note(text[:300], self.s.clock.now())
         await self.s.emit("say", text=text[:300])
         return {"ok": True}
 
@@ -921,6 +992,10 @@ class LiveAgent:
     def summary(self) -> dict[str, Any]:
         m = self.metrics
         mins = max(1e-6, (self.s.clock.now() - m.started_t) / 60)
+        errors = m.errors[-5:]
+        if dropped := m.dropped_audio_chunks:
+            unit = "chunk" if dropped == 1 else "chunks"
+            errors.append(f"Live audio queue full. Dropped {dropped} {unit}.")
         return {
             "provider": self.backend.name,
             "frames_sent": m.frames_sent,
@@ -933,5 +1008,5 @@ class LiveAgent:
             "resolver": dict(self.resolver.stats),
             "decisions": m.decisions,
             "interrupts": m.interrupts,
-            "errors": m.errors[-5:],
+            "errors": errors[-5:],
         }

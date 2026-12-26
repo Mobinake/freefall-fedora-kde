@@ -10,6 +10,7 @@ Stdlib only.
 from __future__ import annotations
 
 import functools
+import socketserver
 import sys
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +29,16 @@ def slow_delay(path: str) -> float:
         return 0.0
 
 
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    """No reverse lookup of its own address: HTTPServer.server_bind calls
+    socket.getfqdn, a PTR query that on a Mac with no Local Network decision
+    opens "Allow 'Python' to find devices on local networks?" (tests/loopback_http.py)."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         delay = slow_delay(self.path)
@@ -41,7 +52,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 def main() -> None:
     handler = functools.partial(Handler, directory=sys.argv[1])
-    ThreadingHTTPServer((HOST, PORT), handler).serve_forever()
+    LoopbackHTTPServer((HOST, PORT), handler).serve_forever()
 
 
 if __name__ == "__main__":

@@ -589,12 +589,7 @@ fn emit_turn_tail<T: Transport>(
 ) -> Vec<String> {
     let released = c.release_input();
     for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
+        output(result_line(r));
     }
     for s in &c.said {
         output(format!("say: {s}"));
@@ -907,6 +902,24 @@ fn wait_for_live_task<T: Transport>(
     }
 }
 
+/// What a dry-run result line says: the line was only planned.
+pub const DRY_RUN_NOTE: &str =
+    "dry run: nothing was typed, clicked or pressed (add --mode background --private APP to act)";
+
+/// One command's line for the terminal: its id, ok, and the error, or for a
+/// line dry-run only planned, that nothing reached the app. A bare `ok=true`
+/// read as typed when nothing was (public #3003, #2809).
+fn result_line(r: &crate::protocol::CommandResult) -> String {
+    let planned_only =
+        r.ok && r.observed.as_ref().and_then(|o| o.get("via")).and_then(|v| v.as_str()) == Some("dry-run");
+    let note = if planned_only {
+        DRY_RUN_NOTE
+    } else {
+        r.error.as_deref().unwrap_or_default()
+    };
+    format!("{} ok={} {}", r.cmd_id, r.ok, note)
+}
+
 /// How long one keepalive read waits while the consent question is open.
 const KEEP_ALIVE_READ: Duration = Duration::from_millis(100);
 
@@ -954,10 +967,16 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
+    // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
+    const REPAINT: Duration = Duration::from_millis(250);
+    const PERIOD: Duration = Duration::from_secs(1);
+    let mut response: Option<Duration> = None;
+    let mut regular = PERIOD;
     let mut last_frame = Duration::ZERO;
     let mut last_error: Option<String> = None;
     loop {
-        let remaining = budget.saturating_sub(elapsed());
+        let now = elapsed();
+        let remaining = budget.saturating_sub(now);
         if remaining.is_zero() {
             break;
         }
@@ -965,7 +984,16 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        // Coalesce a burst after its latest action. Let the regular check wait
+        // at most one repaint, and never capture two frames back to back.
+        let due = |response: Option<Duration>| {
+            response
+                .unwrap_or(regular)
+                .min(regular.saturating_add(REPAINT))
+                .max(last_frame.saturating_add(REPAINT))
+        };
+        let timeout = remaining.min(due(response).saturating_sub(now));
+        let event = c.pump(timeout.min(Duration::from_millis(100)))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -999,13 +1027,29 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        let actions = c.take_background_actions();
+        if actions != 0 {
+            // In a burst the first visible change can belong to the preceding
+            // command. Give the last one a second frame interval to show up.
+            let delay = if actions > 1 || response.is_some() {
+                REPAINT * 2
+            } else {
+                REPAINT
+            };
+            response = Some(now.saturating_add(delay));
+        }
+        if now >= due(response) {
             c.poll_user()?;
             if c.stopped() {
                 return Ok(());
             }
             c.capture_once()?;
+            // A regular capture may have preceded the last action's repaint.
+            response = response.filter(|at| *at > now);
             last_frame = elapsed();
+            if now >= regular {
+                regular = last_frame.saturating_add(PERIOD);
+            }
         }
     }
     Err(last_error.unwrap_or_else(|| TASK_TIMEOUT.into()))
@@ -1564,6 +1608,31 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_result_says_nothing_reached_the_app() {
+        // public #3003, #2809: a bare "ok=true" read as typed.
+        use crate::protocol::CommandResult;
+        let result = |ok: bool, via: Option<&str>, error: Option<&str>| CommandResult {
+            cmd_id: "c_1".into(),
+            ok,
+            at: 1.0,
+            error: error.map(String::from),
+            observed: via.map(|v| serde_json::json!({"via": v, "planned": ["unicode 11 chars"]})),
+        };
+        assert_eq!(
+            result_line(&result(true, Some("dry-run"), None)),
+            format!("c_1 ok=true {DRY_RUN_NOTE}")
+        );
+        assert!(DRY_RUN_NOTE.starts_with("dry run: nothing was typed"));
+        // Posted input, a no-op line and a refusal keep their lines.
+        assert_eq!(result_line(&result(true, Some("hid-events"), None)), "c_1 ok=true ");
+        assert_eq!(result_line(&result(true, Some("noop"), None)), "c_1 ok=true ");
+        assert_eq!(
+            result_line(&result(false, None, Some("no_frame_mapping"))),
+            "c_1 ok=false no_frame_mapping"
+        );
+    }
+
+    #[test]
     fn yes_is_a_flag() {
         assert!(parse_args(&s(&["--yes"])).unwrap().yes);
         assert!(!parse_args(&s(&[])).unwrap().yes);
@@ -1656,6 +1725,130 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    // A transport on the runner's clock. A read advances to the next event
+    // or its timeout, so a second of idle time needs no wall-clock sleep.
+    fn frame_times(mode: Mode, batches: &[(u64, &[&str])], done: u64) -> Vec<u128> {
+        use crate::privacy::AxNode;
+        use crate::protocol::{encode, ev};
+        use crate::transport::Incoming;
+        use serde_json::json;
+        use std::cell::Cell;
+        use std::collections::VecDeque;
+
+        struct Script<'a> {
+            now: &'a Cell<Duration>,
+            events: VecDeque<(Duration, String)>,
+            frames: &'a mut Vec<u128>,
+        }
+        impl Transport for Script<'_> {
+            fn send_text(&mut self, _: String) -> Result<(), String> {
+                Ok(())
+            }
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.frames.push(self.now.get().as_millis());
+                Ok(())
+            }
+            fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+                let until = self.now.get() + timeout;
+                if self.events.front().is_some_and(|(at, _)| *at <= until) {
+                    let (at, event) = self.events.pop_front().unwrap();
+                    self.now.set(at);
+                    return Ok(Some(Incoming::Text(event)));
+                }
+                self.now.set(until);
+                Ok(None)
+            }
+        }
+
+        let now = Cell::new(Duration::ZERO);
+        let mut frames = Vec::new();
+        let mut events = VecDeque::new();
+        let mut queue = |ms, kind, data| {
+            let event = encode(kind, Some("s_1"), 0.0, events.len() as u64 + 1, &data);
+            events.push_back((Duration::from_millis(ms), event));
+        };
+        queue(0, ev::SESSION_CREATED, json!({"session":"s_1","brain":"test"}));
+        for (ms, lines) in batches {
+            let cmds: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let mut cmd = json!({"cmd_id":format!("c_{ms}_{i}"), "line":line, "frame_seq":1});
+                    if *line == "press #1" {
+                        cmd["element"] = json!({"table":"t1", "n":1});
+                    }
+                    cmd
+                })
+                .collect();
+            queue(*ms, ev::COMMANDS, json!({"cmds":cmds}));
+        }
+        queue(
+            done,
+            ev::TASK_UPDATED,
+            json!({"task_id":1, "state":"done", "title":"test"}),
+        );
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        h.tree.borrow_mut().push(AxNode {
+            role: "button".into(),
+            title: Some("Test".into()),
+            owner: Some(FAKE_TARGET),
+            rect: [30, 30, 100, 50],
+            enabled: true,
+            ..Default::default()
+        });
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = mode;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let t = Script {
+            now: &now,
+            events,
+            frames: &mut frames,
+        };
+        let mut c = Client::new(cfg, t, backends);
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        wait_for_task(&mut c, Duration::from_secs(2), || now.get()).unwrap();
+        drop(c);
+        frames
+    }
+
+    #[test]
+    fn background_refresh_follows_the_last_action_and_keeps_the_regular_check() {
+        let run = |batches: &[(u64, &[&str])]| frame_times(Mode::Background, batches, 1150);
+        assert_eq!(run(&[(50, &["click 44 44", "done", "invalid"])]), [0, 300, 1000]);
+        assert_eq!(run(&[(50, &["press #1"])]), [0, 300, 1000]);
+        assert_eq!(run(&[(0, &["press tab"]), (50, &["press #1"])]), [0, 550, 1000]);
+        assert_eq!(run(&[(50, &["press #1", "press tab"])]), [0, 550, 1000]);
+        assert_eq!(run(&[(850, &["press tab"])]), [0, 1100]);
+        // A sustained burst cannot starve the regular check. Its last post
+        // still gets a chance to repaint if that check fires a millisecond later.
+        let burst: &[(u64, &[&str])] = &[(990, &["press x"]), (1190, &["press y"]), (1249, &["press z"])];
+        assert_eq!(frame_times(Mode::Background, burst, 1800), [0, 1250, 1749]);
+    }
+
+    #[test]
+    fn no_extra_frame_for_finished_refused_or_simulated_actions() {
+        let click = &[(0, &["click 44 44"][..])];
+        assert_eq!(frame_times(Mode::Background, click, 250), [0]);
+        for mode in [Mode::DryRun, Mode::Guide] {
+            assert_eq!(frame_times(mode, click, 1100), [0, 1000]);
+        }
+        let lines = &[
+            "invalid",
+            "click -1 -1",
+            "move 5 5",
+            "scroll 5 5 0 0",
+            "release all",
+            "wait 5",
+            "done",
+        ];
+        assert_eq!(frame_times(Mode::Background, &[(0, lines)], 1100), [0, 1000]);
     }
 
     #[test]

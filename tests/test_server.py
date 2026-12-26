@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from io import BytesIO
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -18,7 +19,7 @@ from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server import Hub
 from freefall.server.session import HEADER, Session
-from freefall.server.dispatch import WireGate, stale
+from freefall.server.dispatch import WireGate, WireSink, stale
 from freefall.commands import parse_line
 
 # Use a shortcut that triggers the real platform's confirmation rule.
@@ -27,9 +28,9 @@ from freefall.commands import parse_line
 DELETE = "press cmd+delete"
 
 
-def frame(seq=17, color="white"):
+def frame(seq=17, color="white", size=(128, 96)):
     buf = BytesIO()
-    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
+    Image.new("RGB", size, color).save(buf, "JPEG")
     return HEADER.pack(1, 0.5, seq) + buf.getvalue()
 
 
@@ -266,6 +267,172 @@ def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
         assert verdict.action == "deny" and "not confirmed" in verdict.reason
     finally:
         s.tasks.close()
+
+
+@pytest.mark.parametrize(
+    "size, meta",
+    [
+        ((160, 96), {}),
+        ((128, 80), {}),
+        ((128, 96), {"display": 2}),
+        ((128, 96), {"scale": 2}),
+        ((128, 96), {"region": [300, 40, 128, 96]}),
+        ((128, 96), {"region": [0, 0, 256, 192]}),
+        ((128, 96), {"region": None}),
+    ],
+)
+def test_pointer_geometry_has_no_grace_period(size, meta):
+    s = Session(Config())
+    try:
+        s.media(frame())
+        old = s.ring.newest()
+        old.meta.update(scale=1, region=[0, 0, 128, 96])
+        s.media(frame(18, size=size))
+        latest = s.ring.newest()
+        latest.meta.update({**old.meta, **meta})
+        for age in (0.1, 2):
+            assert stale(parse_line("drag 5 5 10 10"), old, latest, old.t + age)
+            assert not stale(parse_line("press enter"), old, latest, old.t + age)
+    finally:
+        s.tasks.close()
+
+
+@pytest.mark.parametrize("pending", [17, 18])
+@pytest.mark.parametrize("outcome", ["same", "moved", "missing", "superseded"])
+def test_pointer_waits_for_matching_frame_metadata(pending, outcome):
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.cmd_id = "test"
+        s.request = AsyncMock(return_value={"ok": True})
+
+        async def meta(seq, left=20):
+            data = dict(seq=seq, display=7, scale=1, region=[left, 0, 128, 96])
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
+
+        try:
+            s.media(frame(17))
+            old = s.ring.newest()
+            s.media(frame(18))
+            await meta(18 if pending == 17 else 17)
+            job = asyncio.create_task(WireSink(s).execute(parse_line("click 5 5"), old))
+            await asyncio.sleep(0)  # dispatch between the JPEG and its metadata
+            s.request.assert_not_awaited()
+            if outcome == "superseded":
+                s.media(frame(19))
+                await meta(19, 400)
+            if outcome != "missing":
+                await meta(pending, 400 if outcome == "moved" else 20)
+            result = await job
+            if outcome == "same":
+                assert result.error is None
+                s.request.assert_awaited_once()
+                cmd = s.request.await_args.kwargs["cmds"][0]
+                assert cmd["frame_seq"] == 17 and cmd["target"]["display"] == 7
+            else:
+                assert result.error == "stale_target"
+                s.request.assert_not_awaited()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_pointer_from_a_client_without_frame_metadata_does_not_wait():
+    """Older clients send only JPEGs: nothing to wait for, the pixel check stands."""
+
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.cmd_id = "test"
+        s.request = AsyncMock(return_value={"ok": True})
+        s.wait_for_frame_meta = AsyncMock(return_value=False)
+        try:
+            s.media(frame(17))
+            old = s.ring.newest()
+            s.media(frame(18))
+            result = await WireSink(s).execute(parse_line("click 5 5"), old)
+            assert result.error is None
+            s.wait_for_frame_meta.assert_not_awaited()
+            assert s.request.await_args.kwargs["cmds"][0]["frame_seq"] == 17
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["match", "stop", "missing"])
+def test_instant_click_waits_for_the_crop_before_mapping_the_pointer(outcome):
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.request = AsyncMock(return_value={"ok": True})
+        try:
+            display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
+            await s.create(dict(mode="dry-run", modes=["dry-run"], target_app="Fixture", displays=[display]))
+            s.media(frame(17))
+            click = dict(text="click", pointer=dict(x=405, y=5))
+            await s.receive(json.dumps(dict(type="input.text.append", data=click)))
+            await asyncio.sleep(0)
+            s.request.assert_not_awaited()
+            if outcome == "stop":
+                await s.stop()
+                assert s.job.cancelled()
+            elif outcome == "missing":
+                await asyncio.wait_for(s.job, 1)
+            else:
+                # A rejected follow-up must not change which point is mapped.
+                other = dict(text="click", pointer=dict(x=415, y=8))
+                with pytest.raises(ValueError, match="busy"):
+                    await s.receive(json.dumps(dict(type="input.text.append", data=other)))
+            data = dict(seq=17, display=7, scale=1, region=[400, 0, 128, 96])
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
+            if outcome != "match":
+                s.request.assert_not_awaited()
+                return
+            await s.job
+            s.request.assert_awaited_once()
+            assert s.request.await_args.kwargs["cmds"][0]["line"] == "click 5 5"
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_instant_click_rejects_a_crop_that_moves_during_task_update():
+    async def run():
+        s = Session(Config(decider="fake"), ws=AsyncMock())
+        s.request = AsyncMock(return_value={"ok": True})
+
+        async def capture(seq, x):
+            s.media(frame(seq))
+            data = dict(seq=seq, display=7, scale=1, region=[x, 0, 128, 96])
+            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
+
+        async def click(x):
+            data = dict(text="click", pointer=dict(x=x, y=5))
+            await s.receive(json.dumps(dict(type="input.text.append", data=data)))
+            await s.job
+
+        async def publish():
+            if s.current:
+                # Same JPEG, first after moving, then at the same position.
+                await capture(s.ring.seq + 1, 400)
+
+        s.publish_tasks = publish
+        try:
+            await capture(17, 20)
+            await click(25)
+            s.request.assert_not_awaited()
+            assert (await s.call("tasks"))[0]["state"] == "stopped"
+            events = [json.loads(call.args[0]) for call in s.ws.send.await_args_list]
+            error = next(e["data"] for e in events if e["type"] == "error")
+            assert error["code"] == "instant" and "screen changed" in error["message"]
+            await click(405)
+            s.request.assert_awaited_once()
+            cmd = s.request.await_args.kwargs["cmds"][0]
+            assert cmd["frame_seq"] == 18 and cmd["line"] == "click 5 5"
+        finally:
+            s.tasks.close()
+
+    asyncio.run(run())
 
 
 def test_region_freshness():

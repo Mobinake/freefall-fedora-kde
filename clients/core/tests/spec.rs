@@ -160,6 +160,12 @@ fn client_payloads_fit_the_spec() {
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
+            ax_focus: Some(brain::AxFocus {
+                role: "field".into(),
+                title: "Text editor".into(),
+                context: None,
+                after_cmd: Some("c_1".into()),
+            }),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
@@ -188,6 +194,10 @@ fn client_payloads_fit_the_spec() {
             elements: Some(els.clone()),
             truncated: Some(true),
             unchanged: None,
+            offscreen: Some(vec![AxElement {
+                n: None,
+                ..els[0].clone()
+            }]),
         },
     );
     keys_fit(

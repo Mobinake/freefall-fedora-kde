@@ -84,6 +84,7 @@ class TartVM:
     ip: str | None = None
     commands: list[list[str]] = field(default_factory=list)
     timed_out: bool = False  # the last run_agent: the app did not finish every request in time
+    via_app: bool = False  # every request typed into the app, not only a case's followups
 
     def _do(self, argv: list[str], timeout: float = 120.0, check: bool = True) -> Completed:
         self.commands.append(argv)
@@ -157,7 +158,7 @@ class TartVM:
         flight together, and waits for them: a followup is never held back
         until the task before it ends."""
         runs = f"$HOME/E2E/runs/{case['id']}"
-        mode = "app" if case.get("followups") else ("live" if live else "dry-run")
+        mode = "app" if case.get("followups") or self.via_app else ("live" if live else "dry-run")
         parts = []
         for i, (after, text) in enumerate(self.requests(case)):
             words = [str(i), str(case["timeout_s"]), provider, mode, f"{after:g}", text]

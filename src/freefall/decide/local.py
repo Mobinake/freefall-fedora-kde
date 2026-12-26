@@ -137,6 +137,17 @@ _RISKY_WORDS = (
     "envie|apague|apagar|exclua|excluir|compre|pague|publique|transfira|senha|pagamento|"
     "finalizar compra|cancelar inscrição|enviando|envio|excluindo|exclusão|apagando|pagando|pagamentos|"
     "comprando|senhas|remover|removendo|"  # pt
+    "invia|inviare|invialo|inviala|inviali|inviale|inviate|"  # it: send ("Invia", "Invia modulo")
+    # Moving to the trash or bin deletes, by its name in each language (the
+    # bin's own name alone is a place, not an action).
+    "move (?:it |them |this |these )?to (?:the )?(?:trash|(?:recycle |recycling )?bin)|"
+    "send (?:it |them )?to (?:the )?(?:trash|(?:recycle |recycling )?bin)|"
+    "(?:placer|mettre|déplacer|deplacer|envoyer) (?:dans|à|a|vers) la corbeille|"
+    "(?:in den|in|zum) papierkorb (?:legen|verschieben|werfen)|"
+    "(?:mover|enviar|tirar|mandar) a la papelera(?: de reciclaje)?|"
+    "(?:sposta|spostare|metti|getta) nel cestino|cestina|"
+    "(?:mover|enviar|jogar) (?:para|pro) (?:o lixo|a lixeira|a reciclagem)|"
+    "(?:verplaats|verplaatsen) naar (?:de )?(?:prullenmand|prullenbak)|naar (?:de )?(?:prullenmand|prullenbak) verplaatsen|"
     "отправь|отправить|удали|удалить|купи|купить|оплати|оплатить|опубликуй|опубликовать|переведи|перевести|"
     "отправка|удаление|стереть|оплата|пароль|войти|вход|отписаться|заказать|оформить заказ|"
     "отправки|отправляю|отправлять|отправляет|отправьте|удаления|удаляю|удалять|удаляет|удалите|оплаты|"

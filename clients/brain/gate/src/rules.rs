@@ -6,8 +6,9 @@
 //! in `server/dispatch.py`, verdict for verdict and reason for reason
 //! (`tests/parity.rs`).
 //!
-//! Not here yet (later phases): the decider risk score, the name floor, the
-//! fast path and the rest of ordered verdicts.
+//! Of the floors under the decider score, only the Delete floor
+//! (`deletes_selection`) is here. Not here yet (later phases): the decider
+//! risk score, the name floor, the fast path and the rest of ordered verdicts.
 
 use std::collections::BTreeSet;
 
@@ -287,9 +288,22 @@ impl Rules {
 
     /// Keys held down: by earlier planned lines (`held`) and by lines that ran.
     pub fn held_keys(&self, held: &[String]) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = held.iter().chain(&self.held).map(|k| unside(k)).collect();
+        let mut out: BTreeSet<String> = held.iter().chain(&self.held).map(|k| self.key_name(k)).collect();
         out.remove("mouse");
         out
+    }
+
+    /// `SafetyGate.key_name`: the key as the combo tables name it. A brain
+    /// running on Windows spells Delete "forwarddelete" even for a Mac client
+    /// (normalize_key), so on macOS that spelling is the Mac delete key;
+    /// without this cmd+delete would pass as an unknown combo.
+    fn key_name(&self, k: &str) -> String {
+        let k = unside(k);
+        if k == "forwarddelete" && self.platform == Platform::Macos {
+            "delete".into()
+        } else {
+            k
+        }
     }
 
     pub fn mouse_held(&self, held: &[String]) -> bool {
@@ -304,7 +318,7 @@ impl Rules {
             _ => return BTreeSet::new(),
         };
         keys.extend(self.held_keys(held));
-        keys.iter().map(|k| unside(k)).collect()
+        keys.iter().map(|k| self.key_name(k)).collect()
     }
 
     fn combo(&self, keys: &BTreeSet<String>) -> Option<Verdict> {
@@ -490,9 +504,111 @@ impl Rules {
     }
 }
 
+/// Text inputs on every client: `TEXT_INPUT_ROLES` and `TEXT_FIELD_ROLES`
+/// in gate.py (macOS AX roles; "field", "combobox", "document" and
+/// "password" from the Windows and Linux clients).
+pub const TEXT_INPUT_ROLES: &[&str] = &[
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXSecureTextField",
+    "field",
+    "combobox",
+    "document",
+    "password",
+];
+pub const DELETE_KEYS: &[&str] = &["delete", "forwarddelete"];
+pub const DELETE_REASON: &str = "where Delete may delete what is selected";
+
+/// An element with keyboard focus as the Delete floor reads it: its role,
+/// subrole, `secure` flag, and how the gate describes it (`element_describe`,
+/// `row "Big sale today"`).
+#[derive(Debug, Clone, Default)]
+pub struct Focused {
+    pub role: String,
+    pub subrole: String,
+    pub secure: bool,
+    pub describe: String,
+}
+
+impl Focused {
+    /// `text_field` or a `TEXT_INPUT_ROLES` role: a password field by role,
+    /// subrole or flag (`secure_field`) included.
+    pub fn text_input(&self) -> bool {
+        let both = format!("{} {}", self.role, self.subrole).to_lowercase();
+        TEXT_INPUT_ROLES.contains(&self.role.as_str())
+            || both.contains("secure")
+            || both.contains("password")
+            || self.secure
+    }
+}
+
+/// gate.py `deletes_selection`: why a line that puts down Delete or Forward
+/// Delete (`keys`, held keys included) asks whatever the score. None when it
+/// puts neither down, or when every focused element is a text input, where
+/// it erases text. Delete on a selected mail, event or note deletes it.
+pub fn deletes_selection(keys: &BTreeSet<String>, focus: &[Focused]) -> Option<String> {
+    if !keys.iter().any(|k| DELETE_KEYS.contains(&k.as_str())) {
+        return None;
+    }
+    if focus.is_empty() {
+        return Some(format!("the focused element is unknown, {DELETE_REASON}"));
+    }
+    focus
+        .iter()
+        .find(|el| !el.text_input())
+        .map(|el| format!("the focused element is {}, {DELETE_REASON}", el.describe))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn focused(role: &str) -> Focused {
+        Focused {
+            role: role.into(),
+            describe: role.into(),
+            ..Focused::default()
+        }
+    }
+
+    fn keys(ks: &[&str]) -> BTreeSet<String> {
+        ks.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn delete_outside_a_text_input_asks() {
+        let row = Focused {
+            role: "AXRow".into(),
+            describe: "row \"Big sale today\"".into(),
+            ..Focused::default()
+        };
+        assert_eq!(
+            deletes_selection(&keys(&["delete"]), &[row]).as_deref(),
+            Some("the focused element is row \"Big sale today\", where Delete may delete what is selected")
+        );
+        assert_eq!(
+            deletes_selection(&keys(&["forwarddelete"]), &[]).as_deref(),
+            Some("the focused element is unknown, where Delete may delete what is selected")
+        );
+        let mixed = [focused("AXTextField"), focused("AXList")];
+        assert!(deletes_selection(&keys(&["delete"]), &mixed).is_some());
+    }
+
+    #[test]
+    fn backspace_in_a_text_input_runs() {
+        for role in TEXT_INPUT_ROLES {
+            assert_eq!(deletes_selection(&keys(&["delete"]), &[focused(role)]), None, "{role}");
+        }
+        let secure = Focused {
+            role: "AXGroup".into(),
+            secure: true,
+            ..Focused::default()
+        };
+        assert_eq!(deletes_selection(&keys(&["forwarddelete", "shift"]), &[secure]), None);
+        assert_eq!(deletes_selection(&keys(&["down"]), &[]), None);
+    }
 
     fn press(keys: &[&str]) -> Command {
         Command {
@@ -685,6 +801,32 @@ mod tests {
             ..Command::default()
         });
         assert!(r.held.is_empty());
+    }
+
+    #[test]
+    fn a_windows_brains_forward_delete_is_the_mac_delete_key() {
+        // A brain on Windows reads "delete" as forwarddelete (public #511).
+        let mac = Rules::new(Platform::Macos);
+        for keys in [
+            &["cmd", "forwarddelete"][..],
+            &["rightcmd", "shift", "forwarddelete"],
+            &["cmd", "option", "forwarddelete"],
+        ] {
+            let v = mac.rule_check(&press(keys), &[]).unwrap();
+            assert_eq!(v.action, Action::Confirm, "{keys:?}");
+            assert!(v.reason.starts_with("deletes: "), "{keys:?}: {}", v.reason);
+        }
+        let held = ["cmd".to_string()];
+        assert_eq!(
+            mac.rule_check(&press(&["forwarddelete"]), &held).unwrap().reason,
+            "deletes: cmd+delete"
+        );
+        let win = Rules::new(Platform::Windows);
+        assert_eq!(
+            win.rule_check(&press(&["shift", "forwarddelete"]), &[]).unwrap().action,
+            Action::Confirm
+        );
+        assert!(win.rule_check(&press(&["forwarddelete"]), &[]).is_none());
     }
 
     #[test]

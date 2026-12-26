@@ -102,13 +102,21 @@ class Bridge:
                 async with deadline:
                     writer.write(json.dumps(request).encode() + b"\n")
                     await writer.drain()
-                    response = json.loads(await reader.readline())
+                    raw = await reader.readline()
             except TimeoutError as exc:
                 if deadline.expired():
                     raise TimeoutError("Brain control query timed out") from exc
                 raise
             finally:
                 writer.close()
+            if not raw:
+                raise ValueError("brain closed control connection without a response")
+            try:
+                response = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"invalid response from brain: {type(exc).__name__}") from None
+            if not isinstance(response, dict):
+                raise ValueError("invalid response from brain: expected a JSON object")
             if token is not None and response.get("error") == "unauthorized":
                 response = {}  # endpoint file from an older run: use the local session
             if "error" in response:
@@ -196,11 +204,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
+        if not isinstance(instruction, str) or not instruction.strip() or not instruction.isprintable():
+            # Otherwise the line reaches the command parser and comes back as
+            # "invalid command batch", which names neither the tool nor the argument.
+            raise ValueError("point instruction must be a single printable line, e.g. 'Click the \"Apply\" button'")
         instruction = instruction.strip()
-        if not instruction:
-            # Otherwise the empty line reaches the command parser and comes back
-            # as "invalid command batch", which names neither the tool nor the argument.
-            raise ValueError("point needs an instruction, e.g. 'Click the \"Apply\" button'")
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 
@@ -225,15 +233,23 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 def run(http):
     if not http:
         return build().run()
-    host, port = http.rsplit(":", 1)
+    if ":" not in http:
+        raise ValueError("MCP HTTP listen address must be 127.0.0.1:PORT")
+    host, port_str = http.rsplit(":", 1)
     if host != "127.0.0.1":
         raise ValueError("MCP HTTP requires 127.0.0.1")
+    try:
+        port = int(port_str)
+    except ValueError:
+        raise ValueError(f"invalid MCP HTTP port: {port_str!r}") from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"invalid MCP HTTP port: {port}")
 
     async def serve_http():
         # A shared local brain must survive individual stateless HTTP requests.
         bridge = Bridge()
         try:
-            await build(bridge, host, int(port), http=True).run_streamable_http_async()
+            await build(bridge, host, port, http=True).run_streamable_http_async()
         finally:
             await bridge.close()
 

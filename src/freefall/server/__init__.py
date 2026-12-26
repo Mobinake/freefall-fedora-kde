@@ -2,14 +2,16 @@
 
 POSIX uses a unix socket in ~/.freefall (0700). Windows has no asyncio unix
 server, so there the control channel is a loopback TCP port; its port and a
-random per-run token go to ~/.freefall/control-<port>.json, protected by the
-user profile's ACLs, and every request must carry that token.
+random per-run token go to ~/.freefall/control-<port>.json, in a folder only
+the user, SYSTEM and Administrators can open (see freefall.private_dir), and
+every request must carry that token.
 """
 
 import asyncio
 import functools
 import hashlib
 import hmac
+import ipaddress
 import itertools
 import json
 import logging
@@ -23,26 +25,18 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
-from ..config import ConfigError
-from ..redact import redact
+from ..config import ConfigError, _is_loopback, host_kind
+from ..private_dir import ensure_private_dir
+from ..redact import redact, redact_value
 from . import session as session_mod
 from .session import Session
 
 
 def socket_path(port):
     directory = Path.home() / ".freefall"
+    ensure_private_dir(directory, "~/.freefall")
     if sys.platform == "win32":
-        directory.mkdir(parents=True, exist_ok=True)
         return directory / f"control-{port}.json"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    info = directory.stat()
-    if info.st_uid == os.getuid() and info.st_mode & 0o077 and not info.st_mode & 0o022:
-        # Made earlier under the default umask: others could read it but never
-        # write to it, so nothing can have been planted and tightening is safe.
-        directory.chmod(0o700)
-        info = directory.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PermissionError("~/.freefall must be private (0700)")
     return directory / f"control-{port}.sock"
 
 
@@ -212,12 +206,29 @@ class Hub:
                 result = {"error": str(exc)}
             except Exception:
                 result = {"error": "control request failed"}
-            writer.write(json.dumps(result).encode() + b"\n")
+            writer.write(json.dumps(redact_value(result)).encode() + b"\n")
             await writer.drain()
         finally:
             # Also on cancellation, which propagates: nothing is answered then.
             self._control_tasks.discard(task)
             writer.close()
+
+    async def stop_sessions(self, cap: float = 2.0) -> None:
+        """Brain shutdown (SIGTERM, Ctrl+C): stop every session's run while
+        its app is still connected, so a held mouse button or key is let go
+        (public #1931). Closing the sockets first sent those releases nowhere.
+        At most `cap` seconds: a session stuck in stop never holds the exit."""
+        sessions = [s for s in list(self.sessions) if hasattr(s, "stop")]
+        for s in sessions:
+            s.shutting_down = True  # SessionBrain lets go of held keys too
+        stops = [asyncio.ensure_future(s.stop(False)) for s in sessions]
+        if stops:
+            await asyncio.wait(stops, timeout=cap)
+            for t in stops:
+                if not t.done():
+                    t.cancel()
+                elif not t.cancelled():
+                    t.exception()  # retrieved: Session.close runs stop again and reports
 
     async def cancel_control(self) -> None:
         """Brain shutdown: cancel the control requests still running and wait
@@ -292,10 +303,83 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def serve(host, port, cfg, on_listening=None):
+REMOTE_WS_ENV = "FREEFALL_ALLOW_REMOTE_WS"
+ALLOW_REMOTE_FLAG = "--allow-remote"
+
+
+def bind_address(host: str | None, port: int | None) -> str:
+    """host:port as a person types it: [::1]:8765 for IPv6."""
+    host = host or "0.0.0.0"
+    shown = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{shown}:{port}" if port is not None else shown
+
+
+def check_serve_host(host: str | None, port: int | None = None, allow_remote: bool = False) -> str | None:
+    """Refuse to bind the unauthenticated WebSocket server outside loopback.
+
+    Loopback is `config._is_loopback`, the rule the provider and brain URLs
+    use. Anything else (0.0.0.0, ::, a LAN or public address, a host name)
+    raises ValueError unless `serve --allow-remote` was passed (public #1037).
+    (The MCP HTTP server has no such opt-in: it refuses anything but
+    127.0.0.1 and needs a token.) FREEFALL_ALLOW_REMOTE_WS=1 in this
+    process's own environment is an alias for the flag; it is not a Config
+    field, so no config file can set it. With either, returns a warning that
+    names the address; None on loopback.
+    """
+    if _is_loopback(host):
+        return None
+    if allow_remote:
+        opt_in = ALLOW_REMOTE_FLAG
+    elif os.environ.get(REMOTE_WS_ENV) == "1":
+        opt_in = f"{REMOTE_WS_ENV}=1"
+    else:
+        raise ValueError(
+            f"refusing to listen on {bind_address(host, port)}: the brain's WebSocket has no authentication, "
+            "so only a loopback address (127.0.0.1, ::1, localhost) is allowed. Use an SSH tunnel to reach it "
+            f"from another machine, or pass {ALLOW_REMOTE_FLAG} (or set {REMOTE_WS_ENV}=1 in the environment) "
+            "on a network you trust"
+        )
+    if _all_interfaces(host):
+        where = "every network interface of this machine"
+    elif host_kind(host) == "lan":
+        where = "an address on your local network"
+    else:
+        where = "an address other machines can reach"
+    return (
+        f"{opt_in}: the brain is listening on {bind_address(host, port)}, {where}. "
+        "It has no authentication: anyone who can reach that address can start sessions with your model keys"
+    )
+
+
+def _all_interfaces(host: str | None) -> bool:
+    """An empty host, 0.0.0.0 or ::: the server listens on every interface."""
+    name = (host or "").strip("[]")
+    if not name:
+        return True
+    try:
+        return ipaddress.ip_address(name).is_unspecified
+    except ValueError:
+        return False
+
+
+CLOSE_HANDSHAKE_S = 1.0  # see serve(): fits the shutdown in cli.SHUTDOWN_GRACE_S
+
+
+async def serve(host, port, cfg, on_listening=None, allow_remote=False):
+    check_serve_host(host, port, allow_remote)
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    # close_timeout: an app that stops reading never answers the close frame;
+    # waiting 10 s (the default) for it ran the shutdown into its hard stop.
+    async with listen(
+        hub.websocket,
+        host,
+        port,
+        max_size=8 << 20,
+        origins=[None],
+        logger=ws_logger(),
+        close_timeout=CLOSE_HANDSHAKE_S,
+    ):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:
@@ -308,5 +392,7 @@ async def serve(host, port, cfg, on_listening=None):
                     on_listening()
                 await asyncio.Future()
             finally:
+                # While the apps are still connected: held input is let go.
+                await hub.stop_sessions()
                 # Before the control server closes: it would wait for them.
                 await hub.cancel_control()

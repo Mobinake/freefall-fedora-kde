@@ -22,7 +22,9 @@ def test_a_port_outside_the_range_is_refused(port, capsys, tmp_path, monkeypatch
 
 def test_a_host_that_cannot_be_resolved_is_refused(capsys, tmp_path, monkeypatch):
     monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "data"))
-    rc = main(["serve", "--host", "not a host", "--port", "8765"])
+    # --allow-remote: without it a host that is not loopback is refused
+    # before any bind (tests/test_serve_bind.py).
+    rc = main(["serve", "--host", "not a host", "--port", "8765", "--allow-remote"])
     err = capsys.readouterr().err
     assert rc == 2
     assert "cannot listen on not a host:8765" in err

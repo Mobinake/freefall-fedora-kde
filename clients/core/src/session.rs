@@ -16,7 +16,8 @@ use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, AxNode, CaptureScope, FrameGuard, TargetBinding};
+use crate::protocol::brain::AxFocus;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -334,6 +335,11 @@ fn leaves_field_then_types(line: &Line) -> bool {
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+/// How long after a command a focus read is sent again: the brain counts a
+/// `client.state` focus only once it arrives 1.2 s after a line that may
+/// have moved focus (`FOCUS_REPORT_LAG_S` in server/dispatch.py), plus room
+/// for the result to reach it.
+pub const FOCUS_SETTLE: Duration = Duration::from_millis(1500);
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -377,9 +383,13 @@ pub struct Client<T: Transport> {
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    /// The last table sent, its gate-only rows (`privacy::gate_table`), and
+    /// the frame size: the same again goes out as `unchanged`.
+    last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
+    /// Successful Background actions not yet answered with a fresh frame (public #549).
+    background_actions: u8,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
@@ -414,6 +424,15 @@ pub struct Client<T: Transport> {
     last_frame_sent_at: Option<Instant>,
     /// When the last task start, steer, or executed command occurred (burst cadence).
     last_action_at: Option<Instant>,
+    /// The id of the last command this client ran (`ax_focus.after_cmd`).
+    last_ran: Option<String>,
+    /// When it ran, and whether the focus read since was sent once that long
+    /// ago that the brain counts it (`FOCUS_SETTLE`).
+    last_ran_at: Option<Instant>,
+    focus_settled: bool,
+    /// The `ax_focus` of the last `client.state` sent (None: none, as before
+    /// the first report).
+    reported_focus: Option<AxFocus>,
     /// What [`Client::keep_alive`] read and did not act on, oldest first;
     /// `pump` hands it over before reading the socket again.
     unread: VecDeque<Result<Incoming, String>>,
@@ -440,6 +459,7 @@ impl<T: Transport> Client<T> {
             last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
+            background_actions: 0,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -457,6 +477,10 @@ impl<T: Transport> Client<T> {
             last_frame_hash: None,
             last_frame_sent_at: None,
             last_action_at: None,
+            last_ran: None,
+            last_ran_at: None,
+            focus_settled: true,
+            reported_focus: None,
             unread: VecDeque::new(),
         }
     }
@@ -498,6 +522,18 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    fn record_action(&mut self) {
+        if self.cfg.mode == Mode::Background {
+            self.background_actions = self.background_actions.saturating_add(1);
+        }
+    }
+
+    /// Successful Background actions since the last call, including those
+    /// before a refusal (public #549: each gets a fresh frame).
+    pub(crate) fn take_background_actions(&mut self) -> u8 {
+        std::mem::take(&mut self.background_actions)
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -747,8 +783,10 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        self.report_focus(&tree, target)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
+        let offscreen = privacy::gate_table(&tree, target, size, &elements);
+        if self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
@@ -761,6 +799,7 @@ impl<T: Transport> Client<T> {
                     elements: None,
                     truncated: None,
                     unchanged: Some(true),
+                    offscreen: None,
                 },
             );
         }
@@ -770,7 +809,7 @@ impl<T: Transport> Client<T> {
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), size));
+        self.last_table = Some((elements.clone(), offscreen.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -780,6 +819,7 @@ impl<T: Transport> Client<T> {
                 elements: Some(elements),
                 truncated: truncated.then_some(true),
                 unchanged: None,
+                offscreen: (!offscreen.is_empty()).then_some(offscreen),
             },
         )
     }
@@ -951,6 +991,9 @@ impl<T: Transport> Client<T> {
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
         self.last_action_at = Some(Instant::now());
+        self.last_ran = Some(c.cmd_id.clone());
+        self.last_ran_at = Some(Instant::now());
+        self.focus_settled = false;
         let at = self.now();
         let summary = redact_cmd_for_log(&c.line);
         match outcome {
@@ -1048,6 +1091,12 @@ impl<T: Transport> Client<T> {
             return Err(privacy::SECURE_FIELD.into());
         }
         let via = self.post(&c.cmd_id, &events, target)?;
+        if !matches!(
+            line,
+            Line::Move { .. } | Line::Release { .. } | Line::Scroll { dx: 0, dy: 0, .. }
+        ) {
+            self.record_action();
+        }
         match line {
             Line::Click { x, y, .. } | Line::Double { x, y } => {
                 self.clicked = Some(((x, y), mapping.expect("click requires a frame mapping")));
@@ -1275,10 +1324,12 @@ impl<T: Transport> Client<T> {
             self.secure_focus = true;
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
+            self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
         let via = self.b.ax.act(target, &current, &action)?;
         self.secure_focus = secure;
+        self.record_action();
         Ok(json!({ "via": via, "element": read_back }))
     }
 
@@ -1335,8 +1386,41 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: self.reported_focus.clone(),
         };
         self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// Tell the brain what has keyboard focus in the bound target, read from
+    /// the tree of the frame just captured: `client.state` `ax_focus` with the
+    /// element's role and name, never its value, and `after_cmd`, the last
+    /// command run before the read (the brain ignores a report older than a
+    /// line that may have moved focus). Sent when it changed, and once more
+    /// on the first frame `FOCUS_SETTLE` after the last command: the brain
+    /// does not count a report that arrives sooner after a line that may have
+    /// moved focus, and would never get a later one. Without it the
+    /// gate cannot tell what Space or Return would press, so every typed
+    /// space asked and a headless client refused it (public #3003, #1966).
+    /// A report without `ax_focus` (nothing of the target has focus) clears
+    /// the brain's last one. The pointer is not tracked here: it is sent as
+    /// (0, 0), which the brain does not read (a request's pointer comes with
+    /// the request).
+    fn report_focus(&mut self, tree: &[AxNode], target: TargetBinding) -> Result<(), String> {
+        let focus = privacy::focused_element(tree, target).map(|(role, title)| AxFocus {
+            role,
+            title,
+            context: None,
+            after_cmd: self.last_ran.clone(),
+        });
+        let settled = self.last_ran_at.is_none_or(|t| t.elapsed() >= FOCUS_SETTLE);
+        let resend = !self.focus_settled && settled && focus.is_some();
+        if self.reported_focus == focus && !resend {
+            return Ok(());
+        }
+        self.reported_focus = focus;
+        self.focus_settled = settled;
+        let held = self.b.input.held();
+        self.send_state(held, Point { x: 0.0, y: 0.0 }, None)
     }
 
     /// The CLI prints these once at exit, after releasing input.

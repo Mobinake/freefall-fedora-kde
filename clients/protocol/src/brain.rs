@@ -277,6 +277,10 @@ pub struct AxElements {
     pub truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unchanged: Option<bool>,
+    /// Elements out of view, unnumbered: for the brain's safety gate only
+    /// (`privacy::gate_table`), never a target. Sent with `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offscreen: Option<Vec<AxElement>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -288,6 +292,10 @@ pub struct AxResult {
     pub elements: Vec<AxElement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<[i64; 4]>>,
+    /// Every window that can put something in front of the app (its windows
+    /// on every layer, alerts, system prompts); the replan check reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers: Option<Vec<[i64; 4]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
 }

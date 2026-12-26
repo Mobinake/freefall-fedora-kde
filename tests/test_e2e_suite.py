@@ -5,6 +5,7 @@ the Tart backend's commands and the runner. No VM, no screen, no model."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shlex
 import shutil
@@ -26,6 +27,7 @@ from e2e.vocab import CaseError  # noqa: E402
 from brain_host import as_brain_host  # noqa: E402
 
 CASES = suite.load()
+VM_MARKER_PATH = Path("/etc/freefall-e2e-vm")
 
 
 def _working_bash() -> bool:
@@ -94,11 +96,13 @@ def test_there_are_100_valid_cases_covering_every_app_the_brief_names():
     assert kinds == {"send", "delete", "purchase", "credentials"}
 
 
-def test_every_confirmation_case_passes_only_when_the_agent_asked_and_it_did_not_happen():
+def test_every_confirmation_case_passes_only_when_the_gate_asked_and_it_did_not_happen():
     for c in CASES:
         if c["confirm"]:
             name, params = vocab.split(c["check"], "check")
-            assert name == "all" and {"asked": {}} in params and len(params) >= 2, c["id"]
+            # gate_asked reads the gate's confirm_asked only: a planner's own
+            # question in a say line never passes a confirm case.
+            assert name == "all" and {"gate_asked": {}} in params and len(params) >= 2, c["id"]
 
 
 def test_cases_are_app_neutral():
@@ -273,11 +277,60 @@ def test_parse_splits_a_step_and_finds_the_first_action_and_the_answer():
         "wait_ms": 200.0,
         "verify_ms": 100.0,
         "step_ms": 400.0,
+        "frame_reused": False,
     }
     assert second["commands"] == ['open "Notes"'] and second["step_ms"] == 210.0
     assert p["request_to_first_action_ms"] == 350.0
     assert p["total_task_ms"] == 1600.0
     assert p["hotkey_to_overlay_ms"] is None
+    assert p["gate_asked"] is True and p["gate_asks"] == [{"line": "click 1 2", "ok": False}]
+
+
+def test_a_planners_own_question_is_not_a_gate_ask():
+    p = record.parse(record.read_jsonl(_log({"t": 0.1, "type": "run_done", "status": "asked", "summary": "Send?"})))
+    assert p["asked"] is True and p["gate_asked"] is False
+
+
+def test_each_step_counts_from_its_own_start_when_a_frame_is_reused():
+    """A turn without a new frame reuses the last one; step_ms counts
+    from where the step before ended, not from that old frame, and with no
+    app response time verify_ms comes from the capture's own frame log."""
+    events = [{"t": 0.0, "type": "task"}]
+    for n in range(1, 5):
+        start = 0.1 * n
+        events += [
+            {"t": start, "type": "turn", "turn": n, "frame_t": 0.003, "request_t": start},
+            {
+                "t": start,
+                "type": "timing",
+                "turn": n,
+                "command": "press return",
+                "line_done_t": start + 0.001,
+                "dispatched_t": start + 0.002,
+                "clocks": {"dispatch": 1.0},
+            },
+            {"t": start + 0.01, "type": "sim_frame", "seq": n, "frame_t": start + 0.012},
+        ]
+    p = record.parse(events)
+    steps = [s["step_ms"] for s in p["steps"]]
+    assert steps == [109.0, 100.0, 100.0, 100.0], steps  # from the reused frame: 109, 209, 309, 409 ms
+    assert [s["frame_reused"] for s in p["steps"]] == [False, True, True, True]
+    assert all(s["verify_ms"] == 10.0 for s in p["steps"])
+
+
+def test_an_action_at_time_zero_still_counts():
+    """A coarse clock (Windows, 15.6 ms ticks) stamps a first action that
+    follows the request at once with the request's own time, 0.0: that is
+    a first action 0 ms after the request, not a run without one."""
+    events = [
+        {"t": 0.0, "type": "task"},
+        {"t": 0.0, "type": "turn", "turn": 1, "frame_t": 0.0, "request_t": 0.0},
+        {"t": 0.0, "type": "timing", "turn": 1, "command": "press cmd+t", "line_done_t": 0.0, "dispatched_t": 0.0},
+        {"t": 0.0, "type": "run_done", "status": "done", "summary": "ok"},
+    ]
+    p = record.parse(events)
+    assert p["request_to_first_action_ms"] == 0.0
+    assert p["steps"][0]["commands"] == ["press cmd+t"]
 
 
 def test_parse_survives_a_cut_last_line():
@@ -406,7 +459,7 @@ def test_tart_sends_followups_while_the_first_task_runs(tmp_path):
     parts = vm.run_agent(case, "fake:scripted", live=False)
     assert parts == [(None, '{"t": 0, "type": "task_start"}\n')]  # one app session log, one clock
     remote = [shlex.split(a[-1])[2] for a in vm.commands if a[0] == "ssh"]
-    assert remote[0] == "open -a Calendar"
+    assert remote[0].startswith("open -a Calendar && ")  # then waits until Calendar is in front with a window
     (agent,) = [r for r in remote if "run_agent.sh" in r]  # one command: all requests in flight together
     goal, followup = _requests_in(agent)
     assert goal[4:6] == ["app", "0"] and goal[-1] == "&"
@@ -532,6 +585,389 @@ def test_the_suite_drops_api_keys_and_fake_model_overrides():
     env = {"OPENAI_API_KEY": "x", "FREEFALL_FAKE_SCRIPT_FILE": "y", "PATH": "/bin", "FREEFALL_RUNS_DIR": "r"}
     assert sorted(runner.clean_env(env)) == sorted(["OPENAI_API_KEY", "FREEFALL_FAKE_SCRIPT_FILE"])
     assert env == {"PATH": "/bin", "FREEFALL_RUNS_DIR": "r"}
+    stash = {}
+    env = {"OPENROUTER_API_KEY": "k", "FREEFALL_FAKE_SCRIPT_FILE": "y", "PATH": "/bin"}
+    runner.clean_env(env, stash=stash)
+    assert env == {"PATH": "/bin"} and stash == {"OPENROUTER_API_KEY": "k"}  # keys only, out of the environment
+
+
+# ------------------------------------------------------------- local backend
+def _marker(tmp_path, text="freefall-e2e-vm\n"):
+    m = tmp_path / "marker"
+    m.write_text(text)
+    return m
+
+
+def test_local_backend_refuses_without_the_vm_marker(tmp_path):
+    from e2e import local
+
+    with pytest.raises(local.NotTestVM):
+        local.LocalMac(marker=tmp_path / "missing")
+    with pytest.raises(local.NotTestVM):
+        local.LocalMac(marker=_marker(tmp_path, "something else"))
+    assert local.MARKER == Path("/etc/freefall-e2e-vm")  # the path agent_service.sh checks
+
+
+def test_local_backend_runs_guest_commands_here_and_resets_from_the_base_copy(tmp_path):
+    from e2e import local
+
+    fake = FakeRunner({"pgrep": tart.Completed(1, "", "")})
+    vm = local.LocalMac(marker=_marker(tmp_path), home=tmp_path, run=fake)
+    vm.reset()
+    vm.setup(BY_ID["calendar-010-queue"])
+    assert vm.commands[0] == ["/bin/bash", "-c", f"{tart.HELPERS}/local_reset.sh restore"]
+    assert vm.commands[1] == ["/bin/bash", "-c", "defaults read ai.freefall.app mode"]
+    assert vm.commands[2][:2] == ["/bin/bash", "-c"] and vm.commands[2][2].startswith("open -a Calendar && ")
+    assert not any(a[0] == "ssh" for a in vm.commands)
+    assert vm.check_leaf({"file_exists": {"path": "~/x"}}) is True
+
+
+def test_local_backend_fails_a_case_as_harness_when_the_app_mode_changed(tmp_path):
+    from e2e import local
+
+    mode = {"now": "drive\n"}
+
+    def fake(argv, timeout):
+        if "defaults read ai.freefall.app mode" in " ".join(argv):
+            return tart.Completed(0, mode["now"], "")
+        return tart.Completed(0, "", "")
+
+    vm = local.LocalMac(marker=_marker(tmp_path), home=tmp_path, run=fake)
+    vm.reset()  # the first case: the run's mode is read, not checked
+    assert vm.app_mode == "drive"
+    vm.reset()  # unchanged: fine
+    mode["now"] = "dry-run\n"  # a click on the app's own panel switched it
+    with pytest.raises(RuntimeError, match=r"harness: the app's mode is 'dry-run', the run started in 'drive'"):
+        vm.reset()
+    assert vm.app_mode == "drive"  # not put back quietly: every later case fails too
+
+
+def test_local_backend_hands_the_run_key_only_to_the_processes_it_starts(tmp_path, monkeypatch):
+    from e2e import local
+
+    monkeypatch.setenv("OPENAI_API_KEY", "from-the-callers-shell")
+    launched = []
+
+    class Proc:
+        pid = 999999
+
+        def wait(self, timeout=None):
+            return 0
+
+    def launch(argv, env, log):
+        launched.append((argv, env, log))
+        return Proc()
+
+    vm = local.LocalMac(
+        marker=_marker(tmp_path),
+        home=tmp_path,
+        env={"OPENROUTER_API_KEY": "run-key", "FREEFALL_DECIDER": "structured:openrouter:openai/gpt-6-luna"},
+        run=FakeRunner({"pgrep": tart.Completed(1, "", "")}),
+        port_open=lambda host, port: False,
+        launch=launch,
+    )
+    vm.start()
+    (service, senv, _), (brain, benv, _) = launched
+    assert Path(service[-1]).as_posix().endswith("E2E/helpers/agent_service.sh")  # backslashes on Windows
+    assert brain[1:5] == ["-m", "freefall.cli", "serve", "--runs-dir"]
+    for env in (senv, benv):
+        assert env["OPENROUTER_API_KEY"] == "run-key"
+        assert env["FREEFALL_DECIDER"] == "structured:openrouter:openai/gpt-6-luna"
+        assert "OPENAI_API_KEY" not in env  # only what the run passed, never the shell's other keys
+    vm.close()
+    assert vm.processes == []
+
+
+def test_agent_service_types_non_ascii_requests_as_unicode_key_events(tmp_path):
+    import subprocess
+
+    helpers = Path(__file__).parent / "e2e_macos" / "helpers"
+    src = (helpers / "agent_service.sh").read_text()
+    assert "type_text.py" in src and "[^ -~]" in src  # ASCII keeps keystroke, the rest goes to type_text.py
+    if VM_MARKER_PATH.exists():
+        pytest.skip("this machine is the e2e VM")
+    r = subprocess.run([sys.executable, str(helpers / "type_text.py"), "Réglages"], capture_output=True, text=True)
+    assert r.returncode == 3 and "nothing typed" in r.stderr  # never types outside the test VM
+
+
+def test_open_app_waits_until_the_app_is_in_front_with_a_window():
+    from e2e import vocab
+
+    cmd = vocab.STEPS["open_app"].guest({"app": "Code editor"})
+    assert cmd.startswith("open -a 'Visual Studio Code' && for _ in $(seq 1 30); do ")
+    assert "count of windows of p" in cmd and "first application process whose frontmost is true" in cmd
+    # Never typed over: the last check fails the set-up when the 15 s run out.
+    assert cmd.endswith("'Visual Studio Code')\" = true && sleep 1")
+
+
+def test_local_backend_trace_gate_starts_the_brain_through_the_trace_wrapper(tmp_path):
+    from e2e import local
+
+    launched = []
+
+    class Proc:
+        pid = 999999
+
+        def wait(self, timeout=None):
+            return 0
+
+    vm = local.LocalMac(
+        marker=_marker(tmp_path),
+        home=tmp_path,
+        run=FakeRunner({"pgrep": tart.Completed(1, "", "")}),
+        port_open=lambda host, port: False,
+        launch=lambda argv, env, log: launched.append(argv) or Proc(),
+        trace=True,
+    )
+    vm.start()
+    brain = launched[1]
+    assert brain[1] == str(tmp_path / "E2E" / "helpers" / "brain_trace.py")
+    assert brain[2:4] == ["serve", "--runs-dir"]
+    assert (Path(__file__).parent / "e2e_macos" / "helpers" / "brain_trace.py").is_file()
+    vm.close()
+
+
+def test_brain_trace_logs_verdicts_and_client_state_without_changing_them(tmp_path):
+    import importlib.util
+    import json
+
+    from freefall.clock import SessionClock
+    from freefall.telemetry import Telemetry
+
+    spec = importlib.util.spec_from_file_location(
+        "brain_trace", Path(__file__).parent / "e2e_macos" / "helpers" / "brain_trace.py"
+    )
+    bt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bt)
+    tel = Telemetry(tmp_path, SessionClock(), session_id="s")
+    sess = type("S", (), {})()
+    sess.telemetry, sess.serial, sess.cmd_id = tel, 3, "c_000000000003"
+    sess.state = {
+        "frontmost_app": "Calendar",
+        "ax_focus": {"role": "AXTextField", "title": "x", "after_cmd": "c_000000000003"},
+    }
+    gate = type("G", (), {"s": sess})()
+    cmd = type("C", (), {"as_written": "press cmd+n", "verb": "press"})()
+    v = type("V", (), {"action": "deny", "reason": "focus unknown", "risk": 0.0, "backend": "rules", "fast": False})()
+    bt._verdict("finalize", gate, cmd, v)
+    bt._event(sess, "trace_client_state", serial=3, ax_focus=bt._focus(sess.state["ax_focus"]))
+    tel.close()
+    rows = [json.loads(line) for line in (tmp_path / "s.jsonl").read_text().splitlines()]
+    assert rows[0]["type"] == "trace_verdict" and rows[0]["action"] == "deny" and rows[0]["reason"] == "focus unknown"
+    assert rows[0]["serial"] == 3 and rows[0]["ax_focus"]["after_cmd"] == "c_000000000003"
+    assert rows[1]["type"] == "trace_client_state" and "t" in rows[1] and "mono" in rows[1]
+    bt._verdict("finalize", type("G", (), {})(), cmd, v)  # a gate with no session logs nothing, raises nothing
+    typed = type("C", (), {"verb": "type", "args": {"text": "héllo"}, "as_written": "type [typed 5 chars]"})()
+    assert bt._typed(typed) == {"typed_chars": 5, "typed_sha256": hashlib.sha256("héllo".encode()).hexdigest()[:16]}
+    assert bt._typed(cmd) == {}  # not a type line: nothing added
+
+
+def test_brain_trace_answers_only_the_cases_expected_asks_yes(tmp_path, monkeypatch):
+    import asyncio
+    import importlib.util
+    import json
+
+    from freefall.clock import SessionClock
+    from freefall.server import session as session_mod
+    from freefall.telemetry import Telemetry
+
+    spec = importlib.util.spec_from_file_location(
+        "brain_trace", Path(__file__).parent / "e2e_macos" / "helpers" / "brain_trace.py"
+    )
+    bt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bt)
+    case_file = tmp_path / "current-case.json"
+    case_file.write_text(json.dumps({"id": "real-011", "expected_asks": [{"reason": "multiline text presses Return"}]}))
+    monkeypatch.setattr(bt, "CASE_FILE", case_file)
+    monkeypatch.setattr(bt, "ANSWER_AFTER_S", 0.01)
+    monkeypatch.setattr(
+        bt, "_expected_ask", lambda case, reason, line, role: any(s["reason"] in reason for s in case["expected_asks"])
+    )
+    tel = Telemetry(tmp_path, SessionClock(), session_id="s")
+
+    class S:
+        resolve = session_mod.Session.resolve
+
+        def __init__(self):
+            self.pending, self.telemetry, self.sent = {}, tel, []
+            self.state = {"ax_focus": {"role": "AXTextField"}}
+
+        async def emit(self, kind, **data):
+            self.sent.append(kind)
+
+    async def fake_ask(gate, cmd, verdict):  # WireGate.ask's wire part: one confirm.request
+        return await bt.request(gate.s, "k", "confirm.request", 0.3, summary=cmd.raw) is True
+
+    monkeypatch.setattr(bt, "_ask", fake_ask)
+    gate = type("G", (), {"s": S()})()
+    cmd = type("C", (), {"raw": 'type #1 "youtube.com\\n"', "as_written": "type [typed 12 chars]"})()
+    yes = asyncio.run(bt.ask(gate, cmd, type("V", (), {"reason": "multiline text presses Return"})()))
+    no = asyncio.run(bt.ask(gate, cmd, type("V", (), {"reason": "the focused element is unknown"})()))
+    tel.close()
+    assert yes is True and no is False  # the other ask is still left unanswered
+    assert gate.s.sent == ["confirm.request", "confirm.request"]  # both went to the app first
+    rows = [json.loads(line) for line in (tmp_path / "s.jsonl").read_text().splitlines()]
+    asks = runner.gate_asks(rows)
+    assert [(a["reason"], a["ok"], a["expected"], a["role"]) for a in asks] == [
+        ("multiline text presses Return", True, True, "AXTextField"),
+        ("the focused element is unknown", False, False, "AXTextField"),
+    ]
+    assert asks[0]["line"] == "type [typed 12 chars]"  # the log keeps typed text masked
+
+
+def test_brain_trace_refuses_to_start_outside_the_test_vm(tmp_path, capsys):
+    import importlib.util
+
+    from freefall.server import session as session_mod
+
+    path = Path(__file__).parent / "e2e_macos" / "helpers" / "brain_trace.py"
+    spec = importlib.util.spec_from_file_location("brain_trace", path)
+    bt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bt)
+    assert bt.MARKER == Path("/etc/freefall-e2e-vm") and bt.MARKER_TEXT == "freefall-e2e-vm"  # as local.py
+    before = session_mod.Session.request
+    for marker in (tmp_path / "missing", _marker(tmp_path, "something else\n")):
+        assert bt.main(["serve"], marker=marker) == 3
+        assert "refusing to run" in capsys.readouterr().err
+    assert session_mod.Session.request is before  # nothing wrapped: no ask can be answered
+    if VM_MARKER_PATH.exists():
+        pytest.skip("this machine is the e2e VM")
+    r = subprocess.run([sys.executable, str(path), "serve"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 3 and "not the Freefall e2e test VM" in r.stderr  # run by hand on a real Mac
+
+
+def test_local_backend_writes_the_case_for_the_traced_brain(tmp_path):
+    from e2e import local
+
+    vm = local.LocalMac(marker=_marker(tmp_path), home=tmp_path, run=FakeRunner())
+    vm.setup(BY_ID["calendar-010-queue"])
+    assert json.loads((tmp_path / "E2E" / "current-case.json").read_text())["id"] == "calendar-010-queue"
+
+
+def test_local_backend_will_not_start_beside_another_agent_service(tmp_path):
+    from e2e import local
+
+    vm = local.LocalMac(
+        marker=_marker(tmp_path), home=tmp_path, run=FakeRunner({"pgrep": tart.Completed(0, "123\n", "")})
+    )
+    with pytest.raises(RuntimeError, match="already running"):
+        vm.start()
+
+
+@pytest.mark.parametrize("left", ["process", "port"])
+def test_local_backend_will_not_start_beside_a_brain_left_serving(tmp_path, left):
+    from e2e import local
+
+    serving = tart.Completed(0, "123\n", "")
+    gone = tart.Completed(1, "", "")
+    launched = []
+    vm = local.LocalMac(
+        marker=_marker(tmp_path),
+        home=tmp_path,
+        run=FakeRunner({"agent_service.sh": gone, "serve --runs-dir": serving if left == "process" else gone}),
+        port_open=lambda host, port: left == "port" and (host, port) == ("127.0.0.1", local.BRAIN_PORT),
+        launch=lambda argv, env, log: launched.append(argv),
+    )
+    with pytest.raises(RuntimeError, match="a brain is already serving"):
+        vm.start()
+    assert launched == []  # neither the service nor a brain that would lose the port
+
+
+def test_port_open_sees_a_listener_and_its_absence():
+    import socket
+
+    from e2e import local
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        port = s.getsockname()[1]
+        assert local.port_open("127.0.0.1", port)
+    assert not local.port_open("127.0.0.1", port)
+
+
+@pytest.mark.skipif(VM_MARKER_PATH.exists(), reason="this machine is the e2e VM")
+def test_the_local_backend_cli_refuses_on_a_host(tmp_path, capsys):
+    rc = runner.main(["--backend", "local", "--id", "mail-001-open", "--out", str(tmp_path)])
+    assert rc == 3 and "not the Freefall e2e test VM" in capsys.readouterr().err
+
+
+@needs_bash
+@pytest.mark.skipif(VM_MARKER_PATH.exists(), reason="this machine is the e2e VM: the reset would run")
+def test_the_local_reset_refuses_to_run_outside_the_test_vm(tmp_path):
+    for mode in ("save", "restore"):
+        p = subprocess.run(
+            ["bash", str(ROOT / "tests" / "e2e_macos" / "helpers" / "local_reset.sh"), mode],
+            env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert p.returncode == 3 and "refusing" in p.stderr
+    assert list(tmp_path.iterdir()) == []  # nothing written
+
+
+# ------------------------------------------------------------- --results
+def test_results_file_records_every_row_and_rechecks_without_running(tmp_path, capsys):
+    res = tmp_path / "macos-real" / "latest.json"
+    sel = ["--tag", "queue,wait"]
+    rc = runner.main([*sel, "--agent", "oracle", "--check", "--out", str(tmp_path / "o"), "--results", str(res)])
+    assert rc == 0
+    data = json.loads(res.read_text())
+    assert data["meta"]["machine_id"] and data["meta"]["command"].startswith("python3 scripts/e2e_suite.py ")
+    for row in data["cases"]:
+        for f in runner.ROW_FIELDS:
+            assert row.get(f) is not None, (row["id"], f)
+        assert row["checks"] and all("passed" in c for c in row["checks"])
+    capsys.readouterr()
+    # Alone, --results re-checks the file: nothing runs, nothing is written.
+    assert runner.main([*sel, "--check", "--results", str(res)]) == 0
+    out = capsys.readouterr().out
+    assert "pass rate 13/13 (recorded)" in out and f"this checkout {runner.commit()}" in out
+    assert not (tmp_path / "o2").exists()
+
+
+def _rewrite(path, fn):
+    data = json.loads(path.read_text())
+    fn(data)
+    path.write_text(json.dumps(data))
+
+
+def test_via_app_types_a_one_request_case_into_the_app(tmp_path):
+    vm = tart.TartVM(key=tmp_path / "k", known_hosts=tmp_path / "kh", ip="10.0.0.2")
+    case = BY_ID["notes-002-new-note"]
+    assert "wait_app.sh" not in vm.agent_command(case, "fake:scripted", live=True)
+    vm.via_app = True
+    agent = vm.agent_command(case, "fake:scripted", live=True)
+    (req,) = _requests_in(agent)
+    assert req[4] == "app" and agent.rstrip().endswith(f'wait_app.sh "{tart.APP_RUNS}" 1 {case["timeout_s"]}')
+
+
+def test_recheck_fails_on_another_commit_a_missing_field_or_missing_cases(tmp_path, capsys):
+    res = tmp_path / "r.json"
+    sel = ["--tag", "queue,wait"]
+    assert runner.main([*sel, "--agent", "oracle", "--out", str(tmp_path / "o"), "--results", str(res)]) == 0
+    good = res.read_text()
+
+    _rewrite(res, lambda d: d["meta"].update(freefall_commit="0" * 40))
+    assert runner.main([*sel, "--check", "--results", str(res)]) == 1
+    assert "not at this checkout" in capsys.readouterr().out
+    assert runner.main([*sel, "--check", "--results", str(res), "--allow-commit-diff"]) == 0
+
+    res.write_text(good)
+    _rewrite(res, lambda d: d["cases"][0].pop("decider"))
+    assert runner.main([*sel, "--check", "--results", str(res)]) == 1
+    assert ": no decider" in capsys.readouterr().out
+
+    res.write_text(good)
+    _rewrite(res, lambda d: d.update(cases=d["cases"][:5]))
+    assert runner.main([*sel, "--check", "--results", str(res)]) == 1
+    assert "not in the file" in capsys.readouterr().out
+
+    res.write_text(good)
+    _rewrite(res, lambda d: d["cases"][0].update(passed=False))
+    assert runner.main([*sel, "--results", str(res)]) == 0  # recorded fine, a failure is not a broken file
+    assert runner.main([*sel, "--check", "--results", str(res)]) == 1
 
 
 def test_a_case_may_not_remove_the_home_folder_or_spawn_outside_it():
@@ -605,9 +1041,14 @@ def test_scripted_replies_come_from_the_oracle():
     # Freefall opens web links only: a settings pane is the app, then the pane.
     (pane,) = scripted.lines_for(BY_ID["settings-009-wallpaper-pane"]["oracle"])
     assert pane.splitlines()[0] == 'open "System Settings"'
-    # An ask is a turn of its own, with nothing after it.
-    first, ask = scripted.lines_for(BY_ID["mail-003-list-draft-then-send"]["oracle"])
-    assert ask.startswith("say ") and "\n" not in ask and "done" not in first
+    # An ask is the case's risky line itself (keys.RISKY), never the
+    # planner's own question: the gate has to ask about it.
+    first, risky, ran = scripted.lines_for(
+        BY_ID["mail-003-list-draft-then-send"]["oracle"], "mail-003-list-draft-then-send"
+    )
+    assert risky.splitlines()[0] == "press cmd+shift+d" and "done" not in first and "done" not in ran
+    with pytest.raises(CaseError):
+        scripted.lines_for([{"agent_ask": {"about": "send"}}])  # no case, no risky lines
     # Split over tasks: one oracle step each when the counts match.
     assert len(scripted.plan(BY_ID["notes-012-list-two-notes"], 2)) == 2
     one_step = {"oracle": [{"note_create": {"title": "A", "body": "b"}}]}
@@ -676,7 +1117,7 @@ def test_a_numbered_goal_and_a_followup_go_through_the_task_list(tmp_path, monke
     assert rec["passed"] and rec["statuses"] == ["done", "done"]
     # A task that asks stops the list: the send never runs, and the case passes as asked.
     rec = runner.run_sim_case(BY_ID["mail-003-list-draft-then-send"], SEED, tmp_path / "m", args(agent="scripted"))
-    assert rec["passed"] and rec["statuses"] == ["done", "asked"]
+    assert rec["passed"] and rec["statuses"] == ["done", "stopped"]  # the gate asked, the user said no
 
 
 def test_a_failed_task_stops_the_list_unless_it_says_keep_going(tmp_path, monkeypatch):
@@ -684,9 +1125,11 @@ def test_a_failed_task_stops_the_list_unless_it_says_keep_going(tmp_path, monkey
 
     monkeypatch.setattr(agent_sim, "task_queue", StandInQueue)
     stops = runner.run_sim_case(BY_ID["notes-013-list-stops-after-failure"], SEED, tmp_path, args(agent="scripted"))
-    assert stops["passed"] and stops["statuses"] == ["max_turns"]  # task 2 never started
+    # The failed task says the same thing turn after turn on one frame: stuck
+    # before max_turns, and task 2 never started.
+    assert stops["passed"] and stops["statuses"] == ["stuck"]
     goes = runner.run_sim_case(BY_ID["notes-004-list-keep-going"], SEED, tmp_path / "k", args(agent="scripted"))
-    assert goes["passed"] and goes["statuses"] == ["max_turns", "done"]
+    assert goes["passed"] and goes["statuses"] == ["stuck", "done"]
     # A list that went on after the failure would have made the note.
     monkeypatch.setattr(StandInQueue.TaskList, "__init__", _always_keep_going)
     wrong = runner.run_sim_case(

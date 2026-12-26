@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
+from loopback_http import LoopbackHTTPServer
 
 from freefall.commands import Command, parse_line
 from freefall.decide.base import MalformedDecision, Question
@@ -44,7 +45,7 @@ class _Reply(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def server():
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Reply)
+    srv = LoopbackHTTPServer(("127.0.0.1", 0), _Reply)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv
     srv.shutdown()

@@ -61,7 +61,7 @@ Pick the view you need instead of scrolling through one long page:
 
 ## What's New Compared to Original Freefall
 
-This fork tracks upstream `walidboulanouar/freefall` (synced through commit `a85dec9` on top of `v0.3.1`) while focusing exclusively on Linux usability, privacy, and stability.
+This fork tracks upstream `walidboulanouar/freefall` (synced through commit `855d3ee` on top of `v0.3.1`) while focusing exclusively on Linux usability, privacy, and stability.
 
 | Area | Original Freefall (`walidboulanouar/freefall`) | This Linux Fork (`Mobinake/freefall-fedora-kde`) |
 |---|---|---|

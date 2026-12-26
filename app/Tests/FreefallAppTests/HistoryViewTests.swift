@@ -22,3 +22,17 @@ import Testing
     #expect(HistoryView.detailTask(from: tasks, matching: "\t \n", selection: unrelated.id)?.id == unrelated.id)
     #expect(HistoryView.filter(tasks, matching: "draft  notes").isEmpty)
 }
+
+@Test func historyDistinguishesQueuedAndStoppedTasks() {
+    var task = TaskRecord(id: "1", title: "Draft", state: "queued", started: .distantPast, mode: "dryRun")
+    #expect(task.historyStatus.glyph == .todo)
+    #expect(task.historyStatus.label == "Queued")
+
+    task.state = "stopped"
+    #expect(task.historyStatus.glyph == .failed)
+    #expect(task.historyStatus.label == "Stopped")
+
+    task.state = "done"
+    #expect(task.historyStatus.glyph == .done)
+    #expect(task.historyStatus.label == "Completed")
+}

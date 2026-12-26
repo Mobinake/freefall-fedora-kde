@@ -14,7 +14,12 @@ enum Connect {
         var cfg = SessionConfig()
         if let b = args.options["brain"] {
             let s = b.contains("/v1/") ? b : b.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/session"
-            guard let u = URL(string: s) else { fail("bad --brain URL") }
+            // Typing a LAN address in --brain is the user's own choice; plain
+            // ws:// to anything else outside this Mac is refused.
+            let host = URLComponents(string: s)?.host
+            let check = BrainLaunch.checkSessionURL(s, allowedLANHost: host)
+            guard case .ok(let u) = check else { fail(BrainLaunch.refusal(check) ?? "bad --brain URL") }
+            if let note = BrainLaunch.remoteNote(u) { print(note) }
             cfg.brainURL = u
         }
         cfg.mode = args.mode(default: .background)
@@ -39,6 +44,9 @@ enum Connect {
         }
         cfg.speakLive = args.flags.contains("speak")
         cfg.sendsMicrophone = false  // this client never opens the microphone (public #1182)
+        if !Freefall.voiceOutput && (args.flags.contains("speak") || !["off", nil].contains(args.options["tts"])) {
+            print("note: spoken replies are not in this version; --speak and --tts are ignored")
+        }
         // --tts system|openai|off: speak `say` lines (off by default here).
         switch args.options["tts"] {
         case nil, "off": break

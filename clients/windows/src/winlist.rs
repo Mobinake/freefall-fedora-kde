@@ -391,20 +391,25 @@ pub fn background_key_target(
     Ok(KeyTarget::TopFallback(fallback))
 }
 
+/// The file name of `path` without its final `.exe`: only `.exe` or `.EXE`
+/// (the 0.2.0 rule), or with `any_case` also `.Exe`, `.eXe` and the rest.
+fn exe_stem(path: &str, any_case: bool) -> &str {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    match file.rsplit_once('.') {
+        Some((stem, ext)) if ext == "exe" || ext == "EXE" || (any_case && ext.eq_ignore_ascii_case("exe")) => stem,
+        _ => file,
+    }
+}
+
 /// `--private NAME`: the executable's file stem, case-insensitive
-/// (`notepad`, `Notepad.exe` and a full path all match notepad.exe).
+/// (`notepad`, `Notepad.exe`, `NOTEPAD.Exe` and a full path all match
+/// notepad.exe). Every pair the 0.2.0 rule matched still matches, so a
+/// mixed-case suffix only adds apps, never loses one.
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
-    let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
-    let stem = file
-        .strip_suffix(".exe")
-        .or_else(|| file.strip_suffix(".EXE"))
-        .unwrap_or(file);
-    let want = name.rsplit(['\\', '/']).next().unwrap_or(name);
-    let want = want
-        .strip_suffix(".exe")
-        .or_else(|| want.strip_suffix(".EXE"))
-        .unwrap_or(want);
-    !want.is_empty() && stem.eq_ignore_ascii_case(want)
+    [false, true].into_iter().any(|any_case| {
+        let want = exe_stem(name, any_case);
+        !want.is_empty() && exe_stem(image_path, any_case).eq_ignore_ascii_case(want)
+    })
 }
 
 /// Pick the app instance for `--private NAME`: the process of the topmost
@@ -1050,6 +1055,79 @@ mod tests {
         assert_eq!(first_window(&[0, 0, 0], 1), 1, "the topmost window last");
     }
 
+    /// The 0.2.0 matcher, kept to check the new one against.
+    fn exe_matches_0_2_0(image_path: &str, name: &str) -> bool {
+        let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+        let stem = file
+            .strip_suffix(".exe")
+            .or_else(|| file.strip_suffix(".EXE"))
+            .unwrap_or(file);
+        let want = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        let want = want
+            .strip_suffix(".exe")
+            .or_else(|| want.strip_suffix(".EXE"))
+            .unwrap_or(want);
+        !want.is_empty() && stem.eq_ignore_ascii_case(want)
+    }
+
+    #[test]
+    fn private_only_adds_apps_never_loses_one() {
+        // Every executable name and every --private name built from these
+        // stems and suffixes, bare and as a full path: whatever 0.2.0 matched
+        // still matches.
+        let stems = ["notepad", "Notepad", "a.EXe", "a.exe", "a.Exe", "a", "", ".", "x.y"];
+        let suffixes = [
+            "", ".exe", ".EXE", ".Exe", ".eXe", ".exE", ".exe.exe", ".EXe.exe", ".exe.bak",
+        ];
+        let names: Vec<String> = stems
+            .iter()
+            .flat_map(|s| suffixes.iter().map(move |x| format!("{s}{x}")))
+            .flat_map(|n| [n.clone(), format!(r"C:\Program Files\App\{n}"), format!("C:/apps/{n}")])
+            .collect();
+        let mut added = 0;
+        for image in &names {
+            for name in &names {
+                let (old, new) = (exe_matches_0_2_0(image, name), exe_matches(image, name));
+                assert!(
+                    !old || new,
+                    "{image:?} with --private {name:?} matched in 0.2.0 and no longer does"
+                );
+                added += usize::from(new && !old);
+            }
+        }
+        assert!(added > 0, "the mixed-case suffixes add matches");
+        // The pair a stem-only rule drops: an executable whose name ends in
+        // a mixed-case `.EXe`, asked for with `.exe` added.
+        assert!(exe_matches(r"C:\x\a.EXe", "a.EXe.exe"));
+    }
+
+    #[test]
+    fn private_matches_a_full_path_and_a_bare_exe_name_in_any_case() {
+        let image = r"C:\Windows\System32\NOTEPAD.Exe";
+        for name in [
+            "notepad",
+            "Notepad.exe",
+            "notepad.EXE",
+            "NotePad.eXe",
+            r"C:\Windows\System32\notepad.exe",
+            "c:/windows/system32/Notepad.ExE",
+        ] {
+            assert!(exe_matches(image, name), "{name:?}");
+        }
+        assert!(!exe_matches(image, "notepad.com"));
+        assert!(!exe_matches(image, r"C:\Windows\notepad++.exe"));
+    }
+
+    #[test]
+    fn private_matches_a_mixed_case_exe_suffix_on_either_side() {
+        assert!(exe_matches("notepad.exe", "C:/Windows/Notepad.Exe"));
+        assert!(exe_matches(r"C:\Apps\笔记.Pro.eXe", "笔记.pro"));
+        assert!(!exe_matches("editor.exe.bak", "editor"));
+        assert!(!exe_matches("editor.exe.exe", "editor"));
+        // 0.2.0 matched an executable named `.ExE` by that name; it still does.
+        assert!(exe_matches(".ExE", ".ExE"));
+    }
+
     #[test]
     fn finds_the_target_by_executable_name() {
         assert!(exe_matches(r"C:\Windows\System32\notepad.exe", "Notepad"));
@@ -1072,6 +1150,7 @@ mod tests {
             })
         };
         assert_eq!(find_target(&list, "notepad", &image).unwrap(), a);
+        assert_eq!(find_target(&list, "Notepad.ExE", &image).unwrap(), a);
         assert!(
             find_target(&list, "word", &image)
                 .unwrap_err()

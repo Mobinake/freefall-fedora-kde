@@ -2,6 +2,7 @@
 that app, stay capped, can be turned off, and never weaken safety."""
 
 import asyncio
+import codecs
 import json
 import sys
 
@@ -110,6 +111,45 @@ def test_a_hand_edited_file_is_trimmed_to_the_caps(store):
     assert notes["App 0"] == ["a", "d", "e", "f", "g"]
 
 
+def test_notes_saved_by_windows_powershell(store):
+    store.path.parent.mkdir(parents=True)
+    apps = {"Mail": ["Répondre en français"], "Chat": ["Reply in the thread"]}
+    data = json.dumps({"version": 1, "apps": apps}, ensure_ascii=False).encode("utf-8")
+    store.path.write_bytes(codecs.BOM_UTF8 + data + b"\r\n")
+
+    assert store.for_app("Mail.exe") == ("Mail", apps["Mail"])
+    assert store.for_app("Calendar") is None
+    store.add("mail", MAIL_NOTE)
+    saved = json.loads(store.path.read_text(encoding="utf-8"))
+    assert saved["apps"] == {"Mail": [*apps["Mail"], MAIL_NOTE], "Chat": apps["Chat"]}
+
+
+def test_settings_json_reads_notes_saved_by_windows_powershell(cli, store):
+    # The Settings screen runs `notes --json`: ASCII out (#110) and a
+    # rewrite without the BOM, through the same locked write.
+    store.path.parent.mkdir(parents=True)
+    apps = {"Mail": ["R\u00e9pondre en fran\u00e7ais"]}
+    data = json.dumps({"version": 1, "apps": apps}, ensure_ascii=False).encode("utf-8")
+    store.path.write_bytes(codecs.BOM_UTF8 + data + b"\r\n")
+
+    code, out, _ = cli("--json", "list")
+    assert code == 0 and out.isascii() and json.loads(out)["apps"] == apps
+    code, out, _ = cli("--json", "add", "--", "mail", MAIL_NOTE)
+    assert code == 0 and out.isascii() and json.loads(out)["apps"] == {"Mail": [*apps["Mail"], MAIL_NOTE]}
+    assert not store.path.read_bytes().startswith(codecs.BOM_UTF8)
+
+
+@pytest.mark.parametrize("body", [b"{not json", b'{"apps":{"Mail":["\xff"]}}', codecs.BOM_UTF8 + b'{"apps":{}}'])
+def test_invalid_notes_after_a_utf8_bom_are_never_overwritten(store, body):
+    store.path.parent.mkdir(parents=True)
+    original = codecs.BOM_UTF8 + body
+    store.path.write_bytes(original)
+    assert store.for_app("Mail") is None
+    with pytest.raises(AppNotesError, match="cannot read"):
+        store.add("Mail", MAIL_NOTE)
+    assert store.path.read_bytes() == original
+
+
 def test_a_broken_file_means_no_notes_and_is_never_overwritten(store):
     store.path.parent.mkdir(parents=True)
     store.path.write_text("{not json", encoding="utf-8")
@@ -214,6 +254,45 @@ def test_session_uses_the_target_app_before_the_reported_front_app(tmp_path):
         assert b.notes_app() == "Mail"
         s.target_app = "FixtureApp"  # Private mode: input goes only to the target
         assert b.notes_app() == "FixtureApp"
+    finally:
+        s.tasks.close()
+
+
+@pytest.mark.parametrize(
+    "platform, target, expected",
+    [
+        ("windows", r"C:\Windows\System32\NOTEPAD.EXE", "short note"),
+        ("windows", "C:/Program Files/Tools/notepad.exe", "short note"),
+        ("windows", r"C:\Custom\notepad.exe", "specific note"),
+        ("windows", r"C:\Windows\notepad++.exe", None),
+        ("windows", r"C:\Windows\Notepad", None),
+        ("macos", "C:/Windows/notepad.exe", None),
+        ("linux", r"C:\Windows\notepad.exe", None),
+    ],
+)
+def test_private_notes_use_the_windows_executable_name_only_as_a_fallback(
+    tmp_path, store, monkeypatch, platform, target, expected
+):
+    from brain_host import as_brain_host
+
+    from freefall.providers.fake import FakeProvider
+
+    as_brain_host(monkeypatch, platform)
+    store.add("Notepad", "short note")
+    store.add(r"C:\Custom\Notepad.exe", "specific note")
+    store.add("Paint", "unrelated note")
+    s = session(tmp_path)
+    try:
+        asyncio.run(s.create({"platform": platform, "target_app": target}))
+        s.state["frontmost_app"] = "Paint"
+        s.ring.push(Frame(b"\xff\xd8jpeg", 1280, 800, s.clock.now()))
+        provider = FakeProvider(script='done "ok"\n')
+        brain = s.brain(planning=True, model=provider)
+        assert asyncio.run(brain.run("check")).status == "done"
+        context = provider.calls[0]["messages"][1].content
+        seen = [note for note in ("short note", "specific note", "unrelated note") if note in context]
+        assert seen == ([expected] if expected else [])
+        assert s.target_app == target
     finally:
         s.tasks.close()
 

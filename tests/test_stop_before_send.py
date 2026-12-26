@@ -157,7 +157,7 @@ def test_the_recheck_gets_the_same_plan_keywords():
     first, again = gate.calls
     assert again.pop("allow_fast") is False
     assert len(planned) == 1 and first == again == planned[0]
-    assert set(first) == {"targets", "held", "app", "screen", "blind"}
+    assert set(first) == {"targets", "held", "app", "screen", "blind", "focus", "request"}
 
 
 # ------------------------------------------------ the normal path

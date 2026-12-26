@@ -86,7 +86,7 @@ clean:
 # .venv for tests only.
 CLIENTS := clients/Cargo.toml
 
-.PHONY: venv test-all test-brain test-protocol test-gate-parity test-lines-parity test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux
+.PHONY: venv test-all test-brain test-protocol test-gate-parity test-lines-parity test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux smoke-linux
 
 # The Windows backends type-check from any OS: `rustup target add
 # x86_64-pc-windows-msvc` for the pinned toolchain first (no linker needed).
@@ -160,6 +160,23 @@ e2e-linux: venv
 # Linux x86_64 only: builds .scratch/appimage/Freefall-x86_64.AppImage. Never publishes.
 appimage-linux:
 	clients/linux/packaging/build-appimage.sh
+
+# Gate 6: the AppImage on fresh ubuntu:22.04 and ubuntu:24.04 containers,
+# its brain with the fake model and its client with fake capture, ok=true
+# (clients/linux/scripts/smoke-appimage.sh). Linux with Docker: a throwaway
+# Linux machine, never this Mac. DOCKER="sudo docker" where needed.
+APPIMAGE ?= .scratch/appimage/Freefall-x86_64.AppImage
+DOCKER ?= docker
+# By digest: the tags move with every Ubuntu update.
+SMOKE_IMAGES := ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+smoke-linux:
+	@test -f "$(APPIMAGE)" || { echo "no $(APPIMAGE): make appimage-linux first, or pass APPIMAGE=<path>"; exit 2; }
+	@for img in $(SMOKE_IMAGES); do \
+		echo "== $$img"; \
+		$(DOCKER) run --rm -v "$(abspath $(APPIMAGE))":/ff/Freefall.AppImage:ro \
+			-v "$(abspath clients/linux/scripts/smoke-appimage.sh)":/ff/smoke.sh:ro \
+			$$img sh /ff/smoke.sh /ff/Freefall.AppImage || exit 1; \
+	done
 
 test-macos:
 	app/scripts/test.sh
@@ -237,6 +254,9 @@ ci-python: venv
 	$(PY) -m coverage run -m pytest $(PYTEST_ARGS)
 	@echo "line coverage (%), floor $(COV_FAIL_UNDER):"
 	$(PY) -m coverage report --format=total --fail-under=$(COV_FAIL_UNDER)
+	# Confirm recall: every risky line asks, over-asks no higher than main's
+	# (tests/e2e_macos/README.md, "Confirm recall").
+	$(PY) scripts/confirm_recall.py --check --out .scratch/recall/ci.json
 
 # Clippy with warnings as errors (also for the Windows backends from macOS and
 # Linux), then every client test, end to end against the real brain.

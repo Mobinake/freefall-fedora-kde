@@ -81,6 +81,17 @@ struct CompanionRecoveryTests {
         s.events.disconnected("Drive requires Input Monitoring")
         #expect(starts() == 0 && state.reconnectAttempt == 0)
         #expect(state.status == .unreachable("Drive requires Input Monitoring"))
+        // The card names the switch, not the brain (public #2862).
+        #expect(state.answerIsProblem && state.answer?.contains("Privacy & Security > Input Monitoring") == true)
+    }
+
+    /// Any other refusal says nothing about Input Monitoring.
+    @Test func otherRefusalsDoNotNameInputMonitoring() {
+        let (state, _, _) = app()
+        let s = session(state)
+        state.status = .connecting
+        s.events.disconnected("closed (1006)")
+        #expect(state.answer?.contains("Input Monitoring") != true)
     }
 
     @Test func aSessionClosedOnPurposeDoesNotRecover() {
