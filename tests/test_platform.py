@@ -142,3 +142,11 @@ def test_a_windows_session_plans_ctrl_end_to_end(monkeypatch):
 
     lines = asyncio.run(run())
     assert lines == ["press control+="], lines
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
+def test_prompt_tells_planner_to_press_return_instead_of_newline_in_type(platform):
+    p = system_prompt(platform=platform)
+    assert "\\n for newline" not in p
+    assert "use press return on the next line instead of \\n" in p
+    assert "A single \\n is a new line" not in p
