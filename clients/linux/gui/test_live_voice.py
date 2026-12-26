@@ -696,6 +696,7 @@ class TextFilterTests(unittest.TestCase):
             "Abrir sin",
             "Open with",
             "Copy from",
+            'Espera..."',
         )
         for phrase in incomplete_cases:
             self.assertTrue(live_voice.looks_like_incomplete_clause(phrase), f"expected incomplete for {phrase!r}")
@@ -717,6 +718,8 @@ class TextFilterTests(unittest.TestCase):
             "Open Brave then.",
             "Open it then.",
             "Open it y.",
+            'Open it then."',
+            "Abrí Telegram.)",
             "Sí",
             "Sí.",
             "SÍ",

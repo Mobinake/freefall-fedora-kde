@@ -951,9 +951,10 @@ def looks_like_incomplete_clause(text: str) -> bool:
     if not words:
         return False
     stripped = (text or "").strip()
-    if stripped.endswith((",", ";", ":", "...", "…", "—", "-")):
+    punct_tail = stripped.rstrip("\"'”’)]}")
+    if punct_tail.endswith((",", ";", ":", "...", "…", "—", "-")):
         return True
-    if stripped.endswith((".", "?", "!")):
+    if punct_tail.endswith((".", "?", "!")):
         # why: standalone connector chunks ("y.", "and.") often precede a continuation after a brief pause,
         # while punctuated multi-word clauses ("Open it then.", "Abrí Telegram y.") end the utterance.
         return len(words) == 1 and words[0] in _SEQUENTIAL_CONNECTORS
