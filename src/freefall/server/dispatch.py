@@ -105,6 +105,9 @@ def stale(cmd, frame, latest, now):
         latest.meta.get("display"),
     ):
         return True
+    if cmd.verb == "scroll":
+        # why: scrolling intentionally shifts pixels under (x, y) and does not click a control.
+        return False
     if frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]
@@ -309,15 +312,24 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        latest = s.ring.newest()
+        if stale(cmd, frame, latest, s.clock.now()):
             return ExecResult(cmd, error="stale_target")
+        send_frame = (
+            latest
+            if cmd.verb == "scroll"
+            and latest is not None
+            and (frame.width, frame.height, frame.meta.get("display"))
+            == (latest.width, latest.height, latest.meta.get("display"))
+            else frame
+        )
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
             line=cmd.raw,
-            seq=frame.seq,
-            frame_seq=frame.seq,
+            seq=send_frame.seq,
+            frame_seq=send_frame.seq,
             mode=s.mode,
         )
         if point := target(cmd, frame):
