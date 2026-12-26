@@ -2697,6 +2697,7 @@ class SafetyGate:
         confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
         live: bool = False,
         confirmations: bool = True,
+        confirm_close: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
     ):
@@ -2725,6 +2726,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.confirm_close = confirm_close
         self.held: set[str] = set()
         # Lines whose typed line breaks assess let into a document's text
         # area (_inserts_lines), by id, until finalize: ordered_verdict skips
@@ -3591,7 +3593,7 @@ class SafetyGate:
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
         if v.action == "confirm" and not self.confirmations and not v.force:
-            closes = self.closes(cmd)
+            closes = self.closes(cmd) if self.confirm_close else None
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.
                 return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)

@@ -138,6 +138,7 @@ _CWD_CONFIG_REFUSED = frozenset(
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
+        "confirm_close",
         "drive_allowed",
         "pointer",
         "dexter_url",
@@ -307,6 +308,8 @@ class Config:
     # that started this brain can turn it off per session (session.create
     # `confirmations: false`); other clients can only turn it on.
     confirmations: bool = True
+    # Ask before quit and close shortcuts (Alt+F4, Ctrl+W, Ctrl+Q, Cmd+Q, Cmd+W).
+    confirm_close: bool = True
     # Providers and deciders an MCP caller (freefall_run_task) or the client's
     # live.start may choose besides `provider`, `decider` and `live_provider`
     # (safety/egress.py). Local ones are always allowed. An entry without a

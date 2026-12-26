@@ -505,6 +505,7 @@ class Session:
         # display.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
+        self.confirm_close = getattr(cfg, "confirm_close", True)
         # True when this session presented the owner token of the app that
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
@@ -699,6 +700,7 @@ class Session:
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
+            self.confirm_close = True
         elif asked is False and self.owner:
             self.confirmations = False  # only the app that started the brain turns them off
         platform = data.get("platform")

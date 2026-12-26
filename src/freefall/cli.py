@@ -1247,6 +1247,7 @@ async def _run_async(args, cfg: Config) -> int:
             confirm=terminal_confirm,
             live=live,
             confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
+            confirm_close=cfg.confirm_close,
             fast_path=cfg.risk_fast_path,
         )
 
