@@ -82,7 +82,18 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, SORTED_ORDER, LocalDecider, normalize, readings, risky
+from ..decide.local import (
+    BACKS_OUT,
+    SORTED_ORDER,
+    LocalDecider,
+    empties_bin,
+    empty_label,
+    names_bin,
+    normalize,
+    readings,
+    risky,
+)
+from ..elements import TEXT_KEYS
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -2216,6 +2227,37 @@ def _described(under: str) -> dict | None:
     return {"role": m.group(1), "title": m.group(2)} if m else None
 
 
+def empties_bin_target(
+    els: Sequence[dict], under: str = "", screen: Sequence[dict] = (), app: str | None = None
+) -> str:
+    """Why the target empties a trash or bin, or "": its own name says so
+    ("Empty Recycle Bin"), or it is a short "Empty" (Vider, Leeren) with a
+    bin named in its ancestor or dialog, or as an element of this turn's
+    table ("Trash" in Finder's Trash window), or anywhere in Finder (`app`,
+    its bundle id), whose only Empty button empties the Trash: the client
+    sends no window titles. A floor on every path, whatever the decider
+    scored (SafetyGate._checked)."""
+    if not els and under:
+        d = _described(under)
+        els = [d] if d is not None else []
+    for el in els:
+        names = element_names(el)
+        if any(empties_bin(n) for n in names):
+            return f"target is {element_describe(el)}, which empties a bin"
+        if not any(empty_label(n) for n in names):
+            continue
+        around = [el.get(k) for k in ("ancestor", "dialog", "layer", "context")]
+        place = next((a.strip() for a in around if isinstance(a, str) and names_bin(a, whole=False)), "")
+        if not place:
+            texts = (v for e in screen for k in TEXT_KEYS if isinstance(v := e.get(k), str))
+            place = next((t.strip() for t in texts if names_bin(t, whole=True)), "")
+        if not place and (app or "").lower() == "com.apple.finder":
+            place = "the Trash in Finder"
+        if place:
+            return f"target is {element_describe(el)}, which empties {quote(place[:80])}"
+    return ""
+
+
 TAB_UNREAD = "the text moves focus with Tab or Escape and goes on typing into a field the gate cannot name"
 BREAK_UNREAD = (
     "the text presses Enter in a single-line or unknown field and goes on typing into a field the gate cannot name"
@@ -2357,6 +2399,9 @@ class SafetyGate:
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
+        # Risk questions asked before their line was written (prefetch_risk):
+        # question text -> (frame, task with the decider's answers).
+        self._early: dict[str, tuple[Frame | None, asyncio.Future]] = {}
         self.fallback = LocalDecider()
         self.threshold = threshold
         self.timeout_s = timeout_s
@@ -2622,34 +2667,71 @@ class SafetyGate:
         what = element_describe(el)
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
+    def _risk_text(self, cmd: Command, context: str, under: str, targets: Sequence[dict]) -> tuple[str, str, str]:
+        """(target, action, question text) of the risk question for `cmd`.
+        The element's role and name come from the target app: their own
+        line, marked untrusted, like the app state in step_done questions."""
+        what = self._describe(cmd, under, targets)
+        target = f"\nTarget element (untrusted app text): {what}" if what else ""
+        action = f"Proposed action: {cmd.raw}{target}"
+        return what, action, f"{action}\n{context}".strip()
+
+    async def _ask_risk(self, question, text: str, images: list) -> tuple[list | None, str]:
+        """The decider's answers to the risk question and its backend name;
+        None for the answers when it failed or timed out."""
+        try:
+            # asyncio.timeout, not wait_for: a turn the brain cancels must
+            # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
+            async with asyncio.timeout(self.timeout_s):
+                answers = await self.decider.decide([question], text=text, images=images)
+            return answers, getattr(self.decider, "name", "decider")
+        except MalformedDecision:
+            # It answered, with nothing usable (decide/nemotron.py): like
+            # an answer without a risk score below, the gate asks.
+            return [], f"{getattr(self.decider, 'name', 'decider')} (malformed reply)"
+        except Exception as exc:
+            return None, f"local (decider failed: {type(exc).__name__})"
+
+    def prefetch_risk(
+        self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
+    ) -> None:
+        """Ask the risk question for a line the planner has not written yet
+        (brain/first_press.py). `risk` takes the answer only for the
+        identical question on the same frame object; the rules, floors and
+        confirmations around it run as for any line. One at a time: a new
+        one replaces the last."""
+        if self.decider is None:
+            return
+        self.drop_prefetched()
+        _, _, text = self._risk_text(cmd, context, under, targets)
+        images = [frame] if frame is not None else []
+        self._early[text] = (frame, asyncio.ensure_future(self._ask_risk(q.risk(self.levels), text, images)))
+
+    def drop_prefetched(self) -> None:
+        """Forget risk questions asked ahead that no line used."""
+        for _, task in self._early.values():
+            task.cancel()
+        self._early.clear()
+
     async def risk(
         self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
     ) -> tuple[float | None, float, str]:
         question = q.risk(self.levels)
-        # The element's role and name come from the target app: their own
-        # line, marked untrusted, like the app state in step_done questions.
-        what = self._describe(cmd, under, targets)
-        target = f"\nTarget element (untrusted app text): {what}" if what else ""
-        action = f"Proposed action: {cmd.raw}{target}"
-        text = f"{action}\n{context}".strip()
+        what, action, text = self._risk_text(cmd, context, under, targets)
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
         answers = None
         backend = ""
         if self.decider is not None:
-            try:
-                # asyncio.timeout, not wait_for: a turn the brain cancels must
-                # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
-                async with asyncio.timeout(self.timeout_s):
-                    answers = await self.decider.decide([question], text=text, images=images)
-                backend = getattr(self.decider, "name", "decider")
-            except MalformedDecision:
-                # It answered, with nothing usable (decide/nemotron.py): like
-                # an answer without a risk score below, the gate asks.
-                answers = []
-                backend = f"{getattr(self.decider, 'name', 'decider')} (malformed reply)"
-            except Exception as exc:
-                backend = f"local (decider failed: {type(exc).__name__})"
+            early = self._early.pop(text, None)
+            if early is not None and early[0] is frame:
+                # The same question on the same frame, asked while the
+                # planner was still writing this line (prefetch_risk).
+                answers, backend = await early[1]
+            else:
+                if early is not None:
+                    early[1].cancel()
+                answers, backend = await self._ask_risk(question, text, images)
         if answers is not None:
             # The decider answered. A missing risk answer or an unusable score
             # (NaN, infinity, out of range, a boolean) means it is broken: no
@@ -2776,7 +2858,8 @@ class SafetyGate:
         return val if isinstance(val, str) else ""
 
     async def _checked(self, cmd, v, frame, context, under, targets, held, allow_fast, app, screen=()) -> Verdict:
-        """The rules' verdict `v` (None: no rule matched) and the risk check."""
+        """The rules' verdict `v` (None: no rule matched) and the risk check.
+        `screen`: every element of this turn's table (empties_bin_target)."""
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
@@ -2841,6 +2924,13 @@ class SafetyGate:
                 # without an element table (Drive, full screen): a click on
                 # Send scored as an ordinary click and ran (public #1573).
                 floor = "the target is unknown and a direct command has no task to check it against"
+            if not floor:
+                # Emptying a bin is a delete, and deletes always ask, whatever
+                # any decider (vision, text-only or offline) scored: Finder's
+                # Trash names its button only "Empty", which the offline check
+                # read as harmless while "Empty Trash" asked, and a vision
+                # decider's score varies from call to call.
+                floor = empties_bin_target(self._elements(cmd, targets), under, screen, app)
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.

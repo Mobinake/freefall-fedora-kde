@@ -720,7 +720,8 @@ public final class Executor {
         return nil
     }
 
-    /// Return confirms and Escape cancels the focused element when it supports it.
+    /// Return confirms and Escape cancels the focused element (or its immediate
+    /// combo/search field wrapper, such as a browser address bar) when supported.
     func axPress(_ key: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
         guard let f = app.focused else { return nil }
         let action: String
@@ -729,10 +730,34 @@ public final class Executor {
         case "escape": action = kAXCancelAction
         default: return nil
         }
-        guard f.actions.contains(action) else { return nil }
         let t = clock.now()
-        guard f.perform(action) else { return nil }
-        return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
+        guard let node = Self.confirmWalk(from: f, action: action, pid: app.pid, parent: { $0.parent }, role: { $0.role },
+                                          nodePid: { $0.pid }, actions: { $0.actions }, perform: { $0.perform($1) })
+        else { return nil }
+        return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: node.summary, planned: planned)
+    }
+
+    /// Roles an ancestor may have for Return/Escape to confirm it in place of
+    /// the focused field (a browser address bar's combo box, for example).
+    static let fieldWrapperRoles: Set<String> = ["AXComboBox", "AXSearchField", "AXTextField"]
+
+    /// Performs `action` on the focused node, or on up to two field-wrapper
+    /// ancestors, and returns the node that took it. Every node must belong to
+    /// the target `pid`: the walk never leaves the target app. Testable seam.
+    static func confirmWalk<N>(from start: N, action: String, pid: pid_t, parent: (N) -> N?, role: (N) -> String,
+                               nodePid: (N) -> pid_t, actions: (N) -> [String], perform: (N, String) -> Bool) -> N? {
+        var candidate: N? = start
+        for step in 0...2 {
+            guard let node = candidate, nodePid(node) == pid else { return nil }
+            if step > 0 && !fieldWrapperRoles.contains(role(node)) { return nil }
+            if actions(node).contains(action) {
+                // A refused action ends the walk: the key then goes to the
+                // process as events, as before, and is not confirmed twice.
+                return perform(node, action) ? node : nil
+            }
+            candidate = parent(node)
+        }
+        return nil
     }
 
     // MARK: - open "name"

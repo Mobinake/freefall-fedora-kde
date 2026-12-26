@@ -62,11 +62,14 @@ class App:
                 return
             await self.receive("confirm.reply", confirm_id=data["confirm_id"], approved=self.approve)
 
-    def frame(self, *elements):
+    def frame(self, *elements, captured=None):
         seq = self.session.ring.seq + 1
         # A post-Esc frame must be strictly later, even on a coarse Windows clock.
         self.session.clock.t0_mono -= 0.05
-        self.session.media(HEADER.pack(1, 0.1, seq) + jpeg())
+        self.session.media(HEADER.pack(1, captured if captured is not None else 0.1, seq) + jpeg())
+        if captured is not None:
+            self.session.ring.newest().meta.update(captured=captured, meta_received=True)
+            self.session.ring.notify()
         self.session.elements.put(table(*elements, seq=seq))
 
     def data(self, kind):
@@ -388,7 +391,7 @@ def test_private_app_fixture_search_and_result_after_a_clean_approved_run(tmp_pa
             def fixture(app):
                 # An in-memory stand-in for FixtureApp's search field and button.
                 query = json.loads(app.lines[0].split(" ", 2)[2])
-                app.frame(dict(BUTTON, n=7, x=30), dict(FIELD, value=query))
+                app.frame(dict(BUTTON, n=7, x=30), dict(FIELD, value=query), captured=0.6)
 
                 def submit(app):
                     assert app.lines[-1] == "press #7"
@@ -438,7 +441,7 @@ def test_a_routine_send_still_counts_after_the_handoff_to_the_planner(tmp_path, 
                 ],
             )
             await client.register(plan)
-            client.after = lambda app: app.frame(FIELD, dict(BUTTON, title="Find"), SEND)
+            client.after = lambda app: app.frame(FIELD, dict(BUTTON, title="Find"), SEND, captured=0.6)
             answers = iter([True, approved])
 
             async def send(message, _send=client.send):

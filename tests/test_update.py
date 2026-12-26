@@ -444,3 +444,14 @@ def test_check_makes_no_request_without_being_called(monkeypatch):
     build_parser().parse_args(["doctor"])
     assert calls == []
     assert os.environ.get(update.TEST_FEED_ENV) is None
+
+
+@pytest.mark.parametrize("bad_assets", [42, [{"name": ["manifest"]}]])
+def test_malformed_release_asset_listing_does_not_hide_valid_release(gh, feed_dir, key, bad_assets):
+    priv, keys = key
+    release(feed_dir, "0.3.0", priv)
+    path = feed_dir / "releases.json"
+    rows = json.loads(path.read_text())
+    rows.insert(0, {"tag_name": "v0.4.0", "draft": False, "prerelease": False, "assets": bad_assets})
+    path.write_text(json.dumps(rows))
+    assert update.check("0.2.0", "macos-arm64", feed(gh, keys))["version"] == "0.3.0"

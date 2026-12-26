@@ -218,10 +218,64 @@ pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
     (out, gap)
 }
 
+/// The Start-key chords as virtual keys, sorted: win, win+s and ctrl+esc
+/// (the brain's `APP_SEARCH_COMBOS` for Windows).
+const START_CHORDS: [&[u16]; 3] = [&[0x5B], &[0x53, 0x5B], &[0x1B, 0xA2]];
+
+/// The batch is one Start-key line: only key downs and ups (and pauses) of
+/// one Start chord, every key let go again. Opens Start (public #3045).
+pub fn is_start_key(events: &[PlannedEvent]) -> bool {
+    let (mut down, mut up) = (Vec::new(), Vec::new());
+    for e in events {
+        let (list, key) = match e {
+            PlannedEvent::KeyDown { key } => (&mut down, key),
+            PlannedEvent::KeyUp { key } => (&mut up, key),
+            PlannedEvent::Sleep { .. } => continue,
+            _ => return false,
+        };
+        match virtual_key(key) {
+            Ok(Vk::Code(vk)) => list.push(vk),
+            _ => return false,
+        }
+    }
+    down.sort_unstable();
+    up.sort_unstable();
+    down == up && START_CHORDS.contains(&down.as_slice())
+}
+
+/// The batch only pauses (a `wait` line): it moves no key and no pointer.
+pub fn only_pauses(events: &[PlannedEvent]) -> bool {
+    events.iter().all(|e| matches!(e, PlannedEvent::Sleep { .. }))
+}
+
+/// The process image is the Start menu or its search (Windows 11
+/// StartMenuExperienceHost and SearchHost, Windows 10 SearchApp), run from
+/// its package folder under Windows\SystemApps: a program of the same name
+/// anywhere else is not Start.
+pub fn is_start_image(path: &str) -> bool {
+    let parts: Vec<String> = path.split(['\\', '/']).map(str::to_ascii_lowercase).collect();
+    let [.., windows, system_apps, _package, name] = parts.as_slice() else {
+        return false;
+    };
+    windows == "windows"
+        && system_apps == "systemapps"
+        && matches!(
+            name.as_str(),
+            "searchhost.exe" | "searchapp.exe" | "startmenuexperiencehost.exe"
+        )
+}
+
 /// What drive mode checks before each typed character after the first
 /// (#939 review): a 2,000-character line types for seconds, and Esc twice,
 /// a takeover, held modifiers and the window in front are otherwise only
 /// looked at between commands. Any change stops the line.
+///
+/// One exception, only when the line comes right after a Start-key line
+/// ([`TypingWatch::after_start_key`]): Start takes a moment to open, so the
+/// window in front at the first character may still be the old one, and
+/// Start or its search coming forward then is where the keys were meant to
+/// go (public #3045). Any other window coming forward still stops the line,
+/// and so does leaving Start for another window.
 pub struct TypingWatch<'a> {
     /// A count of user input the hooks saw (key or button down, scroll);
     /// any change since the line began stops it, and so does `u64::MAX`,
@@ -235,6 +289,8 @@ pub struct TypingWatch<'a> {
     pub on_target: &'a dyn Fn(isize) -> bool,
     input_at_start: u64,
     window: Option<isize>,
+    /// Set by [`TypingWatch::after_start_key`]: whether a window is Start's.
+    start_window: Option<&'a dyn Fn(isize) -> bool>,
 }
 
 impl<'a> TypingWatch<'a> {
@@ -252,7 +308,15 @@ impl<'a> TypingWatch<'a> {
             on_target,
             input_at_start: user_input(),
             window: None,
+            start_window: None,
         }
+    }
+
+    /// This line comes right after a Start-key line: Start or its search
+    /// (`is_start`) may come forward while it types. Only those windows.
+    pub fn after_start_key(mut self, is_start: &'a dyn Fn(isize) -> bool) -> Self {
+        self.start_window = Some(is_start);
+        self
     }
 
     /// Ok while typing may go on. The window in front is taken at the first
@@ -274,6 +338,10 @@ impl<'a> TypingWatch<'a> {
         match self.window {
             None => self.window = Some(now),
             Some(w) if w != now => {
+                if self.start_window.is_some_and(|is_start| is_start(now)) {
+                    self.window = Some(now); // Start opened (public #3045)
+                    return Ok(());
+                }
                 return Err("off_target_window: another window came to the front while typing".into());
             }
             Some(_) => {}
@@ -1201,6 +1269,223 @@ mod tests {
         assert!(w.check(&held).is_ok());
         front.set(101); // still the target app, but another of its windows
         assert!(w.check(&held).unwrap_err().contains("another window"));
+    }
+
+    fn key(down: bool, k: &str) -> PlannedEvent {
+        if down {
+            PlannedEvent::KeyDown { key: k.into() }
+        } else {
+            PlannedEvent::KeyUp { key: k.into() }
+        }
+    }
+
+    #[test]
+    fn start_key_lines_are_win_win_s_and_ctrl_esc_only() {
+        let press = |keys: &[&str]| -> Vec<PlannedEvent> {
+            let mut out: Vec<PlannedEvent> = keys.iter().map(|k| key(true, k)).collect();
+            out.push(PlannedEvent::Sleep { ms: 10 });
+            out.extend(keys.iter().rev().map(|k| key(false, k)));
+            out
+        };
+        assert!(is_start_key(&press(&["cmd"])));
+        assert!(is_start_key(&press(&["win"])));
+        assert!(is_start_key(&press(&["cmd", "s"])));
+        assert!(is_start_key(&press(&["control", "escape"])));
+        assert!(is_start_key(&press(&["ctrl", "esc"])));
+        for other in [
+            &["cmd", "r"][..],
+            &["cmd", "e"],
+            &["return"],
+            &["s"],
+            &["escape"],
+            &["control", "s"],
+        ] {
+            assert!(!is_start_key(&press(other)), "{other:?} is no Start key");
+        }
+        // Held, not let go again (`hold cmd`): another shortcut is coming.
+        assert!(!is_start_key(&[key(true, "cmd")]));
+        // Anything else in the batch: no Start-key line.
+        let mut typed = press(&["cmd"]);
+        typed.push(PlannedEvent::Unicode { text: "Notepad".into() });
+        assert!(!is_start_key(&typed));
+        let mut clicked = vec![PlannedEvent::MouseMove { x: 1.0, y: 1.0 }];
+        clicked.extend(press(&["cmd"]));
+        assert!(!is_start_key(&clicked));
+        assert!(!is_start_key(&[]));
+        assert!(!is_start_key(&[PlannedEvent::Sleep { ms: 600 }]));
+        assert!(only_pauses(&[PlannedEvent::Sleep { ms: 600 }]));
+        assert!(!only_pauses(&press(&["cmd"])));
+    }
+
+    #[test]
+    fn start_windows_are_searchhost_start_menu_and_searchapp() {
+        assert!(is_start_image(
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe"
+        ));
+        assert!(is_start_image(
+            r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"
+        ));
+        assert!(is_start_image(
+            r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\searchapp.exe"
+        ));
+        for other in [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\explorer.exe",
+            "SearchHost.exe.lnk",
+            r"C:\Tools\MySearchHost.exe",
+            r"C:\Tools\SearchHost.exe",
+            r"C:\Tools\SystemApps\Search\SearchHost.exe",
+            r"C:\Windows\SystemApps\SearchHost.exe",
+            "SearchHost.exe",
+            "",
+        ] {
+            assert!(!is_start_image(other), "{other}");
+        }
+    }
+
+    /// Public #3045: the window in front at the first character is the old
+    /// one (Start is still opening), then Start's search comes forward.
+    const OLD: isize = 100;
+    const SEARCH: isize = 300;
+    const START_MENU: isize = 301;
+    const OTHER: isize = 200;
+
+    #[test]
+    fn right_after_a_start_key_start_may_come_forward_while_typing() {
+        use std::cell::Cell;
+        let front = Cell::new(OLD);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let anywhere = |_: isize| true;
+        let is_start = |w: isize| w == SEARCH || w == START_MENU;
+        let held = Held::default();
+
+        let mut w = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere).after_start_key(&is_start);
+        assert!(w.check(&held).is_ok(), "'N' went to the old window");
+        front.set(START_MENU);
+        assert!(w.check(&held).is_ok(), "Start opened");
+        front.set(SEARCH);
+        assert!(w.check(&held).is_ok(), "typing moved Start to its search");
+        assert!(w.check(&held).is_ok());
+
+        // Start in front from the first character: nothing changes.
+        front.set(SEARCH);
+        let mut w = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere).after_start_key(&is_start);
+        assert!(w.check(&held).is_ok());
+        assert!(w.check(&held).is_ok());
+    }
+
+    #[test]
+    fn right_after_a_start_key_any_other_window_still_stops_the_line() {
+        use std::cell::Cell;
+        let front = Cell::new(OLD);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let anywhere = |_: isize| true;
+        let is_start = |w: isize| w == SEARCH || w == START_MENU;
+        let held = Held::default();
+        let watch = || TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere).after_start_key(&is_start);
+
+        // Another app comes forward instead of Start.
+        front.set(OLD);
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        front.set(OTHER);
+        assert!(w.check(&held).unwrap_err().contains("another window"));
+
+        // Start came forward, then another window took its place.
+        front.set(OLD);
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        front.set(SEARCH);
+        assert!(w.check(&held).is_ok());
+        front.set(OTHER);
+        assert!(w.check(&held).unwrap_err().contains("another window"));
+
+        // Start closed and the old window came back.
+        front.set(SEARCH);
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        front.set(OLD);
+        assert!(w.check(&held).unwrap_err().contains("another window"));
+
+        // Private mode: Start is not the bound app, so keys never go there.
+        let on_target = |w: isize| w == OLD;
+        front.set(OLD);
+        let mut w = TypingWatch::new(&user_input, &modifiers, &front_now, &on_target).after_start_key(&is_start);
+        assert!(w.check(&held).is_ok());
+        front.set(SEARCH);
+        assert!(w.check(&held).unwrap_err().contains("no longer in front"));
+
+        // User input still stops it.
+        let input = Cell::new(1u64);
+        let counted = || input.get();
+        front.set(OLD);
+        let mut w = TypingWatch::new(&counted, &modifiers, &front_now, &anywhere).after_start_key(&is_start);
+        assert!(w.check(&held).is_ok());
+        input.set(2);
+        front.set(SEARCH);
+        assert!(w.check(&held).unwrap_err().starts_with("interrupted"));
+    }
+
+    #[test]
+    fn without_a_start_key_line_start_coming_forward_still_stops_the_line() {
+        use std::cell::Cell;
+        let front = Cell::new(OLD);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let anywhere = |_: isize| true;
+        let held = Held::default();
+        for start in [SEARCH, START_MENU] {
+            front.set(OLD);
+            let mut w = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere);
+            assert!(w.check(&held).is_ok());
+            front.set(start);
+            assert!(w.check(&held).unwrap_err().contains("another window"), "{start}");
+        }
+    }
+
+    /// The whole line through `drive`: "Notepad" typed while Start opens
+    /// after 'No' (the first check takes the old window after 'N'). Right after a Start key every character goes out; without
+    /// one the line stops at the change, as before.
+    #[test]
+    fn typing_through_start_opening_in_drive() {
+        use std::cell::Cell;
+        let run = |after_start: bool| -> (Result<(), String>, usize) {
+            let front = Cell::new(OLD);
+            let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+            let front_now = || front.get();
+            let anywhere = |_: isize| true;
+            let is_start = |w: isize| w == SEARCH;
+            let mut watch = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere);
+            if after_start {
+                watch = watch.after_start_key(&is_start);
+            }
+            let mut held = Held::default();
+            let mut typed = 0;
+            let r = drive(
+                &[PlannedEvent::Unicode { text: "Notepad".into() }],
+                SCREEN,
+                &no_layout,
+                &mut held,
+                &mut |b| {
+                    typed += 1;
+                    if typed == 2 {
+                        front.set(SEARCH); // Start's search comes forward after 'No'
+                    }
+                    b.len()
+                },
+                &mut |_| {},
+                &mut |_, h| watch.check(h),
+            );
+            (r, typed)
+        };
+        let (r, typed) = run(true);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(typed, 7, "N, o, t, e, p, a, d");
+        let (r, typed) = run(false);
+        assert!(r.unwrap_err().starts_with("off_target_window"));
+        assert_eq!(typed, 2, "N and o; the check after o sees Start and stops the rest");
     }
 
     #[test]

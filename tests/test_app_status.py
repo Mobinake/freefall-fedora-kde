@@ -52,7 +52,7 @@ def test_all_allowed_reports_ok_and_no_fix(tmp_path):
 
 def test_missing_grants_name_freefall_not_the_terminal():
     s = status(screen_recording=False, accessibility=False, microphone="denied")
-    lines, fixes = app_status.report(s, None, now=NOW)
+    lines, fixes = app_status.report(s, None, now=NOW, mac=(27, 3))
     text = "\n".join(fixes)
     assert len(fixes) == 3
     assert "Screen Recording is off for Freefall" in text

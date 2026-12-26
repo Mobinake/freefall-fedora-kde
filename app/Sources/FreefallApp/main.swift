@@ -153,6 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard !popover.isShown else { return }
         if let p = commandPanel, p.isVisible {  // already open, maybe because the popover did not fit
             p.makeKeyAndOrderFront(nil)
+            CommandBoxFocus.focusWhenReady(p)
             return
         }
         guard commandBoxPresentation == .popover, let b = statusItem?.button, let screen = b.window?.screen else {
@@ -160,8 +161,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         commandPanel?.close()
+        // A menu-bar click does not make Freefall the active app; without it
+        // the popover cannot take the keyboard and typing goes elsewhere.
+        NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController = commandView(on: screen).makeController()
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        if let w = popover.contentViewController?.view.window { CommandBoxFocus.focusWhenReady(w) }
     }
 
     func commandView(on screen: NSScreen) -> PopoverView {
@@ -232,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.performClose(nil)
         if let p = commandPanel, p.isVisible, screen == nil || p.screen == screen {
             p.makeKeyAndOrderFront(nil)
+            CommandBoxFocus.focusWhenReady(p)
             return
         }
         commandPanel?.close()
@@ -272,6 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ]
         commandPanel = p
         p.makeKeyAndOrderFront(nil)
+        CommandBoxFocus.focusWhenReady(p)
     }
 
     func stopPanelWatch() {

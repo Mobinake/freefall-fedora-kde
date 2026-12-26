@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "open"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "open", "say.stream"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -75,7 +75,7 @@
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
-          "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "task.steered", "clock.report", "error",
+          "computer.safety.finished", "confirm.request", "ink.draw", "say", "say.partial", "task.updated", "task.steered", "clock.report", "error",
           "live.state", "live.transcript", "live.activity", "ax.query"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -109,6 +109,7 @@
         {"if": {"properties": {"type": {"const": "confirm.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/ConfirmRequest"}}}},
         {"if": {"properties": {"type": {"const": "ink.draw"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/InkDraw"}}}},
         {"if": {"properties": {"type": {"const": "say"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Say"}}}},
+        {"if": {"properties": {"type": {"const": "say.partial"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SayPartial"}}}},
         {"if": {"properties": {"type": {"const": "task.updated"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/TaskUpdated"}}}},
         {"if": {"properties": {"type": {"const": "task.steered"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/TaskSteered"}}}},
         {"if": {"properties": {"type": {"const": "clock.report"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/ClockReport"}}}},
@@ -392,6 +393,7 @@
         "brain": {"type": "string"},
         "provider": {"type": ["string", "null"]},
         "decider": {"type": ["string", "null"]},
+        "missing_key_env": {"type": "string", "description": "Windows and Linux clients: the planner lacks a key (shown before consent and the first frame). Environment variable name only."},
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
@@ -489,6 +491,13 @@
       "type": "object", "required": ["text"], "additionalProperties": false,
       "properties": {"text": {"type": "string"}},
       "examples": [{"text": "This is a dry run."}]
+    },
+    "SayPartial": {
+      "x-events": ["say.partial"], "x-direction": "brain-to-client", "x-swift": "SayPartial",
+      "description": "Only to clients whose session.create capabilities include say.stream. The words so far of a say line the planner is still writing, sent only when every line before it in the reply has run; the say that follows replaces them (its text starts with them). withdrawn: true (text empty) takes them back when that line will not run. Shown only: never spoken, never kept.",
+      "type": "object", "required": ["text"], "additionalProperties": false,
+      "properties": {"text": {"type": "string"}, "withdrawn": {"type": "boolean"}},
+      "examples": [{"text": "It says No"}, {"text": "", "withdrawn": true}]
     },
     "TaskUpdated": {
       "x-events": ["task.updated"], "x-direction": "brain-to-client", "x-swift": "TaskUpdated",

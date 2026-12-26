@@ -99,3 +99,16 @@ def acting() -> Iterator[None]:
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     finally:
         os.close(fd)  # closing releases a flock
+
+
+def held() -> bool:
+    """Whether another run holds the acting lock, asked without waiting. A run
+    that takes no lock (Dry-run, Guide) uses it to leave that run's task alone.
+    It takes the lock for an instant to ask, so a live run starting at that
+    instant is refused and can be run again. True when the lock cannot be
+    opened, since it cannot tell."""
+    try:
+        with acting():
+            return False
+    except AgentActing:
+        return True

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_speed import launch_table, loop_table, model_calls_table, pct, replay_table, run_label, table  # noqa: E402
+from bench_speed import launch_table, loop_table, mean_frames, model_calls_table, pct, replay_table, run_label, table  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "benchmarks"
@@ -160,7 +160,12 @@ SECTIONS = (
         "(its search results, opened label and inline Actions menu). `loop-search` types and presses Search in one "
         "step, `loop-open` searches and then opens the second result, `loop-menu` opens the Actions menu and then "
         "picks Archive. A step is one planner call and the commands it wrote. The stand-in safety decider says a "
-        "step is done only when the simulated app shows the goal. Per step: **frame age** (the newest frame was "
+        "step is done only when the frame it is asked about shows the goal (the app's state when that frame was "
+        "drawn), as a real decider only sees what it is sent. Four more tasks run only when named with `--scenario`: "
+        "`loop-fail` (a batch whose last action fails every turn), `loop-vary` (the same with other words typed each "
+        "turn, so no two batches in a row are the same), `loop-cycle` (two presses that change nothing, in turn) and "
+        "`loop-split` (the search typed in one turn and pressed in the next, so a check after the first turn must not "
+        "call it done). Per step: **frame age** (the newest frame was "
         "captured, to the model request), **model** (request to the end of its last command line: the stub's fixed "
         "wait plus streaming), **action** per command (line written to input posted: the safety gate and any "
         "decision), **app** per command (input posted to the first changed frame), **verify** (the step's last "
@@ -308,8 +313,7 @@ def changes(step: Step, data: dict, before: dict) -> list[str]:
             out.append(f"- `{name}` {label}: {_count(old, key)} before, {_count(new, key)} now.")
             continue
         if key == "model_frames":  # a mean per run, as in the table
-            a, b = (sum(r.get(key, 0) for r in rs) / max(1, len(rs)) for rs in (old, new))
-            out.append(f"- `{name}` frames to model per run: {a:.1f} before, {b:.1f} now.")
+            out.append(f"- `{name}` frames to model per run: {mean_frames(old)} before, {mean_frames(new)} now.")
             continue
         a, b = _p50(old, key), _p50(new, key)
         fmt = lambda v: "none" if v is None else f"{v:.0f} ms"  # noqa: E731

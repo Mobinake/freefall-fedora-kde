@@ -113,6 +113,13 @@ fn password_manager_windows_are_hidden_from_every_frame_unless_turned_off() {
         assert!(c.capture_once().unwrap());
         brain.expect("media");
         assert_eq!(h.plans.borrow().last().unwrap().hide, vec![vault], "private={private}");
+        let target = if private { Some(APP.pid) } else { None };
+        assert_eq!(h.plans.borrow().last().unwrap().target_pid, target, "private={private}");
+        assert_eq!(
+            *h.password_manager_targets.borrow(),
+            vec![target, target],
+            "the session and the after-grab read use the plan's target, private={private}"
+        );
     }
     let (mut c, mut brain, h) = session_with(Mode::DryRun, false, |cfg| cfg.hide_password_managers = false);
     h.password_managers.borrow_mut().push(vault);

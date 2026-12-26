@@ -67,6 +67,9 @@ pub struct CapturePlan {
     /// before the grab: blacked out of the frame in both scopes, before
     /// encoding. Empty when the user turned it off.
     pub hide: Vec<[f64; 4]>,
+    /// Private mode: the bound target's pid. Its vaults are covered only by
+    /// its own windows, since only those are in the frame. None in full screen.
+    pub target_pid: Option<u32>,
     /// Hiding is on: the backend reads the windows again right after it
     /// grabs the pixels and blacks out both sets (one that opened during
     /// the grab is covered too).
@@ -177,24 +180,42 @@ pub fn visible_parts(rect: [f64; 4], above: &[[f64; 4]]) -> Vec<[f64; 4]> {
 /// Password manager windows in a list ordered front to back, each as the
 /// parts no window in front of it covers. `is_vault` names a password
 /// manager window, `covers` a window whose pixels hide what is behind it
-/// (on screen, opaque, captured); `rect` gives a window's rect.
+/// (on screen, opaque, captured); `rect` gives a window's rect. When
+/// `scoped_to_target`, a target window (`is_target`) covers and is covered
+/// only by the target's own windows: Private mode captures only its pixels.
+pub fn visible_vaults_for<W>(
+    front_to_back: &[W],
+    is_vault: impl Fn(&W) -> bool,
+    covers: impl Fn(&W) -> bool,
+    is_target: impl Fn(&W) -> bool,
+    scoped_to_target: bool,
+    rect: impl Fn(&W) -> [f64; 4],
+) -> Vec<[f64; 4]> {
+    let mut out = Vec::new();
+    let mut above: Vec<[f64; 4]> = Vec::new();
+    let mut above_target: Vec<[f64; 4]> = Vec::new();
+    for w in front_to_back {
+        let target = scoped_to_target && is_target(w);
+        if is_vault(w) {
+            out.extend(visible_parts(rect(w), if target { &above_target } else { &above }));
+        }
+        if covers(w) {
+            above.push(rect(w));
+            if target {
+                above_target.push(rect(w));
+            }
+        }
+    }
+    out
+}
+
 pub fn visible_vaults<W>(
     front_to_back: &[W],
     is_vault: impl Fn(&W) -> bool,
     covers: impl Fn(&W) -> bool,
     rect: impl Fn(&W) -> [f64; 4],
 ) -> Vec<[f64; 4]> {
-    let mut out = Vec::new();
-    let mut above: Vec<[f64; 4]> = Vec::new();
-    for w in front_to_back {
-        if is_vault(w) {
-            out.extend(visible_parts(rect(w), &above));
-        }
-        if covers(w) {
-            above.push(rect(w));
-        }
-    }
-    out
+    visible_vaults_for(front_to_back, is_vault, covers, |_| false, false, rect)
 }
 
 /// Black out `hide` (global points) in a frame of `width` x `height` pixels
@@ -276,6 +297,7 @@ pub fn plan_capture(
                 keep: None,
                 windows: None,
                 hide: Vec::new(),
+                target_pid: None,
                 hide_password_managers: false,
             });
         }
@@ -304,6 +326,7 @@ pub fn plan_capture(
         windows: Some(mine.len() as u32),
         keep: Some(mine),
         hide: Vec::new(),
+        target_pid: Some(binding.pid),
         hide_password_managers: false,
     })
 }
@@ -596,6 +619,7 @@ mod tests {
                 keep: None,
                 windows: None,
                 hide: Vec::new(),
+                target_pid: None,
                 hide_password_managers: false,
             }
         );
@@ -640,6 +664,7 @@ mod tests {
         let plan = plan_capture(&private(), [0.0, 0.0, 1920.0, 1080.0], &windows).unwrap();
         assert_eq!(plan.region, [92.0, 92.0, 616.0, 316.0]);
         assert_eq!(plan.windows, Some(2));
+        assert_eq!(plan.target_pid, Some(APP.pid));
         assert_eq!(plan.keep.unwrap().len(), 2);
         // Only other apps' windows, or the target minimized: nothing at all.
         assert_eq!(
@@ -893,6 +918,66 @@ mod tests {
         ];
         let hidden = visible_vaults(&list, |w| w.0 == "1Password", |w| w.2, |w| w.1);
         assert_eq!(hidden, vec![[0.0, 0.0, 100.0, 200.0]]);
+    }
+
+    #[test]
+    fn private_mode_target_vaults_are_covered_only_by_the_targets_own_windows() {
+        struct W(u32, &'static str, [f64; 4], bool);
+        let vault = |pid, rect| W(pid, "1Password", rect, true);
+        let app = |pid, rect| W(pid, "FixtureApp", rect, true);
+        let covers = |w: &W| w.3;
+        let rect = |w: &W| w.2;
+        let is_vault = |w: &W| w.1 == "1Password";
+
+        // Private mode targets 1Password (pid 11): an opaque FixtureApp
+        // window (pid 10) in front of it is not captured and covers nothing.
+        let list = [
+            W(10, "FixtureApp", [200.0, 0.0, 600.0, 400.0], true),
+            vault(11, [0.0, 0.0, 400.0, 300.0]),
+        ];
+        let target11 = |w: &W| w.0 == 11;
+        assert_eq!(
+            visible_vaults_for(&list, is_vault, covers, target11, true, rect),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+        let list = [
+            W(10, "FixtureApp", [-10.0, -10.0, 420.0, 320.0], true),
+            vault(11, [0.0, 0.0, 400.0, 300.0]),
+        ];
+        assert_eq!(
+            visible_vaults_for(&list, is_vault, covers, target11, true, rect),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+
+        // Private mode targets System Settings (pid 50): its own "Wi-Fi"
+        // window in front of "Passwords" covers half; Safari (pid 10) in
+        // front of both covers nothing.
+        let list = [
+            W(10, "Safari", [0.0, 0.0, 800.0, 600.0], true),
+            W(50, "System Settings Wi-Fi", [0.0, 0.0, 200.0, 300.0], true),
+            W(50, "System Settings Passwords", [0.0, 0.0, 400.0, 300.0], true),
+        ];
+        let target50 = |w: &W| w.0 == 50;
+        let passwords = |w: &W| w.1 == "System Settings Passwords";
+        assert_eq!(
+            visible_vaults_for(&list, passwords, covers, target50, true, rect),
+            vec![[200.0, 0.0, 200.0, 300.0]]
+        );
+
+        // Private mode targets FixtureApp (pid 10) in front of a background
+        // 1Password (pid 11): the target window is in the frame, so it still
+        // covers the vault (no false blackout of the target).
+        let list = [app(10, [200.0, 0.0, 600.0, 400.0]), vault(11, [0.0, 0.0, 400.0, 300.0])];
+        let target10 = |w: &W| w.0 == 10;
+        assert_eq!(
+            visible_vaults_for(&list, is_vault, covers, target10, true, rect),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+        let list = [
+            app(10, [-10.0, -10.0, 420.0, 320.0]),
+            vault(11, [0.0, 0.0, 400.0, 300.0]),
+        ];
+        assert!(visible_vaults_for(&list, is_vault, covers, target10, true, rect).is_empty());
     }
 
     #[test]

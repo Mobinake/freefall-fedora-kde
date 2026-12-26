@@ -40,6 +40,15 @@ def test_a_second_holder_is_refused_and_the_lock_is_let_go():
         pass
 
 
+def test_held_asks_without_waiting_and_leaves_the_lock_free():
+    assert acting.held() is False
+    with acting.acting():
+        assert acting.held() is True
+    assert acting.held() is False
+    with acting.acting():
+        pass
+
+
 def test_another_process_holds_it_until_it_dies():
     holder = subprocess.Popen(
         [sys.executable, "-c", HOLDER, str(acting.lock_path())],

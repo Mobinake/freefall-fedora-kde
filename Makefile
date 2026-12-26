@@ -285,9 +285,9 @@ ci-deps: tools-python tools-cargo-deny
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
 
-# Workflows: actionlint, zizmor, and our policy (no pull_request_target,
-# actions pinned by commit, read-only token by default, a timeout on every
-# job, no continue-on-error).
+# Workflows: actionlint, zizmor, and our policy (no pull_request_target
+# except the PR quality check, actions pinned by commit, read-only token by
+# default, a timeout on every job, no continue-on-error).
 ci-workflows: tools-python tools-actionlint
 	@sh scripts/ci/test_tools.sh
 	$(TOOLS_BIN)/actionlint

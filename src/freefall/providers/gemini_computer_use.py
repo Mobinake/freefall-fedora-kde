@@ -21,7 +21,7 @@ from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
 from .gemini import output_budget
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .gemini import _drop_thinking_for_retry, default_thinking
+from .gemini import _drop_thinking_for_retry, default_thinking, is_thinking_rejection, stream_error_text
 
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -501,8 +501,7 @@ class GeminiComputerUseProvider:
                     model_spec=self.name,
                 ):
                     if "error" in event:
-                        status = event["error"].get("status") or event["error"].get("code") or "unknown"
-                        raise ProviderError(f"Gemini Computer Use error: {status}")
+                        raise ProviderError(f"Gemini Computer Use error: {stream_error_text(event['error'])}")
 
                     usage = event.get("usageMetadata")
                     if isinstance(usage, Mapping):
@@ -545,7 +544,14 @@ class GeminiComputerUseProvider:
                                         yielded = True
                                         yield pending
             except ProviderError as exc:
-                if not yielded and _drop_thinking_for_retry(payload, exc):
+                # Some models reject a thinkingLevel with HTTP 400: drop it once
+                # and retry, reusing the frames encoded for this turn.
+                if (
+                    not yielded
+                    and not retried
+                    and is_thinking_rejection(exc)
+                    and _drop_thinking_for_retry(payload, exc)
+                ):
                     retried = True
                     self.timing = StreamTiming()
                     continue

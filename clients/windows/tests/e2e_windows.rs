@@ -638,3 +638,396 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
     );
     assert!(b.input.held().is_empty(), "nothing went down");
 }
+
+#[test]
+fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD,
+        ES_READONLY, GetForegroundWindow, GetMessageW, GetWindowTextW, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_CLOSE, WM_DESTROY, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::{PCWSTR, w};
+
+    const WM_SETTEXT: u32 = 0x000C;
+    const EM_LIMITTEXT: u32 = 0x00C5;
+    /// The test window drops its thread's keyboard focus (`clear_focus`).
+    const WM_CLEAR_FOCUS: u32 = 0x8001; // WM_APP + 1
+    /// How many WM_CLEAR_FOCUS the test window has handled.
+    static FOCUS_CLEARED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_CLEAR_FOCUS => {
+                // SAFETY: drops this test UI thread's own keyboard focus.
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(None);
+                }
+                FOCUS_CLEARED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                // SAFETY: closes our own test window.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: stops our test UI thread's message loop.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            // SAFETY: default handling for all other messages.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn text_of(h: HWND) -> String {
+        let mut buf = [0u16; 512];
+        // SAFETY: plain window text read on our test control.
+        let n = unsafe { GetWindowTextW(h, &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    let prev_fg = unsafe { GetForegroundWindow() }.0 as isize;
+    let (tx, rx) = channel();
+    let ui = std::thread::spawn(move || {
+        // SAFETY: self-contained Win32 test window shown without stealing foreground focus.
+        unsafe {
+            let _ = LoadLibraryW(w!("Msftedit.dll"));
+            let inst = GetModuleHandleW(None).unwrap();
+            let class = w!("FreefallBgTypeTest");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: inst.into(),
+                lpszClassName: class,
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let main = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("Freefall Background Type Test"),
+                // Not WS_VISIBLE: CreateWindowExW would show it activated, and
+                // the frame would hold the thread's focus and take the keys.
+                WS_POPUP | WS_BORDER,
+                160,
+                160,
+                420,
+                240,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .unwrap();
+            let child = |cls: PCWSTR, init: PCWSTR, style: u32, y: i32| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    cls,
+                    init,
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                    12,
+                    y,
+                    380,
+                    28,
+                    Some(main),
+                    None,
+                    Some(inst.into()),
+                    None,
+                )
+                .unwrap()
+            };
+            let rich_rw = child(w!("RICHEDIT50W"), w!(""), WS_BORDER.0 | ES_MULTILINE as u32, 12);
+            let edit_pw = child(
+                w!("EDIT"),
+                w!("secret-val"),
+                WS_BORDER.0 | (ES_PASSWORD | ES_READONLY | ES_AUTOHSCROLL) as u32,
+                52,
+            );
+            let edit_ro = child(
+                w!("EDIT"),
+                w!("fixed"),
+                WS_BORDER.0 | (ES_READONLY | ES_AUTOHSCROLL) as u32,
+                92,
+            );
+            let edit_extra = child(w!("EDIT"), w!(""), WS_BORDER.0 | ES_AUTOHSCROLL as u32, 132);
+            let _ = ShowWindow(edit_extra, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            let _ = ShowWindow(main, SW_SHOWNOACTIVATE);
+            tx.send([
+                main.0 as isize,
+                rich_rw.0 as isize,
+                edit_pw.0 as isize,
+                edit_ro.0 as isize,
+                edit_extra.0 as isize,
+            ])
+            .unwrap();
+            let mut msg = MSG::default();
+            while freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
+                == freefall_windows::hooks::Pumped::Message
+            {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+
+    let handles = rx.recv_timeout(Duration::from_secs(5)).expect("bg ui window");
+    let [main, rich_rw, edit_pw, edit_ro, edit_extra] = handles.map(|h| HWND(h as *mut _));
+
+    struct Cleanup(HWND, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            // SAFETY: closes our own test window.
+            unsafe {
+                let _ = PostMessageW(Some(self.0), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _cleanup = Cleanup(main, Some(ui));
+
+    win::init().unwrap();
+    let me = std::process::id();
+    let target = TargetBinding {
+        pid: me,
+        start_time: win::probe::start_time(me).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+
+    let thread_focus = || {
+        use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain queries on our own test window's thread.
+        unsafe {
+            let thread = GetWindowThreadProcessId(main, None);
+            let _ = GetGUIThreadInfo(thread, &mut gui);
+        }
+        gui.hwndFocus.0 as isize | gui.hwndCaret.0 as isize
+    };
+    // A posted button-down makes a classic Edit take its thread's focus, and
+    // keys then follow that focus as on main. To test what happens when the
+    // app reports no focus (the reported bug), the UI thread drops its focus
+    // after the click's messages (posted after them, so handled after them).
+    // Waits until the window handled it, so the click's own messages (posted
+    // before it) have run too.
+    let clear_focus = || {
+        let seen = FOCUS_CLEARED.load(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: posts to our own test window.
+        unsafe {
+            let _ = PostMessageW(Some(main), WM_CLEAR_FOCUS, WPARAM(0), LPARAM(0));
+        }
+        let start = std::time::Instant::now();
+        while FOCUS_CLEARED.load(std::sync::atomic::Ordering::SeqCst) == seen || thread_focus() != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the test window kept its focus"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // `main` is shown without being activated, and its thread holds no
+    // keyboard focus: the reported bug's state (an app in the background,
+    // Windows reports no focus). Typing finds the single visible writable
+    // RichEdit child (skipping hidden, password and read-only fields),
+    // delivers "Hello" without stealing foreground focus, and verifies arrival.
+    clear_focus();
+    b.input
+        .post(
+            &[PlannedEvent::Unicode { text: "Hello".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    assert_eq!(text_of(rich_rw), "Hello");
+    assert_eq!(unsafe { GetForegroundWindow() }.0 as isize, prev_fg);
+
+    // Showing a second writable field without clicking makes the target ambiguous.
+    unsafe {
+        let _ = ShowWindow(edit_extra, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE);
+    }
+    let err = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode { text: "ambig".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap_err();
+    assert!(err.starts_with("type_not_delivered: "), "{err}");
+
+    use freefall_client_core::lines::Button;
+    let center = |h: HWND| {
+        let mut r = windows::Win32::Foundation::RECT::default();
+        // SAFETY: plain rect read on our test control.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
+        }
+        ((r.left + r.right) as f64 / 2.0, (r.top + r.bottom) as f64 / 2.0)
+    };
+    let click = |h: HWND| {
+        let (x, y) = center(h);
+        [
+            PlannedEvent::MouseMove { x, y },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ]
+    };
+    // What the key target sees, for a failure message.
+    let state = |h: HWND| {
+        use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
+        let (x, y) = center(h);
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain queries on our own test windows.
+        let at = unsafe {
+            let _ = GetGUIThreadInfo(GetWindowThreadProcessId(main, None), &mut gui);
+            windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT {
+                x: x as i32,
+                y: y as i32,
+            })
+        };
+        format!(
+            "field {:?} main {:?} rich {:?}; at its center {:?}; focus {:?} caret {:?} active {:?}; fg {:?}",
+            h.0,
+            main.0,
+            rich_rw.0,
+            at.0,
+            gui.hwndFocus.0,
+            gui.hwndCaret.0,
+            gui.hwndActive.0,
+            unsafe { GetForegroundWindow() }.0,
+        )
+    };
+
+    // Clicking the second writable field routes typing there, leaving rich_rw untouched.
+    let before_click = state(edit_extra);
+    b.input
+        .post(&click(edit_extra), Mode::Background, Some(target))
+        .unwrap();
+    clear_focus();
+    let after_click = state(edit_extra);
+    b.input
+        .post(
+            &[PlannedEvent::Unicode { text: "xy".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    let typed = text_of(edit_extra);
+    if typed != "xy" {
+        // Does a classic Edit take WM_CHAR without focus at all?
+        // SAFETY: posts to our own test control.
+        unsafe {
+            let _ = PostMessageW(Some(edit_extra), 0x0102, WPARAM('q' as usize), LPARAM(1));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        panic!(
+            "edit_extra {:?} rich {:?}; before click: {before_click}; after click: {after_click}; \
+             a direct WM_CHAR q gives {:?}",
+            typed,
+            text_of(rich_rw),
+            text_of(edit_extra),
+        );
+    }
+    assert_eq!(text_of(rich_rw), "Hello");
+    assert_eq!(text_of(edit_ro), "fixed");
+
+    // A drag that goes down on the password field does not make it the key
+    // target (only click and double lines do, as the core's `clicked`):
+    // typing still goes to the field clicked last (public #1155 review).
+    let (px, py) = center(edit_pw);
+    b.input
+        .post(
+            &[
+                PlannedEvent::MouseMove { x: px, y: py },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseMove { x: px + 4.0, y: py },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    clear_focus();
+    b.input
+        .post(
+            &[PlannedEvent::Unicode { text: "z".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    assert_eq!(text_of(edit_extra), "xyz");
+
+    // Clicking the password field: the line is refused, nothing is typed
+    // there or moved on to another field.
+    b.input.post(&click(edit_pw), Mode::Background, Some(target)).unwrap();
+    clear_focus();
+    let err = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode {
+                text: "pw-secret".into(),
+            }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap_err();
+    assert_eq!(err, freefall_windows::winlist::MAY_BE_PASSWORD);
+    assert!(!err.contains("pw-secret"), "error must not leak typed text: {err}");
+    assert_eq!(text_of(edit_extra), "xyz");
+    assert_eq!(text_of(rich_rw), "Hello");
+
+    // Part of the text kept (EM_LIMITTEXT=3) is delivered, not a drop: a
+    // "not delivered" would invite typing it all again (public #1155 review).
+    b.input
+        .post(&click(edit_extra), Mode::Background, Some(target))
+        .unwrap();
+    clear_focus();
+    let empty_u16 = [0u16];
+    unsafe {
+        SendMessageW(
+            edit_extra,
+            WM_SETTEXT,
+            Some(WPARAM(0)),
+            Some(LPARAM(empty_u16.as_ptr() as isize)),
+        );
+        SendMessageW(edit_extra, EM_LIMITTEXT, Some(WPARAM(3)), Some(LPARAM(0)));
+    }
+    b.input
+        .post(
+            &[PlannedEvent::Unicode { text: "123456".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    assert_eq!(text_of(edit_extra), "123");
+    // A field whose text does not change at all fails, without the text.
+    let err = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode { text: "456".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap_err();
+    assert!(err.starts_with("type_not_delivered: "), "{err}");
+    assert!(!err.contains("456"), "error must not leak typed text: {err}");
+}

@@ -106,3 +106,56 @@ struct CompanionRecoveryTests {
         #expect(state.answer == "The invoice total is 120 EUR." && !state.answerIsProblem)
     }
 }
+
+/// Public #1445 (folded into the #1359 fix): tasks belong to one brain
+/// session. When it ends they are stopped, and a late update from it is ignored.
+extension CompanionRecoveryTests {
+    @Test func switchingFromGuideToDriveReconnectsBeforePushToTalk() {
+        let state = onboardingState()
+        state.driveConsent = true
+        state.mode = .guide
+        let first = session(state)
+        state.status = .connected
+        state.ensureBrain = { _, _ in }  // leave the new connection in progress
+
+        state.mode = .drive
+        #expect(state.effectiveMode == .drive)
+        #expect(state.status == .connecting)
+        first.events.disconnected("Old session closed")  // late, from the closed session
+        #expect(state.status == .connecting)
+        #expect(!state.live)
+    }
+
+    @Test func droppedSessionRetiresUnfinishedTasksAndIgnoresLateUpdates() {
+        let (state, _, _) = app()
+        let old = session(state)
+        old.events.connected(SessionCreated(session: "old"))
+        state.tasks = []
+        for phase in ["active", "queued", "done"] {
+            TaskBook.update(TaskUpdated(taskID: phase, state: phase, title: phase),
+                            session: "old", mode: "drive", in: &state.tasks)
+        }
+        #expect(state.current != nil)
+        old.events.disconnected("lost")
+        #expect(state.current == nil)
+        #expect(Set(state.tasks.map(\.state)) == ["done", "stopped"] && state.tasks.filter { $0.state == "stopped" }.count == 2)
+        old.events.task(TaskUpdated(taskID: "active", state: "active", title: "late"))  // the dropped session, still current
+        #expect(state.current == nil)
+        let next = session(state)
+        next.events.connected(SessionCreated(session: "next"))
+        old.events.task(TaskUpdated(taskID: "active", state: "active", title: "late"))  // the replaced session
+        #expect(state.current == nil)
+        #expect(state.tasks.count == 3)
+    }
+
+    @Test func aModeChangeStopsTheOldSessionsTasks() {
+        let state = onboardingState()
+        state.ensureBrain = { _, _ in }
+        let old = session(state)
+        old.events.connected(SessionCreated(session: "old"))
+        state.tasks = []
+        TaskBook.update(TaskUpdated(taskID: "1", state: "active", title: "open Notes"), session: "old", mode: "background", in: &state.tasks)
+        state.mode = state.mode == .guide ? .dryRun : .guide
+        #expect(state.current == nil && state.tasks.map(\.state) == ["stopped"])
+    }
+}

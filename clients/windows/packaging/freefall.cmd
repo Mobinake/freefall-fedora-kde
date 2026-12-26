@@ -25,7 +25,7 @@ rem the environment from elsewhere would make the client refuse every brain.
 set "FREEFALL_OWNER_TOKEN="
 set "FREEFALL_OWNER_BRAIN="
 if not exist "%CLIENT%" goto no_client
-"%CLIENT%" --fake >nul 2>&1
+"%CLIENT%" --fake 2>nul
 set "CODE=%errorlevel%"
 if "%CODE%"=="0" goto ready
 rem 3: another Freefall's brain answers and serves only the Freefall that
@@ -52,7 +52,7 @@ rem safety checker or speech-to-text (as the client's own brain start).
 start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted
 for /l %%i in (1,1,60) do (
   timeout /t 1 /nobreak >nul
-  "%CLIENT%" --fake >nul 2>&1 && goto ready
+  "%CLIENT%" --fake 2>nul && goto ready
 )
 echo The brain did not answer within a minute. Open the "Freefall brain"
 echo window on the taskbar to see why.
@@ -94,7 +94,7 @@ pause
 exit /b 1
 
 :ready
-echo Freefall is ready. Esc twice stops a task.
+echo Connected to the Freefall brain. Esc twice stops a task.
 echo The brain keeps running in its own window; close that window to stop it.
 echo.
 

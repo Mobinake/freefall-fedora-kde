@@ -268,6 +268,7 @@ public final class ClientSession {
     var capabilities: [String] {
         var c = Freefall.capabilities
         if overlay != nil {
+            c.append("say.stream")  // the bubble shows a say line's words as they stream
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
@@ -1104,6 +1105,12 @@ public final class ClientSession {
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
+        case EventType.sayPartial:
+            // Words of a say line still streaming: shown only, never spoken
+            // or logged; the complete `say` does both, as before.
+            if let p = try? env.payload(SayPartial.self) {
+                if p.withdrawn == true { overlay?.model.withdrawPartialSay() } else { overlay?.model.sayPartial(p.text) }
+            }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }

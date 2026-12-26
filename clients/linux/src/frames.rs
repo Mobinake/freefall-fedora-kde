@@ -42,6 +42,8 @@ pub enum Skip {
     Corrupted,
     /// Private mode: the picked window's frame was all black (not drawn yet).
     Undrawn,
+    /// A tiled (or implicit-layout) DMA-BUF that the GPU could not read back.
+    GpuRead,
 }
 
 impl Skip {
@@ -56,8 +58,89 @@ impl Skip {
             Skip::Undrawn => {
                 "the picked window has not been drawn yet (every frame was black), so Private mode sent nothing"
             }
+            Skip::GpuRead => {
+                "the compositor sent tiled DMA-BUF frames and the GPU could not read them back (Freefall needs \
+                 libEGL and libGLESv2 with EGL_EXT_image_dma_buf_import for those)"
+            }
         }
     }
+}
+
+// ------------------------------------------------------------------ DMA-BUF
+
+/// `DRM_FORMAT_MOD_LINEAR`: rows of pixels the CPU maps and copies itself.
+pub const MOD_LINEAR: u64 = 0;
+/// `DRM_FORMAT_MOD_INVALID`: an implicit layout that only the driver knows.
+pub const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// Whether buffers with `modifier` are one plane, the only kind imported
+/// here (one PipeWire data block, EGL plane 0). Compressed layouts carry an
+/// extra metadata plane: AMD's DCC, Intel's CCS. Unknown vendors are left
+/// out rather than guessed.
+pub fn single_plane(modifier: u64) -> bool {
+    const INTEL: u64 = 0x01;
+    const AMD: u64 = 0x02;
+    const NVIDIA: u64 = 0x03;
+    const AMD_DCC: u64 = 1 << 13;
+    match modifier >> 56 {
+        0 => modifier == MOD_LINEAR,
+        // X, Y, Yf and 4 tiled; every other Intel code is a CCS variant.
+        INTEL => matches!(modifier & 0x00ff_ffff_ffff_ffff, 1 | 2 | 3 | 9),
+        AMD => modifier & AMD_DCC == 0,
+        // Block-linear layouts, one plane each.
+        NVIDIA => true,
+        _ => false,
+    }
+}
+
+/// One single-plane DMA-BUF as PipeWire hands it over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufPlane {
+    pub fd: i32,
+    pub offset: u32,
+    pub stride: u32,
+    pub width: u32,
+    pub height: u32,
+    /// DRM fourcc of the buffer (`XR24` for BGRx and so on).
+    pub fourcc: u32,
+    pub modifier: u64,
+}
+
+/// Reads a DMA-BUF that is not plain rows (tiled, compressed or implicit)
+/// through the GPU, as rows of pixels.
+pub trait GpuReadback {
+    fn read(&mut self, plane: &DmaBufPlane) -> Result<RawFrame, String>;
+}
+
+/// How a DMA-BUF's pixels get out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaBufRoute {
+    /// Linear: mapped read-only and copied by the CPU.
+    Map,
+    /// Any other layout: through the GPU ([`GpuReadback`]), with this modifier.
+    Gpu(u64),
+}
+
+/// The route for a DMA-BUF under a format with `modifier` (None: the format
+/// named none, so the layout is implicit).
+pub fn dmabuf_route(modifier: Option<u64>) -> DmaBufRoute {
+    match modifier {
+        Some(MOD_LINEAR) => DmaBufRoute::Map,
+        Some(m) => DmaBufRoute::Gpu(m),
+        None => DmaBufRoute::Gpu(MOD_INVALID),
+    }
+}
+
+/// A frame from a DMA-BUF the CPU cannot read as rows, through `gpu`. No
+/// reader (no EGL on this desktop), a failed read, or a frame of another
+/// size than the plane is a skipped buffer, never garbage pixels.
+pub fn gpu_frame(plane: &DmaBufPlane, gpu: Option<&mut dyn GpuReadback>) -> Result<RawFrame, Skip> {
+    let frame = gpu.ok_or(Skip::GpuRead)?.read(plane).map_err(|_| Skip::GpuRead)?;
+    let fits = frame.width == plane.width
+        && frame.height == plane.height
+        && pixels::frame_bytes(frame.width as usize, frame.height as usize, frame.stride)
+            .is_some_and(|need| frame.data.len() >= need);
+    if fits { Ok(frame) } else { Err(Skip::GpuRead) }
 }
 
 #[derive(Default)]
@@ -218,6 +301,147 @@ mod tests {
         }
     }
 
+    /// `I915_FORMAT_MOD_X_TILED`, a real non-linear modifier.
+    const X_TILED: u64 = 0x0100_0000_0000_0001;
+    const XR24: u32 = u32::from_le_bytes(*b"XR24");
+
+    /// A stand-in for the GPU: it holds the bytes behind the DMA-BUF in a
+    /// tiled layout (tiles of TW x TH pixels, tile after tile, rows inside a
+    /// tile) and reads them back as rows, the way EGL plus glReadPixels does.
+    struct FakeGpu {
+        tiled: Vec<u8>,
+        reads: Vec<DmaBufPlane>,
+    }
+    const TW: usize = 4;
+    const TH: usize = 2;
+
+    fn tile_index(x: usize, y: usize, w: usize) -> usize {
+        let tiles_per_row = w / TW;
+        let tile = (y / TH) * tiles_per_row + x / TW;
+        (tile * TW * TH + (y % TH) * TW + x % TW) * 4
+    }
+
+    impl GpuReadback for FakeGpu {
+        fn read(&mut self, plane: &DmaBufPlane) -> Result<RawFrame, String> {
+            self.reads.push(*plane);
+            let (w, h) = (plane.width as usize, plane.height as usize);
+            let mut rows = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let at = tile_index(x, y, w);
+                    rows[(y * w + x) * 4..][..4].copy_from_slice(&self.tiled[at..at + 4]);
+                }
+            }
+            Ok(RawFrame {
+                width: plane.width,
+                height: plane.height,
+                stride: w * 4,
+                format: PixelFormat::RGBX,
+                data: rows,
+            })
+        }
+    }
+
+    #[test]
+    fn a_tiled_dma_buf_becomes_a_frame_through_the_gpu() {
+        // F02: a compositor that shares only tiled DMA-BUFs (public #967,
+        // #1977). The CPU would read tiles as garbage rows; the GPU reads them.
+        let (w, h) = (8usize, 4usize);
+        let pixel = |x: usize, y: usize| [x as u8 * 10, y as u8 * 10, 7, 0xff];
+        let mut tiled = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let at = tile_index(x, y, w);
+                tiled[at..at + 4].copy_from_slice(&pixel(x, y));
+            }
+        }
+        let plane = DmaBufPlane {
+            fd: 42,
+            offset: 0,
+            stride: 256,
+            width: w as u32,
+            height: h as u32,
+            fourcc: XR24,
+            modifier: X_TILED,
+        };
+        assert_eq!(dmabuf_route(Some(X_TILED)), DmaBufRoute::Gpu(X_TILED));
+        let mut gpu = FakeGpu {
+            tiled,
+            reads: Vec::new(),
+        };
+        let frame = gpu_frame(&plane, Some(&mut gpu)).expect("a frame");
+        assert_eq!(gpu.reads, [plane]);
+        assert_eq!([frame.width, frame.height], [8, 4]);
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(frame.data[(y * w + x) * 4..][..4], pixel(x, y), "pixel {x},{y}");
+            }
+        }
+        // It goes into the slot like any other frame.
+        let slot = FrameSlot::new();
+        slot.put(frame);
+        assert!(slot.wait_frame(Duration::from_millis(20)).is_ok());
+    }
+
+    #[test]
+    fn only_a_linear_dma_buf_is_read_by_the_cpu() {
+        assert_eq!(dmabuf_route(Some(MOD_LINEAR)), DmaBufRoute::Map);
+        // A format without a modifier that still brings a DMA-BUF: implicit layout.
+        assert_eq!(dmabuf_route(None), DmaBufRoute::Gpu(MOD_INVALID));
+    }
+
+    #[test]
+    fn only_single_plane_modifiers_are_offered() {
+        // Linear, Intel X/Y/Yf/4 tiled, AMD without DCC, NVIDIA block linear.
+        for m in [MOD_LINEAR, X_TILED, 0x0100_0000_0000_0002, 0x0100_0000_0000_0009] {
+            assert!(single_plane(m), "{m:#x}");
+        }
+        assert!(single_plane(0x0200_0000_0000_1e01)); // AMD GFX9 64K_S_X, no DCC bit
+        assert!(single_plane(0x0300_0000_0060_6015)); // NVIDIA 16Bx2 block linear
+        // Intel Y_TILED_CCS and 4_TILED_DG2_RC_CCS, AMD with DCC: an extra plane.
+        for m in [0x0100_0000_0000_0004, 0x0100_0000_0000_000a, 0x0200_0000_0000_3e01] {
+            assert!(!single_plane(m), "{m:#x}");
+        }
+        // The implicit layout and an unknown vendor (Arm AFBC) are not offered.
+        assert!(!single_plane(MOD_INVALID));
+        assert!(!single_plane(0x0800_0000_0000_0001));
+    }
+
+    #[test]
+    fn without_a_working_gpu_a_tiled_buffer_is_skipped_with_the_reason() {
+        let plane = DmaBufPlane {
+            fd: 3,
+            offset: 0,
+            stride: 32,
+            width: 8,
+            height: 4,
+            fourcc: XR24,
+            modifier: X_TILED,
+        };
+        assert_eq!(gpu_frame(&plane, None), Err(Skip::GpuRead));
+        struct Broken;
+        impl GpuReadback for Broken {
+            fn read(&mut self, _: &DmaBufPlane) -> Result<RawFrame, String> {
+                Err("eglCreateImageKHR failed".into())
+            }
+        }
+        assert_eq!(gpu_frame(&plane, Some(&mut Broken)), Err(Skip::GpuRead));
+        // A reader that returns another size is not trusted either.
+        struct Wrong;
+        impl GpuReadback for Wrong {
+            fn read(&mut self, _: &DmaBufPlane) -> Result<RawFrame, String> {
+                Ok(RawFrame {
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    format: PixelFormat::RGBX,
+                    data: vec![1; 64],
+                })
+            }
+        }
+        assert_eq!(gpu_frame(&plane, Some(&mut Wrong)), Err(Skip::GpuRead));
+    }
+
     #[test]
     fn private_slot_never_serves_an_undrawn_window_frame() {
         // The compositor's first buffers for a window are all black.
@@ -302,6 +526,7 @@ mod tests {
             (Skip::NotMapped, "DMA-BUF"),
             (Skip::ShortBuffer, "smaller than the negotiated"),
             (Skip::Corrupted, "corrupted"),
+            (Skip::GpuRead, "tiled DMA-BUF"),
         ] {
             let slot = FrameSlot::new();
             slot.skip(skip);

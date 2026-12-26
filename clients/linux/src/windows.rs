@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo, is_password_manager, visible_vaults};
+use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo, is_password_manager, visible_vaults_for};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct X11Window {
@@ -50,25 +50,39 @@ pub fn owned(windows: &[X11Window], probe: &dyn ProcessProbe) -> Vec<Owned> {
 /// (privacy::is_password_manager), by the names their app goes by (`names`:
 /// /proc name, executable, WM_CLASS) and the window title. `windows` is in
 /// stacking order, bottom to top; a window above covers a vault only when
-/// `covers` says it is opaque (privacy::visible_vaults). Frames black the
-/// parts out, in full screen and in Private mode.
-pub fn password_manager_rects(
+/// `covers` says it is opaque (privacy::visible_vaults_for). Frames black the
+/// parts out, in full screen and in Private mode. With `target_pid` (Private
+/// mode), a vault of that process is covered only by its own windows: other
+/// apps' windows are not in the frame.
+pub fn password_manager_rects_for(
     windows: &[X11Window],
+    target_pid: Option<u32>,
     names: &dyn Fn(&X11Window) -> Vec<String>,
     title: &dyn Fn(u32) -> String,
     covers: &dyn Fn(&X11Window) -> bool,
 ) -> Vec<[f64; 4]> {
     let shown = |w: &X11Window| w.viewable && !w.hidden && w.rect[2] > 0 && w.rect[3] > 0;
     let front_to_back: Vec<&X11Window> = windows.iter().rev().collect();
-    visible_vaults(
+    visible_vaults_for(
         &front_to_back,
         |w| {
             let title = title(w.id);
             shown(w) && names(w).iter().any(|n| is_password_manager(n, &title))
         },
         |w| shown(w) && covers(w),
+        |w| target_pid.is_some_and(|pid| w.pid == Some(pid)),
+        target_pid.is_some(),
         |w| w.rect.map(|v| v as f64),
     )
+}
+
+pub fn password_manager_rects(
+    windows: &[X11Window],
+    names: &dyn Fn(&X11Window) -> Vec<String>,
+    title: &dyn Fn(u32) -> String,
+    covers: &dyn Fn(&X11Window) -> bool,
+) -> Vec<[f64; 4]> {
+    password_manager_rects_for(windows, None, names, title, covers)
 }
 
 pub fn infos(owned: &[Owned]) -> Vec<WindowInfo> {
@@ -341,6 +355,61 @@ mod tests {
             password_manager_rects(&list, &names, &title, &opaque),
             vec![[0.0, 0.0, 200.0, 300.0]]
         );
+    }
+
+    #[test]
+    fn private_mode_target_vaults_are_not_covered_by_other_apps_windows() {
+        let w = |id: u32, pid: u32, rect: [i32; 4]| X11Window {
+            id,
+            frame: id,
+            pid: Some(pid),
+            rect,
+            offset: [0, 0],
+            viewable: true,
+            hidden: false,
+        };
+        // Bottom to top: 1Password (pid 10) under an opaque FixtureApp
+        // window (pid 11). Scoped to pid 10, the other app covers nothing.
+        let names =
+            |x: &X11Window| -> Vec<String> { vec![if x.pid == Some(10) { "1password" } else { "FixtureApp" }.into()] };
+        let title = |_| String::new();
+        let partial = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [200, 0, 600, 400])];
+        assert_eq!(
+            password_manager_rects_for(&partial, Some(10), &names, &title, &|_| true),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+        let covered = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [0, 0, 400, 300])];
+        assert_eq!(
+            password_manager_rects_for(&covered, Some(10), &names, &title, &|_| true),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+        assert!(password_manager_rects(&covered, &names, &title, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn private_mode_normal_target_still_covers_a_background_vault() {
+        let w = |id: u32, pid: u32, rect: [i32; 4]| X11Window {
+            id,
+            frame: id,
+            pid: Some(pid),
+            rect,
+            offset: [0, 0],
+            viewable: true,
+            hidden: false,
+        };
+        // Bottom to top: 1Password (pid 10), then the FixtureApp target
+        // (pid 11) over its right half. The target is in the frame, so it
+        // still covers the vault; the left half is blacked out.
+        let names =
+            |x: &X11Window| -> Vec<String> { vec![if x.pid == Some(10) { "1password" } else { "FixtureApp" }.into()] };
+        let title = |_| String::new();
+        let partial = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [200, 0, 600, 400])];
+        assert_eq!(
+            password_manager_rects_for(&partial, Some(11), &names, &title, &|_| true),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+        let covered = vec![w(1, 10, [0, 0, 400, 300]), w(2, 11, [-10, -10, 500, 500])];
+        assert!(password_manager_rects_for(&covered, Some(11), &names, &title, &|_| true).is_empty());
     }
 
     #[test]

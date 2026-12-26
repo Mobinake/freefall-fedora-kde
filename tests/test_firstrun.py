@@ -17,6 +17,7 @@ from freefall.cli import (
     doctor_fixes,
     doctor_notes,
     exit_with_app,
+    interpreter_line,
     main,
     selected_key_report,
     serve_notes,
@@ -122,6 +123,26 @@ def test_openai_responses_key(monkeypatch, env):
     else:
         assert cfg.decider == "local"
         assert "NOT set" in report and "needs OPENAI_API_KEY" in notes
+
+
+def test_serve_dictates_with_gemini_when_it_is_the_only_key(monkeypatch):
+    """Onboarding with only a Gemini key used to leave push to talk on the
+    OpenAI default, so every press ended in "Voice needs an API key for OpenAI"."""
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    cfg = Config(provider="gemini:gemini-3.1-flash-lite", decider="local")
+    assert any("using gemini:gemini-3.5-flash-lite" in n for n in serve_notes(cfg))
+    assert cfg.stt == "gemini:gemini-3.5-flash-lite"
+    other = Config(provider="fake:demo", decider="local")  # a Gemini key alone never picks Google for voice
+    serve_notes(other)
+    assert other.stt == "off"  # main: a speech-to-text without its key is off
+    chosen = Config(provider="gemini:gemini-3.1-flash-lite", decider="local", stt="whisper-local")
+    serve_notes(chosen)  # a speech-to-text set on purpose is kept
+    assert chosen.stt == "whisper-local"
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    cfg = Config(provider="gemini:gemini-3.1-flash-lite", decider="local")
+    serve_notes(cfg)
+    assert cfg.stt == Config().stt
 
 
 def test_serve_dictates_with_deepseek_only_when_it_is_the_planner(monkeypatch):
@@ -237,8 +258,9 @@ def test_serve_parser_accepts_provider_flags():
 
 
 def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
-    async def fake_serve(*args, **kwargs):
-        return None
+    async def fake_serve(*args, on_listening=None, **kwargs):
+        if on_listening is not None:
+            on_listening()
 
     monkeypatch.setattr("freefall.server.serve", fake_serve)
     for value in ("off", "none"):
@@ -372,7 +394,39 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
 
     monkeypatch.setattr(server, "serve", busy)
     assert main(["serve", "--port", "8799", "--provider", "fake:demo"]) == 2
-    assert "port 8799 is already in use" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "port 8799 is in use by another program" in err and "--port 8800" in err
+
+
+def test_a_port_held_by_another_program_says_so_and_never_listening(monkeypatch, tmp_path, capsys):
+    """#1048: Docker Desktop held 8765, and the brain printed "listening" before it failed."""
+    import socket
+
+    import freefall.server as server
+
+    monkeypatch.setattr(server, "socket_path", lambda port: tmp_path / "control.sock")
+    held = socket.socket()
+    held.bind(("127.0.0.1", 0))
+    held.listen(1)
+    port = held.getsockname()[1]
+    try:
+        assert main(["serve", "--port", str(port), "--provider", "fake:demo", "--decider", "local"]) == 2
+    finally:
+        held.close()
+    out, err = capsys.readouterr()
+    assert "listening" not in out and "listening" not in err
+    assert f"port {port} is in use by another program" in err and f"--port {port + 1}" in err
+
+
+def test_bundled_brain_python_needs_no_manifest(tmp_path):
+    # The Windows MSI ships brain/python without the macOS manifest (#1048).
+    prefix = tmp_path / "brain" / "python"
+    line = interpreter_line(str(prefix / "python.exe"), str(prefix), str(prefix))
+    assert "bundled" in line and "not bundled" not in line
+    (tmp_path / "brain").mkdir()
+    (tmp_path / "brain" / "manifest.json").write_text("{}")
+    line = interpreter_line(str(prefix / "python.exe"), str(prefix), str(prefix))
+    assert "bundled in Freefall.app" in line
 
 
 def test_cli_refuses_live_with_scripted_model(capsys):

@@ -46,7 +46,12 @@ Tools:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {_LIVE_MOD}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
-  To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  To fill a field: click @"the field", then type "text", then press enter if it should submit.{
+    ""
+    if sys.platform == "win32"
+    else '''
+  To launch an app or bring it to the front: open "App Name" (open "Notes"). Never press cmd+space or cmd+tab: app search and the app switcher are refused in Background mode.'''
+}
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -73,7 +78,8 @@ HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 TOOLS = [
     ToolSpec(
         "act",
-        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
+        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait; on a Mac open "App Name" '
+        'to launch or switch apps). Use @"description" or a find ref instead of coordinates.',
         {
             "type": "object",
             "properties": {
@@ -659,6 +665,12 @@ class LiveAgent:
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
+        # The brain console (brain.log) shows each Live tool call and how it
+        # ended (public #1359): never its arguments, which can hold typed text.
+        # An error can quote the line (`type "..." (denied: ...)`): quoted text is left out.
+        err = re.sub(r'"[^"]*"', '"..."', str(result.get("error", "")))[:160]
+        outcome = "ok" if result.get("ok", True) else f"error: {err}"
+        print(f"live tool {ev.name}: {outcome} ({round((done - t0) * 1000)} ms)", flush=True)
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -849,13 +861,14 @@ class LiveAgent:
                 t = await s.start(text, user=False)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
-            watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
+            watcher = asyncio.create_task(self._watch_delegate(t["task_id"], t.get("list")))
             self.tasks.add(watcher)
             watcher.add_done_callback(self.tasks.discard)
             return {
                 "ok": True,
                 "task_id": t["task_id"],
                 "state": t["state"],
+                **({"list": t["list"]} if t.get("list") else {}),  # a task list: every task id, in order
                 "note": "the planner is working; you will get a note when it ends",
             }
         if op == "add":
@@ -867,13 +880,42 @@ class LiveAgent:
             return {"ok": True}
         return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
 
-    async def _watch_delegate(self, task_id: int) -> None:
-        job = self.s.job
-        if job is not None:
-            await asyncio.gather(job, return_exceptions=True)
-        d = self.s.describe(self.s.tasks.get(task_id))
-        note = (d.get("notes") or [""])[-1]
-        await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
+    async def _watch_delegate(self, task_id: int, listed: list[int] | None = None) -> None:
+        """Wait for the delegated task, or the whole task list it started;
+        cancelled (Live closed, its tools stopped), it stops them too."""
+        s = self.s
+        job = s.job
+        if not listed:
+            if job is not None:
+                await asyncio.gather(job, return_exceptions=True)  # a cancel here cancels the job
+            d = s.describe(s.tasks.get(task_id))
+            note = (d.get("notes") or [""])[-1]
+            await self.backend.send_text(
+                f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500]
+            )
+            return
+        runner = s.list_job
+        try:
+            if runner is not None:
+                await asyncio.shield(runner)
+        except asyncio.CancelledError:
+            # The list first (so no next task starts), then the task it runs:
+            # every task of it ends stopped, as for a single delegated task.
+            if runner is not None and not runner.done():
+                runner.cancel()
+            if s.list_job is runner and s.job is not None and not s.job.done():
+                s.job.cancel()
+            raise
+        except Exception:
+            pass  # the list reports its own failure
+        parts = []
+        for tid in listed:
+            if (t := s.tasks.get(tid)) is None:
+                continue
+            d = s.describe(t)
+            note = (d.get("notes") or [""])[-1]
+            parts.append(f"#{tid} {d['state']}" + (f": {note}" if note else ""))
+        await self.backend.send_text(("[Freefall note] Delegated task list ended. " + "; ".join(parts))[:500])
 
     # ----------------------------------------------------------------- report
     def summary(self) -> dict[str, Any]:

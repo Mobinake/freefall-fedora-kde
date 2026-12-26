@@ -1016,7 +1016,7 @@ def test_prose_and_ordinary_windows_commands_pass(monkeypatch, text):
 )
 def test_start_after_at_assignment_and_cmd_keywords_is_denied(monkeypatch, text):
     """main matched start anywhere; a command position must keep these
-    (the second Windows review round on #420)."""
+    (the second Windows review of #420)."""
     from freefall.commands import Command
 
     as_brain_host(monkeypatch, "windows")
@@ -1176,7 +1176,7 @@ def test_ring_wait_for_change():
 
 # $'...' inside $(...), `...`, ${...} and here-documents, wherever they stand
 # (inside double quotes, after a decoy $' in quotes): bash decodes them there
-# (review of #340, round 3). Each runs a denied command in bash 5.2.
+# (review of #340). Each runs a denied command in bash 5.2.
 @pytest.mark.parametrize(
     ("text", "action"),
     [

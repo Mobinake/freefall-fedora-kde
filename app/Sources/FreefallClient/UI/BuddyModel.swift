@@ -30,20 +30,27 @@ public final class BuddyModel: ObservableObject {
         public var text: String
         public var style: Style
         public var start: Double
+        /// The words so far of a say line still streaming (`say.partial`):
+        /// it stays up, without fading, until its complete line replaces it.
+        public var partial = false
+        /// Seconds per typed-on character for a text of `count` characters.
+        public static func perChar(_ count: Int) -> Double { min(0.022, 0.9 / Double(max(1, count))) }
         /// Characters visible at `time` (type-on 22 ms per char, capped 0.9 s).
         public func visible(at time: Double) -> Int {
             guard style == .say else { return text.count }
-            let per = min(0.022, 0.9 / Double(max(1, text.count)))
-            return min(text.count, max(0, Int((time - start) / per)))
+            return min(text.count, max(0, Int((time - start) / Self.perChar(text.count))))
         }
         public func expired(at time: Double) -> Bool {
             guard style == .say else { return false }
+            if partial { return time > start + Self.partialLimit }  // its line never came
             let typed = min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
             return time > start + typed + 3 + 0.04 * words + Theme.Duration.slow
         }
+        /// Streamed words with no complete line after this long are gone (a lost connection).
+        public static let partialLimit = 30.0
         public func opacity(at time: Double) -> Double {
-            guard style == .say else { return 1 }
+            guard style == .say, !partial else { return 1 }
             let typed = min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
             let fadeStart = start + typed + 3 + 0.04 * words
@@ -155,7 +162,28 @@ public final class BuddyModel: ObservableObject {
     /// A few plain words on the pill: 40 characters at most, never cut mid-word.
     public func showError(_ text: String) { set(state: .error, text: CompanionNotice.fit(text)) }
 
-    public func say(_ text: String) { bubble = Bubble(text: text, style: .say, start: Self.now) }
+    public func say(_ text: String, at now: Double = BuddyModel.now) {
+        bubble = Bubble(text: text, style: .say, start: continued(text, at: now) ?? now)
+    }
+
+    /// The words so far of a say line still streaming: the same bubble, its
+    /// type-on going on from where it is as more words (and then the complete
+    /// line, `say`) arrive.
+    public func sayPartial(_ text: String, at now: Double = BuddyModel.now) {
+        bubble = Bubble(text: text, style: .say, start: continued(text, at: now) ?? now, partial: true)
+    }
+
+    /// The streamed words' line did not run: they go, as if never shown.
+    public func withdrawPartialSay() { if bubble?.partial == true { bubble = nil } }
+
+    /// The start that keeps a streaming bubble's typed-on characters where
+    /// they are when `text` (which begins with them) replaces its text; nil
+    /// when there is no such bubble and `text` starts a new one.
+    func continued(_ text: String, at now: Double) -> Double? {
+        guard let b = bubble, b.partial, b.style == .say, text.hasPrefix(b.text) else { return nil }
+        // Half a character in, so rounding never takes one back.
+        return now - (Double(b.visible(at: now)) + 0.5) * Bubble.perChar(text.count)
+    }
     public func transcript(_ text: String) { bubble = Bubble(text: text, style: .transcript, start: Self.now) }
 
     /// Who answered the confirmation pill; logged with every approval.

@@ -12,6 +12,8 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +21,14 @@ use serde::{Deserialize, Serialize};
 pub const FILE: &str = "client-consent.json";
 
 /// Shows the question and reads the answer; None when no one can answer.
-pub type Ask = Box<dyn FnMut(&str) -> Option<String>>;
+/// While the answer is pending it calls `idle` again and again: the runner
+/// reads the brain socket there, so the brain's keepalive pings are answered
+/// and a user who takes a minute to read the question does not lose the
+/// session (public #2555).
+pub type Ask = Box<dyn FnMut(&str, &mut dyn FnMut()) -> Option<String>>;
+
+/// How long the terminal question waits for a line before calling `idle`.
+const IDLE_EVERY: Duration = Duration::from_millis(50);
 
 /// Names the recipients and asks for a yes, once per recipient set.
 pub struct Gate {
@@ -79,8 +88,14 @@ impl Gate {
 
     /// Ok once the user accepted every name in `recipients` (now or on an
     /// earlier run); an error, and no frame, otherwise. `output` gets the
-    /// line that says which way it went.
-    pub fn check(&mut self, recipients: &[String], output: &mut dyn FnMut(String)) -> Result<(), String> {
+    /// line that says which way it went. `idle` runs while the question waits
+    /// for an answer (see [`Ask`]).
+    pub fn check(
+        &mut self,
+        recipients: &[String],
+        output: &mut dyn FnMut(String),
+        idle: &mut dyn FnMut(),
+    ) -> Result<(), String> {
         let before = self.accepted();
         let new: Vec<&String> = recipients
             .iter()
@@ -113,7 +128,7 @@ impl Gate {
                  while this run lasts.{changed} No screen is sent before you accept. \
                  Press Enter to accept, or type n and Enter to stop: "
             );
-            let answer = (self.ask)(&question);
+            let answer = (self.ask)(&question, idle);
             let yes = answer.as_deref().is_some_and(|a| {
                 let a = a.trim().to_ascii_lowercase();
                 a.is_empty() || a == "y" || a == "yes"
@@ -174,18 +189,37 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// The question on stderr, the answer from stdin; None when stdin is not a
-/// terminal (a menu entry, a pipe) or at end of input.
-fn ask_terminal(question: &str) -> Option<String> {
-    let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
+/// terminal (a menu entry, a pipe) or at end of input. The line is read on a
+/// thread of its own so `idle` keeps running while the user reads.
+fn ask_terminal(question: &str, idle: &mut dyn FnMut()) -> Option<String> {
+    if !std::io::stdin().is_terminal() {
         return None;
     }
     eprint!("{question}");
     let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    match stdin.lock().read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line),
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("consent-answer".into())
+        .spawn(move || {
+            let mut line = String::new();
+            let answer = match std::io::stdin().lock().read_line(&mut line) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => Some(line),
+            };
+            let _ = tx.send(answer);
+        })
+        .ok()?;
+    wait_for_answer(&rx, idle)
+}
+
+/// The answer from `rx`, calling `idle` every [`IDLE_EVERY`] until it comes.
+fn wait_for_answer(rx: &std::sync::mpsc::Receiver<Option<String>>, idle: &mut dyn FnMut()) -> Option<String> {
+    loop {
+        match rx.recv_timeout(IDLE_EVERY) {
+            Ok(answer) => return answer,
+            Err(RecvTimeoutError::Timeout) => idle(),
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
     }
 }
 
@@ -211,7 +245,7 @@ mod tests {
         let log = asked.clone();
         let mut answers: Vec<Option<String>> = answers.iter().map(|a| a.map(String::from)).collect();
         answers.reverse();
-        let ask = Box::new(move |q: &str| {
+        let ask = Box::new(move |q: &str, _idle: &mut dyn FnMut()| {
             log.borrow_mut().push(q.to_string());
             answers.pop().flatten()
         });
@@ -224,18 +258,21 @@ mod tests {
         let path = d.join(".freefall").join(FILE);
         let mut out = Vec::new();
         let (mut g, asked) = gate(&path, false, &[Some("\n"), Some("")]);
-        g.check(&names(&["Anthropic"]), &mut |l| out.push(l)).unwrap();
+        g.check(&names(&["Anthropic"]), &mut |l| out.push(l), &mut || {})
+            .unwrap();
         assert_eq!(asked.borrow().len(), 1);
         assert!(asked.borrow()[0].contains("to Anthropic"), "{:?}", asked.borrow());
         // The same set on a later run: no question.
-        g.check(&names(&["Anthropic"]), &mut |l| out.push(l)).unwrap();
+        g.check(&names(&["Anthropic"]), &mut |l| out.push(l), &mut || {})
+            .unwrap();
         assert_eq!(asked.borrow().len(), 1);
         // A hosted safety check adds OpenAI: ask again, naming what is new.
-        g.check(&names(&["Anthropic", "OpenAI"]), &mut |l| out.push(l)).unwrap();
+        g.check(&names(&["Anthropic", "OpenAI"]), &mut |l| out.push(l), &mut || {})
+            .unwrap();
         assert_eq!(asked.borrow().len(), 2);
         assert!(asked.borrow()[1].contains("OpenAI is new"), "{:?}", asked.borrow());
         // A subset of what was accepted is covered.
-        g.check(&names(&["OpenAI"]), &mut |l| out.push(l)).unwrap();
+        g.check(&names(&["OpenAI"]), &mut |l| out.push(l), &mut || {}).unwrap();
         assert_eq!(asked.borrow().len(), 2);
         assert!(out[0].starts_with("consent: accepted for Anthropic"), "{out:?}");
         assert!(out[1].contains("earlier run"), "{out:?}");
@@ -255,9 +292,9 @@ mod tests {
         let d = dir("refuse");
         let path = d.join(FILE);
         let (mut g, _) = gate(&path, false, &[None, Some("n\n")]);
-        let err = g.check(&names(&["OpenAI"]), &mut |_| {}).unwrap_err();
+        let err = g.check(&names(&["OpenAI"]), &mut |_| {}, &mut || {}).unwrap_err();
         assert!(err.starts_with("no screen sent") && err.contains("--yes"), "{err}");
-        let err = g.check(&names(&["OpenAI"]), &mut |_| {}).unwrap_err();
+        let err = g.check(&names(&["OpenAI"]), &mut |_| {}, &mut || {}).unwrap_err();
         assert_eq!(err, "no screen sent: you did not accept");
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -268,12 +305,12 @@ mod tests {
         let d = dir("local");
         let path = d.join(FILE);
         let (mut g, asked) = gate(&path, false, &[None]);
-        assert!(g.check(&[], &mut |_| {}).is_err());
+        assert!(g.check(&[], &mut |_| {}, &mut || {}).is_err());
         assert!(asked.borrow()[0].contains("names no hosted service"));
         let (mut g, _) = gate(&path, false, &[Some("y\n")]);
-        g.check(&[], &mut |_| {}).unwrap();
+        g.check(&[], &mut |_| {}, &mut || {}).unwrap();
         let (mut g, asked) = gate(&path, false, &[]);
-        g.check(&[], &mut |_| {}).unwrap();
+        g.check(&[], &mut |_| {}, &mut || {}).unwrap();
         assert!(asked.borrow().is_empty(), "accepted once");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -284,11 +321,11 @@ mod tests {
         let path = d.join(FILE);
         let (mut g, asked) = gate(&path, true, &[]);
         let mut out = Vec::new();
-        g.check(&names(&["Google"]), &mut |l| out.push(l)).unwrap();
+        g.check(&names(&["Google"]), &mut |l| out.push(l), &mut || {}).unwrap();
         assert!(asked.borrow().is_empty());
         assert_eq!(out, ["consent: accepted with --yes for Google"]);
         let (mut g, asked) = gate(&path, false, &[]);
-        g.check(&names(&["Google"]), &mut |_| {}).unwrap();
+        g.check(&names(&["Google"]), &mut |_| {}, &mut || {}).unwrap();
         assert!(asked.borrow().is_empty());
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -300,12 +337,12 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(&path, b"{not json").unwrap();
         let (mut g, asked) = gate(&path, false, &[None]);
-        assert!(g.check(&names(&["OpenAI"]), &mut |_| {}).is_err());
+        assert!(g.check(&names(&["OpenAI"]), &mut |_| {}, &mut || {}).is_err());
         assert_eq!(asked.borrow().len(), 1, "an unreadable file is no yes");
         let (mut g, _) = gate(&path, false, &[Some("")]);
-        g.check(&names(&["OpenAI"]), &mut |_| {}).unwrap();
+        g.check(&names(&["OpenAI"]), &mut |_| {}, &mut || {}).unwrap();
         let (mut g, asked) = gate(&path, false, &[]);
-        g.check(&names(&["OpenAI"]), &mut |_| {}).unwrap();
+        g.check(&names(&["OpenAI"]), &mut |_| {}, &mut || {}).unwrap();
         assert!(asked.borrow().is_empty(), "the new yes replaced it");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -317,14 +354,33 @@ mod tests {
         let mut out = Vec::new();
         let (g, asked) = gate(&path, false, &[None, Some("")]);
         let mut g = g.sharing("Freefall is sharing your full screen".into());
-        assert!(g.check(&names(&["OpenAI"]), &mut |l| out.push(l)).is_err());
+        assert!(g.check(&names(&["OpenAI"]), &mut |l| out.push(l), &mut || {}).is_err());
         assert!(out.is_empty(), "{out:?}");
         assert!(asked.borrow()[0].contains("No screen is sent before you accept"));
-        g.check(&names(&["OpenAI"]), &mut |l| out.push(l)).unwrap();
+        g.check(&names(&["OpenAI"]), &mut |l| out.push(l), &mut || {}).unwrap();
         assert_eq!(
             out,
             ["consent: accepted for OpenAI", "Freefall is sharing your full screen"]
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_slow_answer_keeps_calling_idle_until_it_comes() {
+        // public #2555: the terminal question used to block in read_line, so
+        // nothing read the brain socket and its keepalive closed the session.
+        let (tx, rx) = channel();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            tx.send(Some("\n".to_string())).unwrap();
+        });
+        let mut idles = 0;
+        assert_eq!(wait_for_answer(&rx, &mut || idles += 1).as_deref(), Some("\n"));
+        answer.join().unwrap();
+        assert!(idles >= 4, "idle ran {idles} times in 400 ms");
+        // The reader thread gone without an answer: no one answered.
+        let (tx, rx) = channel::<Option<String>>();
+        drop(tx);
+        assert_eq!(wait_for_answer(&rx, &mut || {}), None);
     }
 }

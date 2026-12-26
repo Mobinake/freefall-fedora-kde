@@ -36,6 +36,14 @@ def test_the_committed_page_is_what_the_raw_runs_render(report):
     )
 
 
+@pytest.mark.parametrize("previous", [[], [{}], [{"model_frames": None}]])
+def test_frame_comparisons_distinguish_missing_from_zero(report, previous):
+    step = report.Step("run", "title", "change", watch=(("search", "model_frames"),))
+    before = {"results": {"search": previous}}
+    now = {"results": {"search": [{}, {"model_frames": 0}, {"model_frames": 4}]}}
+    assert report.changes(step, now, before) == ["- `search` frames to model per run: - before, 2.0 now."]
+
+
 def test_command_keeps_nondefault_timings(report):
     args = dict(stt_ms=10, ttft_ms=50.5, decide_ms=15, jitter=0, exec_ms=5, render_ms=20, ax_ms=12, timeout=6)
     words = report.command(args).split()

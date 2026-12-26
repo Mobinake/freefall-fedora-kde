@@ -35,51 +35,14 @@ from ..config import Config, split_spec
 from ..platforms import THIS_COMPUTER
 from ..providers._http import _safe_error_text, client
 from ..redact import redact
-from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
-LOCAL_VENDOR = "whisper-local"
+# LANGUAGES and voice_stays_local are still imported from here; they live
+# where the brain can read them at start without the HTTP clients.
+from .languages import LANGUAGES, language_name, normalize_language  # noqa: F401
+from .local_speech import LOCAL_VENDOR, LocalSpeechError, LocalTranscription, is_local, voice_stays_local  # noqa: F401
+
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
 LOCAL_DEFAULT_MODEL = "whisper-1"  # whisper.cpp ignores the name; faster-whisper servers want a real one
-
-# Codes for the languages the docs and the app offer. Any ISO 639-1 code works.
-LANGUAGES = {
-    "en": "English",
-    "es": "Spanish",
-    "fr": "French",
-    "de": "German",
-    "pt": "Portuguese",
-    "ar": "Arabic",
-    "hi": "Hindi",
-    "zh": "Chinese",
-    "ja": "Japanese",
-    "ko": "Korean",
-    "ru": "Russian",
-    "it": "Italian",
-    "nl": "Dutch",
-    "pl": "Polish",
-    "tr": "Turkish",
-    "uk": "Ukrainian",
-}
-_CODE = re.compile(r"^[a-z]{2,3}$")
-
-
-def normalize_language(code: str | None) -> str:
-    """ "es", "ES", "pt-BR", "pt_BR" -> "es", "es", "pt", "pt". "" or "auto" -> "".
-
-    Whisper takes the bare ISO 639-1 code; the region only matters to the
-    planner, which reads the same language either way."""
-    raw = (code or "").strip().lower().replace("_", "-")
-    if raw in {"", "auto", "detect"}:
-        return ""
-    base = raw.split("-", 1)[0]
-    if not _CODE.match(base):
-        raise ValueError(f"unknown language {code!r}: use an ISO 639-1 code such as es, fr or pt-BR, or auto")
-    return base
-
-
-def language_name(code: str | None) -> str:
-    base = normalize_language(code)
-    return LANGUAGES.get(base, base)
 
 
 VENDOR_LABELS = {
@@ -473,13 +436,6 @@ class FakeSTT:
         secs = len(pcm) / 2 / rate
         n = max(1, min(len(words), int(secs * 3)))
         return " ".join(words[:n])
-
-
-def voice_stays_local(config: Config) -> bool:
-    """True when speech-to-text is the loopback Whisper server or a speech
-    model the brain runs itself ("Voice stays on this Mac"). Live mode, which
-    streams the mic to its model, is refused then."""
-    return split_spec(config.stt)[0] == LOCAL_VENDOR or is_local(config.stt)
 
 
 def make_stt(spec: str, config: Config) -> STT:

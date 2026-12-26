@@ -160,7 +160,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent.
+        A task list: `text` with one numbered or bulleted line per task (two or more) runs them
+        one after another, each checked and confirmed on its own; `list` holds every task_id.
+        A failed task stops the list unless a line says "keep going if one fails"; the tasks
+        that did not start end "stopped" with a note. While a task runs this refuses as busy."""
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()

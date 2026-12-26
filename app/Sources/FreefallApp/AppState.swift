@@ -356,6 +356,12 @@ final class AppState: ObservableObject {
     @Published var listening = false
     @Published var live = false
     @Published var liveDetail: String?
+    /// Why the last Live start failed, from the brain's live.state; shown
+    /// under the Live switch until Live is turned on again.
+    @Published var liveError: String?
+    /// The brain said Live is on (live.state on=true) since the last start:
+    /// a later on=false with an error is a dropped session, not a failed start.
+    var liveRan = false
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
         didSet {
@@ -458,6 +464,8 @@ final class AppState: ObservableObject {
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String?
+    /// Set once in init: see `saveHistory`.
+    var persistsHistory = true
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
@@ -538,7 +546,10 @@ final class AppState: ObservableObject {
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
-        tasks = HistoryStore.load()
+        // Only the app's own store reads and writes the task history file: a
+        // test's AppState never touches the user's history (public #1445).
+        persistsHistory = store === AppState.store
+        tasks = persistsHistory ? HistoryStore.load() : []
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
@@ -553,6 +564,7 @@ final class AppState: ObservableObject {
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        retireUnfinishedTasks()  // tasks left running at the last quit: the brain that ran them is gone
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -766,6 +778,33 @@ final class AppState: ObservableObject {
 
     // MARK: - Session
 
+    /// Writes the task history file, for the app's own store only (`persistsHistory`).
+    private func saveHistory() {
+        if persistsHistory { HistoryStore.save(tasks, session: brainSession) }
+    }
+
+    /// Tasks belong to one brain session and cannot resume on a new
+    /// connection: when it ends (a reconnect, a mode change, a lost
+    /// connection, or a new launch), an active or queued task is stopped
+    /// instead of showing as running forever (public #1445).
+    func retireUnfinishedTasks() {
+        brainSession = nil
+        var changed = false
+        for i in tasks.indices where tasks[i].state == "active" || tasks[i].state == "queued" {
+            tasks[i].state = "stopped"
+            changed = true
+        }
+        if changed { saveHistory() }
+    }
+
+    /// Close the current session, if any, and retire its unfinished tasks.
+    private func closeSession() {
+        let old = session
+        session = nil
+        old?.close()
+        retireUnfinishedTasks()
+    }
+
     private var connectionAttempt = UUID()
 
     /// Start the local brain if needed (and allowed), then open the session.
@@ -774,8 +813,7 @@ final class AppState: ObservableObject {
         reconnectWork = nil
         let attempt = UUID()
         connectionAttempt = attempt
-        session?.close()
-        session = nil
+        closeSession()
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
         brainReportsSpeech = nil
@@ -944,8 +982,7 @@ final class AppState: ObservableObject {
     }
 
     func openSession(at url: URL) {
-        session?.close()
-        session = nil
+        closeSession()
         var cfg = SessionConfig()
         if let own = brain.ownerConnection(for: url) {
             // Only the brain this app started, at the address it bound.
@@ -1040,6 +1077,7 @@ final class AppState: ObservableObject {
             }
             // A reconnect keeps Live on, unless the voice now stays on this Mac.
             if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
+                self.liveRan = false
                 s.startLive(provider: LiveProviders.forApp(self.liveProvider))
             } else if self.live {
                 self.endLive(notify: false)
@@ -1052,6 +1090,7 @@ final class AppState: ObservableObject {
             // a session refused before it opened (Drive without Input
             // Monitoring) would only fail again.
             let lost = self.status == .connected || self.reconnectAttempt > 0
+            self.retireUnfinishedTasks()  // they cannot resume on a new connection
             self.status = .unreachable(why)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
@@ -1060,7 +1099,18 @@ final class AppState: ObservableObject {
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
-            if !l.on && self.live { self.endLive(notify: false) }
+            if l.on { self.liveError = nil; self.liveRan = true }
+            if !l.on && self.live {
+                self.endLive(notify: false)  // clears liveDetail, so the reason is kept apart
+                if let error = l.error, !error.isEmpty {
+                    self.liveError = error
+                    // A session that ran and then closed (the provider ended it
+                    // after minutes of work) did start: say it stopped.
+                    let short = error.hasPrefix("Live needs") ? "Live needs an API key"
+                        : self.liveRan ? "Live stopped" : "Live did not start"
+                    self.overlay.model.showError(short)
+                }
+            }
         }
         s.events.say = { [weak self] text in
             self?.demoSaid = text
@@ -1070,7 +1120,13 @@ final class AppState: ObservableObject {
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
-        s.events.task = { [weak self] t in self?.taskUpdated(t) }
+        s.events.task = { [weak self, weak s] t in
+            // Only the current, open session's tasks (public #1445): a late
+            // update from a closed or dropped one would bring back a task
+            // already marked stopped.
+            guard let self, let s, self.session === s, self.brainSession != nil else { return }
+            self.taskUpdated(t)
+        }
         s.events.commandDone = { [weak self] c, out in
             if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
             self?.commandDone(c, out)
@@ -1360,6 +1416,7 @@ final class AppState: ObservableObject {
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
         if on == live { return }
+        liveError = nil
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
@@ -1386,6 +1443,7 @@ final class AppState: ObservableObject {
         }
         live = true
         liveDetail = "Starting"
+        liveRan = false
         if let session, status == .connected { session.startLive(provider: LiveProviders.forApp(liveProvider)) } else if status != .connecting { connect() }
         overlay.model.set(state: .listening)
     }
@@ -1559,7 +1617,7 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory()
         demoProgress(t)
     }
 
@@ -1577,7 +1635,7 @@ final class AppState: ObservableObject {
         tasks[i].steps[j].act = c.disp
         tasks[i].steps[j].app = c.app
         tasks[i].steps[j].check = c.fb
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory()
     }
 }
 

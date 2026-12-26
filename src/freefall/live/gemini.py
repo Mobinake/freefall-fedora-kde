@@ -18,6 +18,8 @@ from ..providers.gemini_live import (
     LiveSessionConfig,
     ProviderError,
 )
+from ..providers.gemini import stream_error_text
+from ..redact import redact
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
 
@@ -144,7 +146,7 @@ class GeminiLiveBackend:
                 return
             if "error" in msg:
                 err = msg["error"]
-                yield LiveEvent("error", text=str(err.get("status") or err.get("code") or "error"))
+                yield LiveEvent("error", text=redact(stream_error_text(err), (self._key,)))
                 continue
             call = msg.get("toolCall")
             if isinstance(call, dict):

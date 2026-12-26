@@ -34,6 +34,11 @@ pub trait Capture {
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         Vec::new()
     }
+    /// Private mode: password manager windows when only `target_pid`'s own
+    /// windows can cover its vaults. Default: same as `password_manager_windows`.
+    fn password_manager_windows_for(&self, _target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        self.password_manager_windows()
+    }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set,
     /// with `plan.hide` blacked out (`privacy::black_out`) before encoding.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).

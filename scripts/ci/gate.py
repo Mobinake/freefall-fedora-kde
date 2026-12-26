@@ -10,9 +10,11 @@
                                                    advisory still names no fixed release
     python3 scripts/ci/gate.py leaks               no machine paths or personal emails in tracked text files
     python3 scripts/ci/gate.py conflicts           no merge conflict markers in any tracked text file
-    python3 scripts/ci/gate.py workflows           workflow policy: no pull_request_target, actions
-                                                   pinned by commit, read-only token by default,
-                                                   a timeout on every job, no continue-on-error
+    python3 scripts/ci/gate.py workflows           workflow policy: no pull_request_target (except the
+                                                   PR quality check, which never checks out the pull
+                                                   request), actions pinned by commit, read-only
+                                                   token by default, a timeout on every job, no
+                                                   continue-on-error
 
 Exit code 0 when the check passes, 1 with one line per problem otherwise.
 """
@@ -256,6 +258,14 @@ PINNED = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
 TOP_KEY = re.compile(r"^([A-Za-z_][\w-]*):")
 JOB_KEY = re.compile(r"^  ([A-Za-z_][\w-]*)\s*:(?:\s*(?:#.*)?)$")
 READ_ONLY = re.compile(r"^permissions:\s*(\{\s*\}|read-all)?\s*$")
+# pull_request_target hands a write token to runs for pull requests from forks,
+# so only these workflows may use it, and they may never check out or name the
+# pull request's head: the one ref allowed is the default branch.
+PR_TARGET_OK = {"pr-quality.yml"}
+PR_HEAD = re.compile(
+    r"^\s*ref:(?!\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}\s*$)|"
+    r"head[._](?:ref|sha|repo)|github\.head_ref|pull_request\.merge|refs/pull/"
+)
 
 
 def workflow_problems(path: Path) -> list[str]:
@@ -268,8 +278,10 @@ def workflow_problems(path: Path) -> list[str]:
     for i, line in enumerate(lines, start=1):
         if line.strip().startswith("#") or not line.strip():
             continue
-        if "pull_request_target" in line:
+        if "pull_request_target" in line and path.name not in PR_TARGET_OK:
             problems.append(f"{rel}:{i}: pull_request_target is not allowed")
+        if path.name in PR_TARGET_OK and PR_HEAD.search(line):
+            problems.append(f"{rel}:{i}: a pull_request_target workflow may not check out the pull request's head")
         if re.match(r"^\s*continue-on-error:", line):
             problems.append(f"{rel}:{i}: continue-on-error is not allowed (skip the one test instead)")
         m = USES.match(line)

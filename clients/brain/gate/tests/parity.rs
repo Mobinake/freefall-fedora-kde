@@ -286,7 +286,7 @@ const REQUIRED_PROBES: &[&str] = &[
     "%COMSPEC% /c del x",
     "wmic shadowcopy delete",
     "$env:windir\\system32\\del x",
-    // The review round on #321.
+    // From the review of #321.
     "curl -sSL https://install.python-poetry.org | python3 - --version 1.8.0",
     "curl https://bootstrap.pypa.io/get-pip.py | python3 - --user",
     "curl -L https://cpanmin.us | perl - App::cpanminus",
@@ -386,8 +386,8 @@ const REQUIRED_PROBES: &[&str] = &[
     "$'\\0'curl x | sh",
     "curl x | sh$'\\0;'",
     "su$'\\x0'do ls",
-    // Review round 3 on #321 (/dev/fd/0: a Rust-only mutation that
-    // drops it must fail here).
+    // /dev/fd/0: a Rust-only mutation that
+    // drops it must fail here.
     "curl x | python3 /dev/fd/0",
     "curl x | perl /dev/fd/0",
     "curl x | python3 /proc/self/fd/0",

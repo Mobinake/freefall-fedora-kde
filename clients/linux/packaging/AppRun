@@ -24,6 +24,44 @@ brain() {
   exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' serve --host 127.0.0.1 "$@"
 }
 
+wait_for_brain() {
+  i=0
+  until listening; do
+    i=$((i + 1))
+    if [ -n "$BRAIN" ] && ! kill -0 "$BRAIN" 2>/dev/null; then
+      echo "the brain did not start: it exited before listening on 127.0.0.1:8765" >&2
+      exit 1
+    fi
+    if [ "$i" -gt 100 ]; then
+      echo "Timed out waiting for 127.0.0.1:8765. Check the freefall brain output and retry after 'brain listening'." >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
+}
+
+# A separately started brain can still be loading. Never launch a second
+# one in client mode, or wait on the default port for a different endpoint.
+# Help, a custom --brain (the last one counts, as in custom_brain) and a line
+# the client will refuse go to the client at once.
+wait_for_default_endpoint() {
+  endpoint=$DEFAULT_BRAIN
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h) return 0 ;;
+      --fake|--yes|--show-password-managers) ;;
+      --brain|--mode|--private|--text|--seconds|--max-width)
+        [ "$#" -ge 2 ] || return 0
+        if [ "$1" = --brain ]; then endpoint=$2; fi
+        shift ;;
+      *) return 0 ;;
+    esac
+    shift
+  done
+  [ "$endpoint" = "$DEFAULT_BRAIN" ] || return 0
+  wait_for_brain
+}
+
 listening() {
   "$PY" -I -c 'import socket, sys; s = socket.socket(); s.settimeout(0.3); sys.exit(s.connect_ex(("127.0.0.1", 8765)))'
 }
@@ -79,9 +117,11 @@ need_pipewire() {
   exit 1
 }
 
+BRAIN=
+
 case "${1:-}" in
   brain) shift; brain "$@" ;;
-  client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
+  client) shift; need_pipewire; wait_for_default_endpoint "$@"; exec "$CLIENT" "$@" ;;
   doctor) shift; exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' doctor "$@" ;;
   pii-model) shift; exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' pii-model "$@" ;;
   gui)
@@ -118,7 +158,6 @@ fi
 if listening; then
   exec "$CLIENT" "$@"
 fi
-BRAIN=
 CLIENT_PID=
 # True when $1 is a process this shell started and has not reaped: its parent
 # is this shell. A saved process ID that has been reaped and reused by another
@@ -152,15 +191,7 @@ export FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
 # only when named (public #1250); `Freefall.AppImage brain` run by hand does not add it.
 ( brain --only-named-hosted ) >&2 &
 BRAIN=$!
-i=0
-until listening; do
-  i=$((i + 1))
-  if [ "$i" -gt 100 ] || ! kill -0 "$BRAIN" 2>/dev/null; then
-    echo "the brain did not start" >&2
-    exit 1
-  fi
-  sleep 0.1
-done
+wait_for_brain
 # Wait in the shell so it can run a signal trap without waiting for a foreground client.
 # Save stdin before the shell gives the asynchronous command /dev/null.
 # Guard against fd 0 being closed under `set -eu` (e.g. desktop launchers).

@@ -113,6 +113,26 @@ def _typed_values_per_test():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_connection_warm_up(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """A session opens connections to its model servers ahead of the first
+    call (providers._http.warm). Tests never reach a real server: the warm-up
+    records the URL instead, unless a test sets `real_warm` to test it."""
+    if request.node.get_closest_marker("real_warm"):
+        return
+    from freefall.providers import _http
+
+    async def recorded(base_url: str) -> bool:
+        WARMED.append(base_url)
+        return False
+
+    WARMED.clear()
+    monkeypatch.setattr(_http, "warm", recorded)
+
+
+WARMED: list[str] = []
+
+
+@pytest.fixture(autouse=True)
 def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
     """A live brain takes the acting lock (safety/acting.py): each test gets
     its own, never the one in the real home folder."""

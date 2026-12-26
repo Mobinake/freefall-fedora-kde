@@ -65,6 +65,7 @@ def _only(vendor: str, response):
 
 
 BROKEN = {
+    "invalid model rows": httpx.Response(200, json={"data": [None, {}, {"id": 42}, {"id": "   "}]}),
     "refused": httpx.ConnectError("connection refused"),
     "http 503": httpx.Response(503, text="Service Unavailable"),
     "no models": httpx.Response(200, json={"object": "list", "data": []}),
@@ -85,6 +86,13 @@ def test_doctor_flags_selected_local_provider_that_cannot_serve(monkeypatch, cap
 @pytest.mark.parametrize("vendor", sorted(PORTS))
 def test_doctor_all_good_when_selected_local_provider_lists_models(monkeypatch, capsys, tmp_path, vendor):
     out = _doctor(monkeypatch, capsys, tmp_path, f"{vendor}:fixture", lambda request: httpx.Response(200, json=MODELS))
+    assert "All good" in out
+
+
+def test_doctor_counts_only_usable_models_in_a_mixed_list(monkeypatch, capsys, tmp_path):
+    rows = [None, {"id": " "}, {"id": "fixture"}, {"id": False}]
+    out = _doctor(monkeypatch, capsys, tmp_path, "lmstudio:fixture", lambda _: httpx.Response(200, json={"data": rows}))
+    assert "(1 models)" in out
     assert "All good" in out
 
 

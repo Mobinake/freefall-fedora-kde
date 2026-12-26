@@ -6,9 +6,12 @@
 //! compositors answer with shared-memory buffers, then the same with the
 //! linear DMA-BUF modifier, for compositors such as niri that only share
 //! DMA-BUFs and require a modifier (public #1495). A linear DMA-BUF is mapped
-//! read-only and copied; tiled layouts are never offered, since the CPU
-//! cannot read them as rows of pixels. If no format matches, the stream's
-//! error stops capture at once.
+//! read-only and copied. Only when neither offer finds a common format (a
+//! compositor that shares tiled DMA-BUFs only, F02) does the stream
+//! reconnect once offering the tiled modifiers the GPU imports; those
+//! buffers, and any DMA-BUF under a format that names no modifier, are read
+//! back through EGL and GL ([`crate::gpu`]), never as rows by the CPU. If
+//! that finds no format either, the stream's error stops capture at once.
 //!
 //! Once a format is negotiated, `SPA_PARAM_Buffers` explicitly advertises
 //! `MemFd | MemPtr` (and `DmaBuf` under the linear format) so compositors and
@@ -22,7 +25,7 @@
 //!
 //! Building this feature requires libpipewire-0.3 and clang.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::rc::Rc;
@@ -36,7 +39,9 @@ use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 use pw::stream::StreamState;
 
-use crate::frames::{FrameSlot, RawFrame, Skip};
+use crate::frames::{
+    DmaBufPlane, DmaBufRoute, FrameSlot, GpuReadback, RawFrame, Skip, dmabuf_route, gpu_frame, single_plane,
+};
 use crate::pixels::{self, PixelFormat};
 use crate::portal::{Link, RemoteNode, Stream, link_target, stream_failed};
 use crate::portal_dbus::FrameSource;
@@ -60,6 +65,10 @@ const MOD_LINEAR: i64 = 0;
 /// `SPA_VIDEO_FLAG_MODIFIER`: the negotiated format carries a modifier.
 /// Spelled out: libspa's constant sits behind a version feature.
 const VIDEO_FLAG_MODIFIER: u32 = 1 << 2;
+/// `SPA_POD_PROP_FLAG_DONT_FIXATE`: the choice is left for the other side
+/// (the compositor) to fixate. Spelled out: libspa-rs has it behind a
+/// version feature.
+const PROP_DONT_FIXATE: u32 = 1 << 4;
 
 pub struct PipeWireFrames {
     slot: Arc<FrameSlot>,
@@ -206,21 +215,86 @@ fn read_dmabuf(fd: i32, offset: usize, len: usize) -> Option<Vec<u8>> {
 /// linear DMA-BUF modifier, marked mandatory so only a compositor that
 /// shares DMA-BUFs matches it.
 fn format_pod(linear: bool) -> Result<Vec<u8>, String> {
+    use spa::param::format::FormatProperties;
+    let formats = spa::pod::property!(
+        FormatProperties::VideoFormat,
+        Choice,
+        Enum,
+        Id,
+        VideoFormat::BGRx,
+        VideoFormat::BGRx,
+        VideoFormat::BGRA,
+        VideoFormat::RGBx,
+        VideoFormat::RGBA
+    );
+    let modifier = linear.then(|| spa::pod::Property {
+        key: FormatProperties::VideoModifier.as_raw(),
+        flags: spa::pod::PropertyFlags::MANDATORY,
+        value: spa::pod::Value::Long(MOD_LINEAR),
+    });
+    format_object(formats, modifier)
+}
+
+/// The formats offered after the first two found no common format: for
+/// each RGB layout, the DMA-BUF modifiers the GPU imports (`Gpu::modifiers`),
+/// mandatory and left for the compositor to fixate (PipeWire's DMA-BUF
+/// negotiation), so a compositor that shares only tiled buffers links.
+fn tiled_format_pods(mods: &[(VideoFormat, Vec<u64>)]) -> Result<Vec<Vec<u8>>, String> {
+    use spa::param::format::FormatProperties;
+    let mut out = Vec::new();
+    for (format, list) in mods {
+        let Some(&default) = list.first() else { continue };
+        let modifier = spa::pod::Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: spa::pod::PropertyFlags::MANDATORY | spa::pod::PropertyFlags::from_bits_retain(PROP_DONT_FIXATE),
+            value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Long(spa::utils::Choice(
+                spa::utils::ChoiceFlags::empty(),
+                spa::utils::ChoiceEnum::Enum {
+                    default: default as i64,
+                    alternatives: list.iter().map(|&m| m as i64).collect(),
+                },
+            ))),
+        };
+        let format = spa::pod::property!(FormatProperties::VideoFormat, Id, *format);
+        out.push(format_object(format, Some(modifier))?);
+    }
+    Ok(out)
+}
+
+/// The RGB layouts offered with tiled modifiers, in order of preference.
+const TILED_LAYOUTS: [VideoFormat; 4] = [
+    VideoFormat::BGRx,
+    VideoFormat::BGRA,
+    VideoFormat::RGBx,
+    VideoFormat::RGBA,
+];
+
+/// DRM fourcc of a PipeWire RGB layout (little-endian words).
+fn drm_fourcc(f: VideoFormat) -> Option<u32> {
+    let code = match f {
+        VideoFormat::BGRx => b"XR24",
+        VideoFormat::BGRA => b"AR24",
+        VideoFormat::RGBx => b"XB24",
+        VideoFormat::RGBA => b"AB24",
+        _ => return None,
+    };
+    Some(u32::from_le_bytes(*code))
+}
+
+/// Whether a stream error means the two sides found no common format
+/// ("no more input formats", public #1495; "no more output formats", #1977).
+fn no_common_format(error: &str) -> bool {
+    error.contains("no more input formats") || error.contains("no more output formats")
+}
+
+/// One `EnumFormat` object: video, raw, `format`, any size, 0 to
+/// MAX_FRAMERATE, and `modifier` when given.
+fn format_object(format: spa::pod::Property, modifier: Option<spa::pod::Property>) -> Result<Vec<u8>, String> {
     use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
     let mut properties = vec![
         spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
         spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-        spa::pod::property!(
-            FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            VideoFormat::BGRx,
-            VideoFormat::BGRx,
-            VideoFormat::BGRA,
-            VideoFormat::RGBx,
-            VideoFormat::RGBA
-        ),
+        format,
         spa::pod::property!(
             FormatProperties::VideoSize,
             Choice,
@@ -249,13 +323,7 @@ fn format_pod(linear: bool) -> Result<Vec<u8>, String> {
             }
         ),
     ];
-    if linear {
-        properties.push(spa::pod::Property {
-            key: FormatProperties::VideoModifier.as_raw(),
-            flags: spa::pod::PropertyFlags::MANDATORY,
-            value: spa::pod::Value::Long(MOD_LINEAR),
-        });
-    }
+    properties.extend(modifier);
     let obj = spa::pod::Object {
         type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
         id: spa::param::ParamType::EnumFormat.as_raw(),
@@ -295,15 +363,21 @@ fn buffers_pod() -> Result<Vec<u8>, String> {
 /// Whether a negotiated format names the linear modifier. A format with no
 /// modifier reads as modifier 0 too, so the flag is checked first.
 fn is_linear(info: spa::param::video::VideoInfoRaw) -> bool {
-    info.flags().bits() & VIDEO_FLAG_MODIFIER != 0 && info.modifier() == MOD_LINEAR as u64
+    modifier_of(info) == Some(MOD_LINEAR as u64)
+}
+
+/// The modifier a negotiated format names, None when it names none.
+fn modifier_of(info: spa::param::video::VideoInfoRaw) -> Option<u64> {
+    (info.flags().bits() & VIDEO_FLAG_MODIFIER != 0).then(|| info.modifier())
 }
 
 /// Advertise `SPA_PARAM_Buffers` (`MemFd | MemPtr`, 1 block, 1..=8 buffers)
 /// after format negotiation so compositors allocate CPU-readable buffers.
-/// Under the linear format (`linear`) `DmaBuf` is allowed too: a compositor
-/// that requires a modifier only shares DMA-BUFs.
-fn negotiate_buffers(stream: &pw::stream::Stream, linear: bool) {
-    let data_types: i32 = buffer_types(linear);
+/// Under a format with a modifier (`dmabuf`: linear, or a tiled one the GPU
+/// reads) `DmaBuf` is allowed too: a compositor that requires a modifier
+/// only shares DMA-BUFs.
+fn negotiate_buffers(stream: &pw::stream::Stream, dmabuf: bool) {
+    let data_types: i32 = buffer_types(dmabuf);
     let buf_obj = spa::pod::Object {
         type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
         id: spa::param::ParamType::Buffers.as_raw(),
@@ -350,10 +424,10 @@ fn negotiate_buffers(stream: &pw::stream::Stream, linear: bool) {
 }
 
 /// The `SPA_PARAM_BUFFERS_dataType` flags: memory the CPU reads directly,
-/// plus DMA-BUF under the linear format.
-fn buffer_types(linear: bool) -> i32 {
+/// plus DMA-BUF under a format with a modifier.
+fn buffer_types(dmabuf: bool) -> i32 {
     let mut types: i32 = (1 << spa::buffer::DataType::MemFd.as_raw()) | (1 << spa::buffer::DataType::MemPtr.as_raw());
-    if linear {
+    if dmabuf {
         types |= 1 << spa::buffer::DataType::DmaBuf.as_raw();
     }
     types
@@ -364,8 +438,53 @@ struct Negotiated {
     size: [u32; 2],
     active: bool,
     /// The format carries the linear modifier, so a DMA-BUF buffer is rows
-    /// of pixels. A DMA-BUF under any other format is not read.
+    /// of pixels the CPU maps. A DMA-BUF under any other format goes
+    /// through the GPU (`gpu`).
     linear: bool,
+    /// The modifier the format names (None: none, an implicit layout).
+    modifier: Option<u64>,
+    /// DRM fourcc of the negotiated layout, for a GPU import.
+    fourcc: u32,
+}
+
+/// The GPU reader, opened on the PipeWire thread the first time a buffer
+/// needs it (or a tiled offer is built), and kept for the stream.
+enum GpuState {
+    Untried,
+    Ready(Box<crate::gpu::Gpu>),
+    Failed,
+}
+
+impl GpuState {
+    fn get(&mut self) -> Option<&mut crate::gpu::Gpu> {
+        if matches!(self, GpuState::Untried) {
+            *self = match crate::gpu::Gpu::open() {
+                Ok(g) => {
+                    eprintln!("pipewire: tiled DMA-BUF frames are read through the GPU ({})", g.what);
+                    GpuState::Ready(Box::new(g))
+                }
+                Err(why) => {
+                    eprintln!("pipewire: no GPU readback for tiled DMA-BUF frames: {why}");
+                    GpuState::Failed
+                }
+            };
+        }
+        match self {
+            GpuState::Ready(g) => Some(g),
+            _ => None,
+        }
+    }
+}
+
+/// What the stream thread does after its loop returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// First connection: shared memory, then linear DMA-BUF.
+    First,
+    /// The first offers found no common format; reconnect with tiled ones.
+    WantTiled,
+    /// Reconnected with tiled offers; the old stream's Unconnected is not an end.
+    Tiled,
 }
 
 impl PipeWireFrames {
@@ -392,6 +511,12 @@ impl PipeWireFrames {
                     let _ = tx.send(Err(format!("pipewire: {e}")));
                 };
                 pw::init();
+                // Thread-local state of the tiled fallback (see Phase).
+                let gpu = Rc::new(RefCell::new(GpuState::Untried));
+                let phase = Rc::new(Cell::new(Phase::First));
+                let reconnecting = Rc::new(Cell::new(false));
+                let stopped = Rc::new(Cell::new(false));
+                let first_error = Rc::new(RefCell::new(String::new()));
                 let mainloop = match pw::main_loop::MainLoopRc::new(None) {
                     Ok(m) => m,
                     Err(e) => return fail(&ready_tx, e),
@@ -406,7 +531,11 @@ impl PipeWireFrames {
                 };
                 // Stop works from here on, the registry roundtrip included.
                 let quit = mainloop.clone();
-                let _stop = stop_rx.attach(mainloop.loop_(), move |_| quit.quit());
+                let stop_seen = stopped.clone();
+                let _stop = stop_rx.attach(mainloop.loop_(), move |_| {
+                    stop_seen.set(true);
+                    quit.quit();
+                });
                 let link = match remote_nodes(&mainloop, &core) {
                     Ok(Some(remote)) => link_target(&portal_stream, &remote),
                     Ok(None) => return,
@@ -438,26 +567,45 @@ impl PipeWireFrames {
                     Err(e) => return fail(&ready_tx, e),
                 };
                 let state_quit = mainloop.clone();
+                let (state_phase, state_reconnecting, state_error) =
+                    (phase.clone(), reconnecting.clone(), first_error.clone());
+                let proc_gpu = gpu.clone();
                 let listener = stream
                     .add_local_listener_with_user_data(Negotiated {
                         format: None,
                         size: [0, 0],
                         active: false,
                         linear: false,
+                        modifier: None,
+                        fourcc: 0,
                     })
                     .state_changed(move |_, n, _, new| match new {
+                        StreamState::Error(msg) if state_phase.get() == Phase::First && no_common_format(&msg) => {
+                            // No common format with the shared-memory and linear
+                            // offers: try once more with the tiled modifiers the
+                            // GPU reads (after the loop returns, below).
+                            *state_error.borrow_mut() = msg;
+                            state_phase.set(Phase::WantTiled);
+                            state_quit.quit();
+                        }
                         StreamState::Error(msg) => {
                             // Format negotiation failing ("no more input formats",
                             // public #1495) ends here; no frame would ever come.
                             state_slot.fail(stream_failed(&msg));
                             state_quit.quit();
                         }
+                        // The first stream's end while it reconnects with tiled offers.
+                        StreamState::Unconnected if state_reconnecting.get() => {}
                         StreamState::Unconnected if n.active => {
                             state_slot
                                 .fail("the compositor ended the screen-capture stream; run again to pick a new source");
                             state_quit.quit();
                         }
-                        StreamState::Connecting | StreamState::Paused | StreamState::Streaming => {
+                        StreamState::Paused | StreamState::Streaming => {
+                            state_reconnecting.set(false);
+                            n.active = true;
+                        }
+                        StreamState::Connecting => {
                             n.active = true;
                         }
                         StreamState::Unconnected => {}
@@ -498,7 +646,9 @@ impl PipeWireFrames {
                         n.format = next_format;
                         n.size = next_size;
                         n.linear = is_linear(info);
-                        negotiate_buffers(stream, n.linear);
+                        n.modifier = modifier_of(info);
+                        n.fourcc = drm_fourcc(info.format()).unwrap_or(0);
+                        negotiate_buffers(stream, n.modifier.is_some());
                     })
                     .process(move |stream, n| {
                         // Always dequeue first: leaving a buffer queued can stall the stream.
@@ -536,6 +686,30 @@ impl PipeWireFrames {
                             proc_slot.skip(Skip::ShortBuffer);
                             return;
                         };
+                        // A DMA-BUF that is not rows of pixels (a tiled modifier,
+                        // or none named): the GPU reads it back (F02). Its chunk
+                        // size means nothing here (niri sets 1); EGL checks the
+                        // buffer itself.
+                        if d.type_() == spa::buffer::DataType::DmaBuf
+                            && let DmaBufRoute::Gpu(modifier) = dmabuf_route(n.modifier)
+                        {
+                            let plane = DmaBufPlane {
+                                fd: d.as_raw().fd as i32,
+                                offset: offset as u32,
+                                stride: stride as u32,
+                                width: w,
+                                height: h,
+                                fourcc: n.fourcc,
+                                modifier,
+                            };
+                            let mut state = proc_gpu.borrow_mut();
+                            let reader = state.get().map(|g| g as &mut dyn GpuReadback);
+                            match gpu_frame(&plane, reader) {
+                                Ok(frame) => proc_slot.put(frame),
+                                Err(why) => proc_slot.skip(why),
+                            }
+                            return;
+                        }
                         let Some(need) = pixels::frame_bytes(w as usize, h as usize, stride) else {
                             proc_slot.skip(Skip::ShortBuffer);
                             return;
@@ -593,6 +767,49 @@ impl PipeWireFrames {
                 }
                 let _ = ready_tx.send(Ok(()));
                 mainloop.run();
+                if phase.get() == Phase::WantTiled && !stopped.get() {
+                    // Only now, after shared memory and linear DMA-BUF found no
+                    // common format, is the GPU opened: desktops that share
+                    // those never load EGL.
+                    let pods = {
+                        let mut state = gpu.borrow_mut();
+                        let mods: Vec<(VideoFormat, Vec<u64>)> = match state.get() {
+                            Some(g) => TILED_LAYOUTS
+                                .iter()
+                                .filter_map(|&f| {
+                                    // One plane only: compressed layouts (AMD DCC,
+                                    // Intel CCS) bring a metadata plane not imported here.
+                                    let mods = g.modifiers(drm_fourcc(f)?).into_iter().filter(|&m| single_plane(m));
+                                    Some((f, mods.collect()))
+                                })
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        tiled_format_pods(&mods).unwrap_or_default()
+                    };
+                    let mut params: Vec<&Pod> = pods.iter().filter_map(|p| Pod::from_bytes(p)).collect();
+                    let msg = first_error.borrow().clone();
+                    if params.is_empty() {
+                        exit_slot.fail(stream_failed(&msg));
+                        return;
+                    }
+                    phase.set(Phase::Tiled);
+                    reconnecting.set(true);
+                    let _ = stream.disconnect();
+                    if let Err(e) = stream.connect(
+                        spa::utils::Direction::Input,
+                        target,
+                        pw::stream::StreamFlags::AUTOCONNECT,
+                        &mut params,
+                    ) {
+                        exit_slot.fail(format!("{} (and with tiled DMA-BUF offers: {e})", stream_failed(&msg)));
+                        return;
+                    }
+                    // disconnect() reported the first stream's end synchronously;
+                    // from here an Unconnected is the new stream's end again.
+                    reconnecting.set(false);
+                    mainloop.run();
+                }
                 exit_slot.fail("the screen-capture stream stopped");
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
@@ -827,5 +1044,75 @@ mod tests {
         let cpu = (1 << spa::buffer::DataType::MemFd.as_raw()) | (1 << spa::buffer::DataType::MemPtr.as_raw());
         assert_eq!(buffer_types(false), cpu);
         assert_eq!(buffer_types(true), cpu | dma);
+    }
+
+    #[test]
+    fn a_tiled_modifier_routes_its_dma_buf_to_the_gpu() {
+        // F02: the negotiated modifier decides; none named is an implicit layout.
+        const X_TILED: u64 = 0x0100_0000_0000_0001;
+        assert_eq!(modifier_of(negotiated(Some(X_TILED as i64))), Some(X_TILED));
+        assert_eq!(
+            dmabuf_route(modifier_of(negotiated(Some(X_TILED as i64)))),
+            DmaBufRoute::Gpu(X_TILED)
+        );
+        assert_eq!(
+            dmabuf_route(modifier_of(negotiated(Some(MOD_LINEAR)))),
+            DmaBufRoute::Map
+        );
+        assert_eq!(
+            dmabuf_route(modifier_of(negotiated(None))),
+            DmaBufRoute::Gpu(crate::frames::MOD_INVALID)
+        );
+    }
+
+    #[test]
+    fn tiled_offers_name_each_layout_with_the_gpus_modifiers_left_to_fixate() {
+        const X_TILED: u64 = 0x0100_0000_0000_0001;
+        const Y_TILED: u64 = 0x0100_0000_0000_0002;
+        let pods = tiled_format_pods(&[
+            (VideoFormat::BGRx, vec![X_TILED, Y_TILED, 0]),
+            (VideoFormat::BGRA, vec![]),
+            (VideoFormat::RGBx, vec![Y_TILED]),
+        ])
+        .unwrap();
+        // A layout the GPU imports no modifier for is not offered.
+        assert_eq!(pods.len(), 2);
+        let (id, props) = properties(&pods[0]);
+        assert_eq!(id, spa::param::ParamType::EnumFormat.as_raw());
+        assert_eq!(
+            find(&props, FormatProperties::VideoFormat).unwrap().value,
+            Value::Id(spa::utils::Id(VideoFormat::BGRx.as_raw()))
+        );
+        let m = find(&props, FormatProperties::VideoModifier).expect("modifier offered");
+        assert!(
+            m.flags
+                .contains(PropertyFlags::MANDATORY | PropertyFlags::from_bits_retain(PROP_DONT_FIXATE))
+        );
+        let Value::Choice(spa::pod::ChoiceValue::Long(choice)) = &m.value else {
+            panic!("modifier is not a choice: {:?}", m.value)
+        };
+        let spa::utils::ChoiceEnum::Enum { default, alternatives } = &choice.1 else {
+            panic!("not an enum: {choice:?}")
+        };
+        assert_eq!(*default, X_TILED as i64);
+        assert_eq!(alternatives, &[X_TILED as i64, Y_TILED as i64, 0]);
+        let (_, props) = properties(&pods[1]);
+        assert_eq!(
+            find(&props, FormatProperties::VideoFormat).unwrap().value,
+            Value::Id(spa::utils::Id(VideoFormat::RGBx.as_raw()))
+        );
+    }
+
+    #[test]
+    fn only_a_format_mismatch_reconnects_with_tiled_offers() {
+        assert!(no_common_format("no more input formats"));
+        assert!(no_common_format("error no more output formats (-22)"));
+        assert!(!no_common_format("connection refused"));
+        assert_eq!(drm_fourcc(VideoFormat::BGRx), Some(u32::from_le_bytes(*b"XR24")));
+        assert_eq!(drm_fourcc(VideoFormat::RGBA), Some(u32::from_le_bytes(*b"AB24")));
+        assert_eq!(drm_fourcc(VideoFormat::NV12), None);
+        for f in TILED_LAYOUTS {
+            assert!(drm_fourcc(f).is_some() && layout(f).is_some(), "{f:?}");
+        }
     }
 }

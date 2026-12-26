@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -103,12 +103,15 @@ class TaskStore:
             self._write_history("task_activate", "", task_id)
         return self.get(task_id)
 
-    def done(self, task_id: int) -> Task | None:
+    def done(self, task_id: int, *, reason: str = "") -> Task | None:
+        """With a reason, the task is closed, not finished: a re-run of the
+        same request superseded it (public #3034)."""
         if self.get(task_id) is None:
             return None
         with self.db:
             self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
-            self._write_history("task_done", "", task_id)
+            kind, text = ("task_closed", reason) if reason else ("task_done", "")
+            self._write_history(kind, text, task_id)
         return self.get(task_id)
 
     def get(self, task_id: int) -> Task | None:
@@ -126,6 +129,14 @@ class TaskStore:
             rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status=? ORDER BY id", (status,))
         else:
             rows = self.db.execute("SELECT id, title, status FROM tasks ORDER BY id")
+        return [self._row(r) for r in rows]
+
+    def unfinished(self, title: str) -> Sequence[Task]:
+        """The active and queued tasks with this title, oldest first.
+        Sequence, not list: in this class body `list` is the method above."""
+        rows = self.db.execute(
+            "SELECT id, title, status FROM tasks WHERE title=? AND status!='done' ORDER BY id", (title,)
+        )
         return [self._row(r) for r in rows]
 
     def recent(self, limit: int) -> list[Task]:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ..brain.loop import RunResult
 from ..clock import ActionTiming
 from ..tasks.routines import Routine, RoutineError
@@ -79,6 +81,9 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
     brain.task = routine.request
     if not await brain.ring.wait_first():
         return RunResult("error", error="No screen frame for this routine")
+    previous_seq = None
+    posted_t = 0.0
+    client_t = None
     for index, step in enumerate(routine.steps, 1):
         if _stopped(session, brain):
             return RunResult("stopped")
@@ -90,12 +95,43 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
         if why is not None:
             return RunResult("error", error=f"the app stopped sending the screen: {why}")
         frame = brain.ring.newest()
-        if not frame or not brain.elements or step.action == "plan":
-            return None
-        table = await brain.elements.wait_for(frame.seq, frame.width, frame.height)
-        if _stopped(session, brain):
-            return RunResult("stopped")
-        frame = brain.ring.newest()
+        if previous_seq is None:
+            if not frame or not brain.elements or step.action == "plan":
+                return None
+            table = await brain.elements.wait_for(frame.seq, frame.width, frame.height)
+            if _stopped(session, brain):
+                return RunResult("stopped")
+            frame = brain.ring.newest()
+        else:
+            # One budget covers the screen, its AX table and any replacements.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + brain.cfg.app_response_timeout_s
+            accepted = table = None
+            while True:
+                frame = await brain.ring.wait_next_after(
+                    previous_seq, posted_t, max(0, deadline - loop.time()), client_t, accepted=accepted
+                )
+                if _stopped(session, brain):
+                    return RunResult("stopped")
+                if frame is None:
+                    # A planner would start on the same unverified screen.
+                    return RunResult("stopped", "No fresh screen arrived after the routine action")
+                hold = session.frame_hold(frame)
+                if hold is not None:
+                    return RunResult("error", error=f"the app stopped sending the screen: {hold[0]}")
+                if not brain.elements or step.action == "plan":
+                    return None
+                # Recheck after every AX wait, including metadata that arrived
+                # in place. A newer table may already match the replacement.
+                if accepted is not None and (frame is accepted or (table and table.frame_seq == frame.seq)):
+                    break
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return None  # verified screen, no time left for a matching table
+                accepted = frame
+                table = await brain.elements.wait_for(frame.seq, frame.width, frame.height, min(0.3, remaining))
+                if _stopped(session, brain):
+                    return RunResult("stopped")
         if not table or not frame or table.frame_seq != frame.seq or not table.fits(frame.width, frame.height):
             return None
         cmd = step.resolve(table, routine.request)
@@ -124,9 +160,9 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
                 return None
             return RunResult("stopped", "routine action failed")
         if index < len(routine.steps) and not brain.cfg.dry_run:
-            # A changed or unchanged table must correspond to a subsequent frame.
-            if not await brain.ring.wait_for(lambda f, seq=frame.seq: f.seq > seq, brain.cfg.app_response_timeout_s):
-                return RunResult("stopped") if _stopped(session, brain) else None
+            previous_seq = frame.seq
+            posted_t = timing.dispatched_t
+            client_t = brain._last_dispatch_client_t
     if _stopped(session, brain):
         return RunResult("stopped")  # after the last step: never reported as done
     result = RunResult("done", "Routine finished", commands=len(routine.steps), timings=brain.timings)

@@ -385,7 +385,8 @@ def test_gemini_failed_fallback_keeps_thinking_for_the_next_turn(mock, gemini_pr
         if len(seen) == 2 and failure is asyncio.CancelledError:
             raise asyncio.CancelledError
         if len(seen) <= 2:
-            return httpx.Response(400, json={"error": {"message": "Invalid request"}})
+            # A 400 about the thinking setting: the only kind retried (public #423).
+            return httpx.Response(400, json={"error": {"message": "Invalid thinkingLevel"}})
         return gemini_reply("ready")
 
     seen = mock(handler)
@@ -399,7 +400,8 @@ def test_gemini_failed_fallback_keeps_thinking_for_the_next_turn(mock, gemini_pr
 
 
 def test_gemini_blank_retry_does_not_disable_thinking(mock, gemini_provider):
-    replies = iter([httpx.Response(400), gemini_reply(" ", "\t\n"), gemini_reply("ready")])
+    thinking_400 = httpx.Response(400, json={"error": {"message": "Request contains an invalid argument."}})
+    replies = iter([thinking_400, gemini_reply(" ", "\t\n"), gemini_reply("ready")])
     seen = mock(lambda request: next(replies))
 
     assert not "".join(collect(gemini_provider)).strip()
@@ -481,3 +483,11 @@ def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypa
     with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+def test_openai_compatible_uses_unit_temperature_for_kimi_models():
+    from freefall.providers.openai_compatible import build_payload
+
+    assert build_payload("kimi-k2.5", MSGS, (FRAME,), 256)["temperature"] == 1
+    assert build_payload("moonshotai/kimi-k2.7-code-highspeed", MSGS, (FRAME,), 256)["temperature"] == 1
+    assert build_payload("qwen/qwen3.5-9b", MSGS, (FRAME,), 256)["temperature"] == 0.2

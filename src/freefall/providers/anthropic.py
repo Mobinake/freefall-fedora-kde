@@ -87,6 +87,7 @@ class AnthropicProvider:
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
+            last=lambda ev: ev.get("type") == "message_stop",
         ):
             kind = ev.get("type")
             if kind == "content_block_delta":

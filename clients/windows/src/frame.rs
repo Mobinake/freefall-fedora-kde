@@ -102,6 +102,92 @@ pub struct Layer<'a> {
     pub keep: [f64; 4],
 }
 
+/// What reading one window of the target gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowRead {
+    /// Its pixels.
+    Pixels(Bgra),
+    /// Read, but its pixels must be dropped (it changed owner meanwhile).
+    Dropped,
+    /// Windows refused a capture item for it (the error).
+    Refused(String),
+}
+
+/// Private mode: read each wanted window of the target with `read`, in
+/// paint order: its pixels, or `None` for a window Windows refused a capture
+/// item for or whose pixels were dropped (it changed owner). On Windows 10 a
+/// secondary window (a menu, a list, a helper window) can refuse it with
+/// 0x80070057, and one such window used to fail every frame (public #2538).
+/// Such a window is not left out: it is drawn black at its place in the
+/// paint order (`composite_windows`), so nothing it covers shows through and
+/// the frame never shows what is not on screen. The frame still
+/// fails with the refusal when the refused window is `main` (the target's
+/// largest window: a frame without it would show the model nearly nothing)
+/// or when no window was read. Any other error from `read` (a frame that
+/// could not be read, a lost device) fails the frame at once, as before.
+pub fn read_windows<W: Copy + PartialEq>(
+    wanted: &[W],
+    main: Option<W>,
+    mut read: impl FnMut(W) -> Result<WindowRead, String>,
+) -> Result<Vec<(W, Option<Bgra>)>, String> {
+    let mut images = Vec::new();
+    let mut first_refusal = None;
+    for &w in wanted {
+        match read(w)? {
+            WindowRead::Pixels(img) => images.push((w, Some(img))),
+            WindowRead::Dropped => images.push((w, None)),
+            WindowRead::Refused(e) => {
+                if Some(w) == main {
+                    return Err(e);
+                }
+                first_refusal.get_or_insert(e);
+                images.push((w, None));
+            }
+        }
+    }
+    match first_refusal {
+        Some(e) if images.iter().all(|(_, img)| img.is_none()) => Err(e),
+        _ => Ok(images),
+    }
+}
+
+/// Private mode: the frame of `region` from the target's windows `read` by
+/// `read_windows`, each kept part of `parts` (window, its rect, the part of
+/// it kept; global pixels, paint order, bottom first) painted from its own
+/// capture. A window read as `None` (refused, or dropped) is painted black
+/// over its part, in its place in the paint order, so the windows under it
+/// never show there. A window not in `read` is not painted.
+pub fn composite_windows<W: PartialEq>(
+    region: [f64; 4],
+    parts: &[(W, [f64; 4], [f64; 4])],
+    read: &[(W, Option<Bgra>)],
+) -> Bgra {
+    let found = |w: &W| read.iter().find(|(r, _)| r == w).map(|(_, img)| img);
+    let blacks: Vec<Option<Bgra>> = parts
+        .iter()
+        .map(|(w, rect, _)| {
+            matches!(found(w), Some(None))
+                .then(|| Bgra::black(rect[2].round().max(1.0) as u32, rect[3].round().max(1.0) as u32))
+        })
+        .collect();
+    let layers: Vec<Layer> = parts
+        .iter()
+        .zip(&blacks)
+        .filter_map(|((w, rect, part), black)| {
+            let image = match found(w)? {
+                Some(img) => img,
+                None => black.as_ref()?,
+            };
+            Some(Layer {
+                image,
+                origin: [rect[0], rect[1]],
+                keep: *part,
+            })
+        })
+        .collect();
+    composite(region, &layers)
+}
+
 /// Private mode: a black frame of `region`, with each layer's own pixels
 /// painted inside its `keep` rect, bottom layer first. Pixels from anything
 /// but these per-window captures never enter it.
@@ -237,6 +323,73 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_window_that_refuses_its_capture_is_black_and_the_others_still_make_the_frame() {
+        // public #2538, Windows 10: a secondary window of the target refuses
+        // its capture item with 0x80070057. The frame used to fail; now it
+        // is built from the target's other windows, with the refused one
+        // black in its place in the paint order.
+        const REFUSED: &str = "capture: window item: The parameter is incorrect. (0x80070057)";
+        let main = solid(8, 2, [10, 20, 30]);
+        // The main window under a menu (2) that covers columns 2 and 3.
+        let parts = [
+            (1, [0.0, 0.0, 8.0, 2.0], [0.0, 0.0, 8.0, 2.0]),
+            (2, [2.0, 0.0, 2.0, 2.0], [2.0, 0.0, 2.0, 2.0]),
+        ];
+        let refuse_2 = |hwnd| match hwnd {
+            1 => Ok(WindowRead::Pixels(main.clone())),
+            _ => Ok(WindowRead::Refused(REFUSED.to_string())),
+        };
+        let read = read_windows(&[1, 2], Some(1), refuse_2).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!((read[0].0, read[1].0, read[1].1.is_none()), (1, 2, true));
+        let frame = composite_windows([0.0, 0.0, 8.0, 2.0], &parts, &read);
+        let px = |x: usize, y: usize| &frame.data[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4];
+        // The main window's pixels where nothing covers it ...
+        for x in [0, 1, 4, 7] {
+            assert_eq!(px(x, 0), &[10, 20, 30, 255], "column {x}");
+        }
+        // ... and black over the refused menu, never the main window under it
+        // (found in review: the model and the gate saw what was not on screen).
+        for (x, y) in [(2, 0), (3, 0), (2, 1), (3, 1)] {
+            assert_eq!(px(x, y), &[0, 0, 0, 255], "({x}, {y})");
+        }
+        // A window dropped after its read (it changed owner) is black too.
+        let refuse_none = |hwnd| match hwnd {
+            1 => Ok(WindowRead::Pixels(main.clone())),
+            _ => Ok(WindowRead::Dropped),
+        };
+        let read = read_windows(&[1, 2], Some(1), refuse_none).unwrap();
+        let dropped = composite_windows([0.0, 0.0, 8.0, 2.0], &parts, &read);
+        assert_eq!(&dropped.data[2 * 4..2 * 4 + 4], &[0, 0, 0, 255]);
+        assert_eq!(&dropped.data[..4], &[10, 20, 30, 255]);
+
+        // The main window refused: the frame fails with its error, as before.
+        let refuse_1 = |hwnd| match hwnd {
+            1 => Ok(WindowRead::Refused(REFUSED.to_string())),
+            _ => Ok(WindowRead::Pixels(main.clone())),
+        };
+        assert_eq!(read_windows(&[1, 2], Some(1), refuse_1).unwrap_err(), REFUSED);
+        // Every window refused: the frame fails with the real error.
+        let all = read_windows(&[1, 2], None, |_| Ok(WindowRead::Refused(REFUSED.to_string())));
+        assert_eq!(all.unwrap_err(), REFUSED);
+        // Any other error (a frame that could not be read) fails at once.
+        let broken = read_windows(&[1, 2], Some(1), |hwnd| match hwnd {
+            1 => Ok(WindowRead::Pixels(main.clone())),
+            _ => Err("capture: no frame".to_string()),
+        });
+        assert_eq!(broken.unwrap_err(), "capture: no frame");
+        // A window dropped after its read (it changed owner) is not an error;
+        // with nothing read, the caller says no window is on screen, as before.
+        let all_dropped = read_windows(&[1, 2], Some(1), |_| Ok(WindowRead::Dropped)).unwrap();
+        assert!(all_dropped.iter().all(|(_, img)| img.is_none()));
+        let dropped_and_refused = read_windows(&[1, 2], Some(1), |hwnd| match hwnd {
+            1 => Ok(WindowRead::Dropped),
+            _ => Ok(WindowRead::Refused(REFUSED.to_string())),
+        });
+        assert_eq!(dropped_and_refused.unwrap_err(), REFUSED, "nothing was read");
+    }
 
     #[test]
     fn capture_in_session_zero_names_the_session_not_the_windows_version() {

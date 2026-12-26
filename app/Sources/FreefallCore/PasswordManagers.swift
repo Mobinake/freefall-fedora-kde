@@ -40,10 +40,13 @@ public enum PasswordManagers {
     /// front covers a vault only when it is a normal window (layer 0), fully
     /// opaque by its alpha, shared with capture and not this app's own (the
     /// capture leaves Freefall's windows out, so what is behind them shows).
-    /// `bundleOf` names a window owner's bundle id.
+    /// `bundleOf` names a window owner's bundle id. In Private mode
+    /// `capturedPID` is the bound process: only its own windows cover its
+    /// vaults in the frame, since other apps' windows are not captured.
     public static func rects(_ windows: [[String: Any]], me: pid_t = ProcessInfo.processInfo.processIdentifier,
+                             capturedPID: pid_t? = nil,
                              bundleOf: (pid_t) -> String?) -> [CGRect] {
-        var out: [CGRect] = [], above: [CGRect] = []
+        var out: [CGRect] = [], above: [CGRect] = [], aboveTarget: [CGRect] = []
         for w in windows {
             guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber).map({ pid_t($0.int32Value) }),
                   (w[kCGWindowIsOnscreen as String] as? Bool) ?? true,
@@ -52,12 +55,15 @@ public enum PasswordManagers {
             else { continue }
             if matches(bundleID: bundleOf(pid), appName: w[kCGWindowOwnerName as String] as? String,
                        title: w[kCGWindowName as String] as? String) {
-                out += visibleParts(r, above: above)
+                out += visibleParts(r, above: capturedPID == pid ? aboveTarget : above)
             }
             let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
             let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0
             let shared = (w[kCGWindowSharingState as String] as? NSNumber)?.intValue ?? 0
-            if layer == 0, alpha >= 1, shared != 0, pid != me { above.append(r) }
+            if layer == 0, alpha >= 1, shared != 0, pid != me {
+                above.append(r)
+                if capturedPID == pid { aboveTarget.append(r) }
+            }
         }
         return out
     }

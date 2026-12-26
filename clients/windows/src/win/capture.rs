@@ -40,7 +40,7 @@ use windows::core::{BOOL, IInspectable, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
-use crate::frame::{self, Bgra, Layer};
+use crate::frame::{self, Bgra};
 use crate::winlist;
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -465,7 +465,7 @@ impl Capture for WinCapture {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
             let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            let hide = plan.hidden_after_grab(probe::password_manager_windows);
+            let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
             black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
             return self.encode(img, None);
         };
@@ -493,8 +493,34 @@ impl Capture for WinCapture {
         // Close streams of windows that are gone; the monitor streams stay.
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
-        let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
-        for (hwnd, rect, part) in wanted {
+        // A secondary window Windows refuses a capture item for (0x80070057
+        // on Windows 10) is left out, not the whole frame (public #2538):
+        // frame::read_windows. Each window is read once per frame, in paint
+        // order; the largest is the main one.
+        let mut hwnds: Vec<isize> = Vec::new();
+        for (h, _, _) in &wanted {
+            if !hwnds.contains(h) {
+                hwnds.push(*h);
+            }
+        }
+        let main = wanted
+            .iter()
+            .max_by(|a, b| (a.1[2] * a.1[3]).total_cmp(&(b.1[2] * b.1[3])))
+            .map(|w| w.0);
+        let read = frame::read_windows(&hwnds, main, |hwnd| {
+            if !self.streams.contains_key(&hwnd) {
+                // SAFETY: a top-level window handle of the bound target, checked above.
+                let item: Result<GraphicsCaptureItem, _> =
+                    unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) };
+                match item {
+                    Ok(item) => {
+                        let stream = Stream::open(&self.d3d, item)?;
+                        self.streams.insert(hwnd, stream);
+                    }
+                    // Asked again on the next frame (a menu may be gone by then).
+                    Err(e) => return Ok(frame::WindowRead::Refused(err("window item")(e))),
+                }
+            }
             let img = self.window_image(hwnd)?.clone();
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
@@ -502,28 +528,26 @@ impl Capture for WinCapture {
             let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
                 self.streams.remove(&hwnd);
-                continue;
+                return Ok(frame::WindowRead::Dropped);
             }
-            images.push((img, rect, part));
-        }
-        if images.is_empty() {
+            Ok(frame::WindowRead::Pixels(img))
+        })?;
+        if read.iter().all(|(_, img)| img.is_none()) {
             return Err("capture: no window of the target app on screen".into());
         }
-        let layers: Vec<Layer> = images
-            .iter()
-            .map(|(image, rect, part)| Layer {
-                image,
-                origin: [rect[0], rect[1]],
-                keep: *part,
-            })
-            .collect();
-        let mut img = frame::composite(plan.region, &layers);
-        let hide = plan.hidden_after_grab(probe::password_manager_windows);
+        // A refused window is painted black in its place in the paint order,
+        // so the windows under it never show where it really sits.
+        let mut img = frame::composite_windows(plan.region, &wanted, &read);
+        let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
         black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
         self.encode(img, Some(target))
     }
 
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         probe::password_manager_windows()
+    }
+
+    fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        probe::password_manager_windows_for(target_pid)
     }
 }

@@ -15,13 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_RUN = ROOT / "clients/linux/packaging/AppRun"
 
 # The fake python: the library check passes only when TEST_PIPEWIRE is set;
-# the port probe says no brain is running; starting a brain is recorded.
+# the port probe reports a listening brain only when $TEST_DIR/listening
+# exists; starting a brain is recorded.
 PYTHON = """#!/bin/sh
 case "$*" in
   *ctypes*) [ -n "${TEST_PIPEWIRE:-}" ] ;;
   *freefall.cli*) touch "$TEST_DIR/brain.started" ;;
   *secrets*) printf '%064d\n' 0 ;;
-  *socket*) touch "$TEST_DIR/brain.probed"; exit 1 ;;
+  *socket*) touch "$TEST_DIR/brain.probed"; [ -e "$TEST_DIR/listening" ] ;;
   *) exit 1 ;;
 esac
 """
@@ -78,6 +79,7 @@ def test_missing_libpipewire_prints_the_install_command_and_starts_nothing(appdi
 
 
 def test_with_libpipewire_the_client_starts(appdir):
+    (appdir / "listening").touch()  # client mode waits for a separately started brain
     done = run(appdir, "client", pipewire=True)
     assert done.returncode == 0 and (appdir / "client.started").exists()
     assert "PipeWire" not in done.stderr
@@ -85,6 +87,7 @@ def test_with_libpipewire_the_client_starts(appdir):
 
 def test_a_client_built_without_pipewire_is_not_checked(appdir):
     (appdir / "usr/share/freefall/needs-libpipewire").unlink()
+    (appdir / "listening").touch()
     done = run(appdir, "client")
     assert done.returncode == 0 and (appdir / "client.started").exists()
 

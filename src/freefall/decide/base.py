@@ -129,6 +129,44 @@ def risk(levels: int = 5) -> Question:
     )
 
 
+# Act or wait (brain/settle.py): three judgments about the newest frame. Code
+# decides from them whether the next step may act; each asks one thing.
+def page_loading() -> Question:
+    return Question(
+        name="page_loading",
+        kind="predicate",
+        instructions=(
+            "Is a page or app in the screenshot still loading? Yes: a spinner, a progress bar, a "
+            "blank or half-drawn page, or grey placeholder blocks where content will appear. No: "
+            "the page or window is fully drawn, even if it shows an error."
+        ),
+    )
+
+
+def sheet_opening() -> Question:
+    return Question(
+        name="sheet_opening",
+        kind="predicate",
+        instructions=(
+            "Is a dialog, sheet, menu or popover in the screenshot caught partway through opening or "
+            "closing? Yes: it is faded, cut off at an edge or drawn mid-slide. No: it is fully drawn, "
+            "or none is on screen."
+        ),
+    )
+
+
+def agent_acting() -> Question:
+    return Question(
+        name="agent_acting",
+        kind="predicate",
+        instructions=(
+            "Is an assistant or agent in the screenshot still writing its reply or still working? "
+            "Yes: a typing indicator, a stop or cancel button next to a reply in progress, or a "
+            "'thinking' or 'working' label. No: its reply is finished, or no assistant is on screen."
+        ),
+    )
+
+
 def needs_replan() -> Question:
     return Question(
         name="needs_replan",

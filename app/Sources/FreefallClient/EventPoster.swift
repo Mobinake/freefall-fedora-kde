@@ -76,6 +76,17 @@ public final class CGEventPoster: EventPoster {
         ev.flags = CGEventFlags(rawValue: flags)
     }
 
+    /// The character to attach to an unmodified Return or Tab posted to one
+    /// process (background mode). Drive mode's HID events are left as they were.
+    static func backgroundKeyCharacter(_ key: String, flags: UInt64, target: PostTarget) -> UniChar? {
+        guard case .process = target, flags == 0 else { return nil }
+        switch key {
+        case "return": return 0x000D
+        case "tab": return 0x0009
+        default: return nil
+        }
+    }
+
     func deliver(_ ev: CGEvent, _ target: PostTarget) {
         switch target {
         case .system: ev.post(tap: .cghidEventTap)
@@ -132,6 +143,11 @@ public final class CGEventPoster: EventPoster {
             guard let key = e.key, let stroke = downStrokes[key] ?? KeyboardLayout.shared.resolveStroke(key),
                 let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(stroke.code), keyDown: e.kind == .keyDown)
             else { throw PostError.createFailed(e.kind.rawValue) }
+            // Browsers (Firefox/Gecko, Chromium) inspect the event's Unicode
+            // character for unmodified Return/Tab when posted via postToPid.
+            if var u = Self.backgroundKeyCharacter(key, flags: e.flags | stroke.flags, target: target) {
+                ev.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
+            }
             tag(ev, flags: e.flags | stroke.flags)
             deliver(ev, target)
             downStrokes[key] = e.kind == .keyDown ? stroke : nil

@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import re
-from typing import AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+
+# Error text shown to the user is cut here (after scrubbing, never before).
+ERROR_TEXT_LIMIT = 400
+# Google's whole message when a field value is refused without saying which
+# one. The thinking setting is the only model-specific field we send, so this
+# one is treated as a thinking rejection too.
+_GENERIC_INVALID_ARGUMENT = "request contains an invalid argument"
 
 
 def default_thinking(model: str) -> dict | None:
@@ -32,6 +39,31 @@ def default_thinking(model: str) -> dict | None:
     if major == 3 and minor >= 8:
         return {"thinkingLevel": "low"}
     return {"thinkingLevel": "minimal"}
+
+
+def stream_error_text(err: Any) -> str:
+    """`STATUS: message` for an error object Gemini sends inside a stream (or
+    a Live session), scrubbed of keys and cut to ERROR_TEXT_LIMIT."""
+    if not isinstance(err, Mapping):
+        return redact_provider_text(str(err))[:ERROR_TEXT_LIMIT]
+    status = str(err.get("status") or err.get("code") or "unknown")
+    message = str(err.get("message") or "").strip()
+    text = f"{status}: {message}" if message and status not in message else (message or status)
+    return redact_provider_text(text)[:ERROR_TEXT_LIMIT]
+
+
+def is_thinking_rejection(exc: Exception) -> bool:
+    """True when an HTTP 400 is about the thinking setting: its message names
+    thinking (thinkingLevel, thinkingBudget, thinking_config ...) or is
+    Google's generic invalid-argument message. A bad key, an unsupported
+    region or any other 400 is not retried."""
+    text = str(exc)
+    if "HTTP 400" not in text:
+        return False
+    lower = text.lower()
+    # The HTTP error text ends with the body's code when it has one: "... (400)".
+    lower = re.sub(r"\s*\([^()]*\)\s*$", "", lower.rstrip())
+    return "think" in lower or lower.rstrip().rstrip(".").endswith(_GENERIC_INVALID_ARGUMENT)
 
 
 # Gemini counts thinking tokens against maxOutputTokens: gemini-4-hydrogen at
@@ -127,10 +159,7 @@ class GeminiProvider:
                     model_spec=self.name,
                 ):
                     if "error" in ev:
-                        err = ev["error"] if isinstance(ev["error"], dict) else {}
-                        status = err.get("status", "unknown")
-                        detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
+                        raise ProviderError(f"Gemini error: {stream_error_text(ev['error'])}")
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")
@@ -148,11 +177,20 @@ class GeminiProvider:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
             except ProviderError as exc:
-                if not yielded and _drop_thinking_for_retry(payload, exc):
+                # Some models reject a thinking setting with HTTP 400: drop it
+                # once and retry, reusing the frames encoded for this turn.
+                if (
+                    not yielded
+                    and not retried
+                    and is_thinking_rejection(exc)
+                    and _drop_thinking_for_retry(payload, exc)
+                ):
                     retried = True
                     self.timing = StreamTiming()
                     continue
                 raise
+            # An empty or blocked reply yields nothing: the loop ends the turn
+            # with "the planner returned no text" (public #1064, #1165).
             if retried and yielded:
                 self.thinking = None
             self.timing.mark_done()

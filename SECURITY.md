@@ -4,7 +4,9 @@ Freefall can see your screen and, in `--live` mode, control your mouse and keybo
 
 ## Reporting a vulnerability
 
-Please report privately to the maintainers (open a private security advisory on the repository once it is public). Do not open a public issue for vulnerabilities. We aim to reply within 7 days.
+Please report privately to the maintainers. Do not open a public issue for vulnerabilities. We aim to reply within 7 days.
+
+On the public repository, open the **Security** tab and click **Report a vulnerability** to send a private report.
 
 ## Official downloads and look-alikes
 

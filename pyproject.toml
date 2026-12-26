@@ -126,6 +126,7 @@ freefall = ["tested_models.json", "update_keys.json", "model_picks.json"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["real_warm: the test calls providers._http.warm itself (conftest stubs it everywhere else)"]
 
 # CI gate (make ci, docs in CONTRIBUTING.md). Ruff runs on every Python file in
 # the repo; files ignored by git are skipped.

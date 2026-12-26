@@ -13,8 +13,11 @@ from uuid import uuid4
 
 import httpx
 
+from ..providers._http import client
 from .base import MalformedDecision
 from .structured import answers, levels, validate
+
+DECIDE_TIMEOUT = httpx.Timeout(30.0)  # as before, for every phase of the call
 
 
 def systemone_questions(questions):
@@ -90,18 +93,17 @@ class JevDecider:
         headers = {"Authorization": f"Bearer {key}"}
         if images and not self.openrouter:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                f"{self.base_url}/{path}",
-                json=body,
-                headers=headers,
-            )
-            response.raise_for_status()
-            try:
-                reply = response.json()
-            except ValueError:
-                raise MalformedDecision("System One reply is not JSON") from None
-            return systemone_answers(questions, reply, self.name, start)
+        # The pooled client of this base URL, so each decision after the
+        # first (or after the session's warm-up) skips a new TLS setup.
+        response = await client(self.base_url).post(
+            f"{self.base_url}/{path}", json=body, headers=headers, timeout=DECIDE_TIMEOUT
+        )
+        response.raise_for_status()
+        try:
+            reply = response.json()
+        except ValueError:
+            raise MalformedDecision("System One reply is not JSON") from None
+        return systemone_answers(questions, reply, self.name, start)
 
 
 def create(model, config):

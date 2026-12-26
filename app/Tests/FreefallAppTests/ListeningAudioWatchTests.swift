@@ -220,7 +220,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
     #expect(state.overlay.model.labelText != AppState.noAudioWarning)
 }
 
-// MARK: - A stall that goes on (review round 2)
+// MARK: - A stall that goes on
 
 /// The overlay's own 4 s error reset, run through its real code path.
 @MainActor

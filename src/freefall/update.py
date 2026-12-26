@@ -398,7 +398,10 @@ def pick_release(releases: list, current: tuple[int, int, int]) -> dict | None:
         v = tag_version(r.get("tag_name") if isinstance(r.get("tag_name"), str) else "")
         if v is None or v <= best_v:
             continue
-        names = {a.get("name") for a in r.get("assets") or [] if isinstance(a, dict)}
+        assets = r.get("assets")
+        if not isinstance(assets, list):
+            continue
+        names = {a["name"] for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)}
         if MANIFEST_NAME in names and SIGNATURE_NAME in names:
             best, best_v = r, v
     return best

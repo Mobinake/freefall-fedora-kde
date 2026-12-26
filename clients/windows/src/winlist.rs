@@ -6,7 +6,7 @@
 //! time (GetProcessTimes); a process counts as alive only while a zero-timeout
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
-use freefall_client_core::privacy::{TargetBinding, WindowInfo, is_password_manager, visible_vaults};
+use freefall_client_core::privacy::{TargetBinding, WindowInfo, is_password_manager, visible_vaults_for};
 
 /// Which monitor streams a re-enumerated layout invalidates (#748), pure:
 /// a stream (keyed by -(display index + 1)) survives only when its monitor
@@ -169,23 +169,36 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
 
 /// On-screen windows of password managers (privacy::is_password_manager), by
 /// the image path of the app that owns each window (`exe`) and its title.
-/// Frames black them out, in full screen and in Private mode.
-pub fn password_manager_rects(
+/// Frames black them out, in full screen and in Private mode. With
+/// `target_pid` (Private mode), a vault of that process is covered only by
+/// its own windows: other apps' windows are not in the frame.
+pub fn password_manager_rects_for(
     raws: &[RawWindow],
+    target_pid: Option<u32>,
     exe: &dyn Fn(u32) -> Option<String>,
     title: &dyn Fn(isize) -> String,
 ) -> Vec<[f64; 4]> {
     // EnumWindows lists top first: each vault loses the parts that opaque,
-    // captured windows in front of it cover (privacy::visible_vaults).
-    visible_vaults(
+    // captured windows in front of it cover (privacy::visible_vaults_for).
+    visible_vaults_for(
         raws,
         |w| {
             let (pid, _) = owner(w);
             w.on_screen() && is_password_manager(&exe(pid).unwrap_or_default(), &title(w.hwnd))
         },
         |w| w.on_screen() && !w.see_through && !w.excluded_from_capture,
+        |w| target_pid.is_some_and(|pid| owner(w).0 == pid),
+        target_pid.is_some(),
         RawWindow::rect,
     )
+}
+
+pub fn password_manager_rects(
+    raws: &[RawWindow],
+    exe: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> Vec<[f64; 4]> {
+    password_manager_rects_for(raws, None, exe, title)
 }
 
 /// The target's windows to capture in Private mode, bottom first (paint
@@ -203,6 +216,179 @@ pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> V
 /// `fallback` (the target's topmost window). Background keys go there.
 pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
     candidates.iter().copied().find(|h| *h != 0).unwrap_or(fallback)
+}
+
+/// Win32 edit-control style flags checked so background typing never targets
+/// a password field or read-only display box.
+pub const ES_PASSWORD: u32 = 0x0020;
+pub const ES_READONLY: u32 = 0x0800;
+
+/// Win32 class names of classic and DirectWrite text-editing controls
+/// (classic `Edit`, RichEdit, and Windows 11 Notepad's `RichEditD2DPT`).
+pub fn is_text_control_class(class: &str) -> bool {
+    let lower = class.to_ascii_lowercase();
+    lower == "edit" || lower.starts_with("richedit")
+}
+
+/// One descendant child window under the target's topmost window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildWindow {
+    pub hwnd: isize,
+    /// An `Edit` or `RichEdit*` control by its own class or by the class it
+    /// was made from (`RealGetWindowClassW`: WinForms `WindowsForms10.EDIT...`
+    /// and VCL `TEdit` are edits underneath).
+    pub text_control: bool,
+    pub visible: bool,
+    pub enabled: bool,
+    pub has_area: bool,
+    /// True when this is, holds or may be a password field: `ES_PASSWORD` on
+    /// an edit, UI Automation `IsPassword` on it or anything inside it, for
+    /// every class. Fails closed: true whenever that could not be read, and
+    /// for windows the caller did not check.
+    pub password: bool,
+    pub read_only: bool,
+    /// True when this child is (or sits inside) the last clicked child window.
+    pub under_clicked: bool,
+}
+
+impl ChildWindow {
+    /// True when this child is a visible, enabled, non-password, writable
+    /// text control with non-zero bounds (excludes hidden tabs and secrets).
+    pub fn is_writable_text(&self) -> bool {
+        self.visible && self.enabled && self.has_area && !self.password && !self.read_only && self.text_control
+    }
+}
+
+/// The error when the window keys would go to beyond focus and caret (the
+/// clicked one, or the one picked for it) is, holds or may be a password field
+/// (public #1155 review): Background never types there, and never moves on to
+/// another field, where the secret would land in plain text.
+pub const MAY_BE_PASSWORD: &str = "type_not_delivered: the field these keys would go to is or may be a password \
+     field; Background mode types into a password field only when the app reports it has keyboard focus";
+
+/// The last click or double line's window, as the key target sees it now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastClick {
+    /// No click line since the session began (or on another target).
+    None,
+    /// A live window of the target under its topmost window.
+    Window(isize),
+    /// Gone, or no longer under the topmost window.
+    Lost,
+}
+
+/// The target thread's `GUITHREADINFO` windows, each with whether it belongs
+/// to the target app instance (0 = none reported).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThreadFocus {
+    pub focus: (isize, bool),
+    pub caret: (isize, bool),
+    pub active: (isize, bool),
+}
+
+/// Target window chosen for background key/char messages (public #1155).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyTarget {
+    /// `GUITHREADINFO` reported an active focus or caret control.
+    Focus(isize),
+    /// A prior click landed on (or inside a wrapper around) this writable text control.
+    ClickedText(isize),
+    /// The window has a single visible writable text control (e.g. Notepad).
+    UniqueText(isize),
+    /// A prior click hit this non-top-level child (e.g. a custom editor pane).
+    Clicked(isize),
+    /// Multiple writable text controls exist and none was focused or clicked.
+    AmbiguousText(isize),
+    /// No child editor found; fell back to `hwndActive` or `top`.
+    TopFallback(isize),
+}
+
+impl KeyTarget {
+    pub fn hwnd(self) -> isize {
+        match self {
+            KeyTarget::Focus(h)
+            | KeyTarget::ClickedText(h)
+            | KeyTarget::UniqueText(h)
+            | KeyTarget::Clicked(h)
+            | KeyTarget::AmbiguousText(h)
+            | KeyTarget::TopFallback(h) => h,
+        }
+    }
+}
+
+/// Choose the target window for background keyboard input (public #1155).
+///
+/// When an app is in the background, `GetGUIThreadInfo` reports null
+/// `hwndFocus` and `hwndCaret`, and `hwndActive` is the outer frame window
+/// (`Notepad`, `FreefallFixture`, etc.) which discards `WM_CHAR`. Prefer a
+/// focused/caret control first, then a clicked text child, then a unique
+/// visible writable text child (`RichEditD2DPT`, `Edit`), never guessing
+/// blindly when multiple writable fields exist.
+///
+/// Never laxer than `first_window` with its ownership check: focus, caret or
+/// active in another process (a WebView2 or browser embed, a preview
+/// handler) refuses the line with `off_target_window`; a focus or caret of the
+/// target's own is used as is; with neither, the active window (else `top`)
+/// stays the fallback. `last_click` is the window under the last click or
+/// double line only (as the core's `clicked`); when it is, holds or may be a
+/// password field the line is refused rather than sent elsewhere, and when it
+/// is lost (closed, or outside `top`) nothing is guessed: main's fallback.
+pub fn background_key_target(
+    thread: ThreadFocus,
+    last_click: LastClick,
+    children: &[ChildWindow],
+    top: isize,
+) -> Result<KeyTarget, &'static str> {
+    let ThreadFocus { focus, caret, active } = thread;
+    if [focus, caret, active].iter().any(|&(h, own)| h != 0 && !own) {
+        return Err("off_target_window");
+    }
+    if let Some(h) = [focus.0, caret.0].into_iter().find(|h| *h != 0) {
+        return Ok(KeyTarget::Focus(h));
+    }
+    let fallback = if active.0 != 0 { active.0 } else { top };
+    let clicked = match last_click {
+        LastClick::None => None,
+        // The click went to the top window itself (a field it draws without
+        // a window of its own, maybe a password box the gate asked about), to
+        // a window that is gone or to one no longer under `top`: whatever it
+        // was, never pick another field; main's fallback instead.
+        LastClick::Window(c) if c == 0 || c == top => return Ok(KeyTarget::TopFallback(fallback)),
+        LastClick::Lost => return Ok(KeyTarget::TopFallback(fallback)),
+        LastClick::Window(c) => Some(c),
+    };
+    let writable: Vec<&ChildWindow> = children.iter().filter(|c| c.is_writable_text()).collect();
+    let mut clicked_window = None;
+    if let Some(clicked) = clicked {
+        // A window this list does not hold could not be checked: fail closed.
+        let Some(exact) = children.iter().find(|c| c.hwnd == clicked) else {
+            return Err(MAY_BE_PASSWORD);
+        };
+        if exact.password || children.iter().any(|c| c.under_clicked && c.password) {
+            return Err(MAY_BE_PASSWORD);
+        }
+        if exact.is_writable_text() {
+            return Ok(KeyTarget::ClickedText(clicked));
+        }
+        let under: Vec<isize> = writable.iter().filter(|c| c.under_clicked).map(|c| c.hwnd).collect();
+        if under.len() == 1 {
+            return Ok(KeyTarget::ClickedText(under[0]));
+        }
+        clicked_window = Some(exact);
+    }
+    if writable.len() == 1 {
+        return Ok(KeyTarget::UniqueText(writable[0].hwnd));
+    }
+    if writable.len() > 1 {
+        return Ok(KeyTarget::AmbiguousText(fallback));
+    }
+    if let Some(c) = clicked_window
+        && c.visible
+        && c.enabled
+    {
+        return Ok(KeyTarget::Clicked(c.hwnd));
+    }
+    Ok(KeyTarget::TopFallback(fallback))
 }
 
 /// `--private NAME`: the executable's file stem, case-insensitive
@@ -456,6 +642,133 @@ mod tests {
         assert_eq!(
             password_manager_rects(&raws, &exe, &title),
             vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+    }
+
+    #[test]
+    fn private_mode_target_vaults_are_not_covered_by_other_apps_windows() {
+        // Top first: another app's opaque window over 1Password (pid 11) and
+        // over Explorer's Credential Manager (pid 12). Scoped to the vault's
+        // own process, the other app covers nothing; unscoped both are hidden.
+        let raws = vec![
+            raw(1, 10, [0, 0, 800, 600]),
+            raw(2, 11, [100, 100, 500, 400]),
+            raw(3, 12, [0, 0, 100, 100]),
+        ];
+        let exe = |pid: u32| {
+            Some(
+                match pid {
+                    10 => r"C:\fixture\Safari.exe",
+                    11 => r"C:\fixture\1Password.exe",
+                    _ => r"C:\Windows\explorer.exe",
+                }
+                .to_string(),
+            )
+        };
+        let title = |hwnd: isize| {
+            if hwnd == 3 {
+                "Credential Manager".into()
+            } else {
+                String::new()
+            }
+        };
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(11), &exe, &title),
+            vec![[100.0, 100.0, 400.0, 300.0]]
+        );
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(12), &exe, &title),
+            vec![[0.0, 0.0, 100.0, 100.0]]
+        );
+        assert!(password_manager_rects(&raws, &exe, &title).is_empty());
+    }
+
+    #[test]
+    fn private_mode_normal_target_still_covers_a_background_vault() {
+        // Top first: the FixtureApp target (pid 10) over the right part of a
+        // 1Password window (pid 11). Its pixels are in the Private-mode
+        // frame, so it still covers the vault; the left part is blacked out.
+        let raws = vec![raw(1, 10, [200, 0, 600, 400]), raw(2, 11, [0, 0, 400, 300])];
+        let exe = |pid: u32| {
+            Some(
+                if pid == 10 {
+                    r"C:\fixture\FixtureApp.exe"
+                } else {
+                    r"C:\fixture\1Password.exe"
+                }
+                .to_string(),
+            )
+        };
+        let title = |_| String::from("FixtureApp");
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(10), &exe, &title),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+        let covered = vec![raw(1, 10, [-10, -10, 500, 500]), raw(2, 11, [0, 0, 400, 300])];
+        assert!(password_manager_rects_for(&covered, Some(10), &exe, &title).is_empty());
+    }
+
+    #[test]
+    fn private_mode_store_password_manager_matches_through_owner_not_frame_host() {
+        // A Store password manager is drawn in an ApplicationFrameHost.exe
+        // frame; owner() attributes the frame to the app's CoreWindow process.
+        let host_pid = 500;
+        let store_pid = 42;
+        let other_store_pid = 43;
+        let store_frame = |hwnd, app_pid, core, bounds| RawWindow {
+            class: FRAME_HOST_CLASS.into(),
+            frame_host: true,
+            hosted: vec![(CORE_WINDOW_CLASS.into(), app_pid, core)],
+            ..raw(hwnd, host_pid, bounds)
+        };
+        let exe = |pid: u32| {
+            Some(
+                if pid == host_pid {
+                    r"C:\Windows\System32\ApplicationFrameHost.exe"
+                } else if pid == store_pid {
+                    r"C:\Program Files\WindowsApps\Microsoft.1Password_8wekyb3d8bbwe\1Password.exe"
+                } else if pid == other_store_pid {
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_8wekyb3d8bbwe\CalculatorApp.exe"
+                } else {
+                    r"C:\fixture\Safari.exe"
+                }
+                .to_string(),
+            )
+        };
+        let title = |_| String::new();
+        let vault = store_frame(1, store_pid, 11, [0, 0, 400, 300]);
+
+        // Private mode targets the Store password manager: another app's
+        // opaque window and another Store app's frame in front of it (both
+        // drawn by the same ApplicationFrameHost.exe) cover nothing.
+        let raws = vec![
+            raw(2, 10, [0, 0, 800, 600]),
+            store_frame(3, other_store_pid, 13, [0, 0, 800, 600]),
+            vault.clone(),
+        ];
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(store_pid), &exe, &title),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+
+        // Targeting the raw ApplicationFrameHost.exe pid is not the Store
+        // app: the vault is covered as in non-target mode.
+        let raws = vec![raw(2, 10, [200, 0, 600, 400]), vault.clone()];
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(host_pid), &exe, &title),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+        assert_eq!(
+            password_manager_rects(&raws, &exe, &title),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+
+        // The target app's own opaque Store window in front covers the
+        // overlapping part of the vault (and is itself masked).
+        let raws = vec![store_frame(4, store_pid, 14, [200, 0, 400, 300]), vault];
+        assert_eq!(
+            password_manager_rects_for(&raws, Some(store_pid), &exe, &title),
+            vec![[200.0, 0.0, 200.0, 300.0], [0.0, 0.0, 200.0, 300.0]]
         );
     }
 
@@ -846,6 +1159,254 @@ mod tests {
         };
         assert_eq!(find_target(&list, "powershell", &image).unwrap(), shell);
         assert_eq!(find_target(&list, "PowerShell.exe", &image).unwrap(), shell);
+    }
+
+    fn child(hwnd: isize, class: &str) -> ChildWindow {
+        ChildWindow {
+            hwnd,
+            text_control: is_text_control_class(class),
+            visible: true,
+            enabled: true,
+            has_area: true,
+            password: false,
+            read_only: false,
+            under_clicked: false,
+        }
+    }
+
+    /// No focus or caret (the app is in the background); `active` is the frame.
+    fn bg(active: isize) -> ThreadFocus {
+        ThreadFocus {
+            active: (active, active != 0),
+            ..ThreadFocus::default()
+        }
+    }
+
+    #[test]
+    fn background_key_target_selects_writable_child_and_skips_passwords() {
+        // Focus or caret of the target's own wins first.
+        let focus = ThreadFocus {
+            focus: (7, true),
+            active: (1, true),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(focus, LastClick::Window(9), &[child(10, "RichEditD2DPT")], 1),
+            Ok(KeyTarget::Focus(7))
+        );
+        let caret = ThreadFocus {
+            caret: (8, true),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(caret, LastClick::None, &[child(10, "RichEditD2DPT")], 1),
+            Ok(KeyTarget::Focus(8))
+        );
+
+        // Windows 11 Notepad in background: inactive tab is hidden, active tab
+        // RichEditD2DPT is unique visible writable text child (never outer frame 1).
+        let mut hidden_tab = child(11, "RichEditD2DPT");
+        hidden_tab.visible = false;
+        let notepad_children = vec![
+            child(10, "NotepadTextBox"),
+            child(12, "RichEditD2DPT"),
+            hidden_tab,
+            child(13, "Windows.UI.Composition.DesktopWindowContentBridge"),
+        ];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::None, &notepad_children, 1),
+            Ok(KeyTarget::UniqueText(12))
+        );
+
+        // Clicking the NotepadTextBox wrapper still selects its RichEditD2DPT child.
+        let mut clicked_wrapper = notepad_children.clone();
+        clicked_wrapper[0].under_clicked = true;
+        clicked_wrapper[1].under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(10), &clicked_wrapper, 1),
+            Ok(KeyTarget::ClickedText(12))
+        );
+
+        // Password and read-only edits are never auto-selected; FreefallFixture's
+        // single plain EDIT is chosen over its ES_PASSWORD field.
+        let mut pw = child(21, "EDIT");
+        pw.password = true;
+        let mut ro = child(22, "Edit");
+        ro.read_only = true;
+        let fixture_children = vec![child(20, "EDIT"), pw, ro, child(23, "BUTTON")];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::None, &fixture_children, 1),
+            Ok(KeyTarget::UniqueText(20))
+        );
+
+        // Multiple writable fields without focus or click report AmbiguousText;
+        // clicking one selects it cleanly.
+        let two_fields = vec![child(30, "EDIT"), child(31, "EDIT")];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::None, &two_fields, 1),
+            Ok(KeyTarget::AmbiguousText(1))
+        );
+        let mut clicked_31 = two_fields.clone();
+        clicked_31[1].under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(31), &clicked_31, 1),
+            Ok(KeyTarget::ClickedText(31))
+        );
+
+        // Custom pane with no Win32 Edit children uses last_clicked if non-top.
+        let mut custom = vec![child(40, "CustomEditorPane")];
+        custom[0].under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(40), &custom, 1),
+            Ok(KeyTarget::Clicked(40))
+        );
+        assert_eq!(
+            background_key_target(bg(99), LastClick::None, &custom, 1),
+            Ok(KeyTarget::TopFallback(99))
+        );
+        // A click on the frame itself is no click on a child.
+        assert_eq!(
+            background_key_target(bg(0), LastClick::Window(1), &custom, 1),
+            Ok(KeyTarget::TopFallback(1))
+        );
+    }
+
+    /// Review: a click that landed on the top window itself may have hit a
+    /// password box it draws without a window of its own (the gate asked about
+    /// the secure node under the click); the secret must never move on to the
+    /// app's one plain `Edit` child.
+    #[test]
+    fn a_click_on_the_top_window_never_moves_keys_to_another_field() {
+        let plain = [child(52, "Edit")];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::None, &plain, 9),
+            Ok(KeyTarget::UniqueText(52))
+        );
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(9), &plain, 9),
+            Ok(KeyTarget::TopFallback(1))
+        );
+        assert_eq!(
+            background_key_target(bg(0), LastClick::Window(9), &plain, 9),
+            Ok(KeyTarget::TopFallback(9))
+        );
+    }
+
+    /// Review of public #1155: main's `focus_window` refuses when the focus,
+    /// caret or active window belongs to another process; the key target must
+    /// too, and never move on to a child or the frame.
+    #[test]
+    fn background_key_target_refuses_focus_in_another_process() {
+        let notepad = [child(10, "RichEditD2DPT")];
+        // A WebView2 or browser embed child of another process holds focus.
+        let foreign_focus = ThreadFocus {
+            focus: (77, false),
+            active: (1, true),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(foreign_focus, LastClick::None, &notepad, 1),
+            Err("off_target_window")
+        );
+        assert_eq!(
+            background_key_target(foreign_focus, LastClick::Window(10), &notepad, 1),
+            Err("off_target_window")
+        );
+        let foreign_caret = ThreadFocus {
+            caret: (78, false),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(foreign_caret, LastClick::None, &notepad, 1),
+            Err("off_target_window")
+        );
+        let foreign_active = ThreadFocus {
+            active: (79, false),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(foreign_active, LastClick::None, &notepad, 1),
+            Err("off_target_window")
+        );
+        // Own focus with a foreign caret: still refused (stricter than main).
+        let mixed = ThreadFocus {
+            focus: (7, true),
+            caret: (78, false),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(mixed, LastClick::None, &notepad, 1),
+            Err("off_target_window")
+        );
+    }
+
+    /// Review of public #1155: a WinForms (`WindowsForms10.EDIT...`) or VCL
+    /// (`TEdit`) password box is no `Edit` by its own class. The caller reads
+    /// the password state for every class (real class style, UI Automation);
+    /// the chooser then refuses a clicked password field on every path and
+    /// never moves the secret on to another field.
+    #[test]
+    fn background_key_target_refuses_a_clicked_password_field_of_any_class() {
+        // WinForms password box: no Edit child by class name, so the PR took
+        // the Clicked path; now refused.
+        let mut winforms_pw = child(50, "WindowsForms10.EDIT.app.0.141b42a_r6_ad1");
+        winforms_pw.text_control = false;
+        winforms_pw.password = true;
+        winforms_pw.under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(50), &[winforms_pw.clone()], 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        // Same with a plain field elsewhere: never typed into the other field.
+        let mut vcl_pw = child(51, "TEdit");
+        vcl_pw.password = true;
+        vcl_pw.under_clicked = true;
+        let login = vec![child(52, "Edit"), vcl_pw];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(51), &login, 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        // The clicked window closed or is outside the top window now: never
+        // guess the plain field, main's fallback (the frame) instead.
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Lost, &login, 1),
+            Ok(KeyTarget::TopFallback(1))
+        );
+        // A clicked container holding a password field is refused too.
+        let mut panel = child(60, "TPanel");
+        panel.under_clicked = true;
+        let mut inner_pw = child(61, "Edit");
+        inner_pw.password = true;
+        inner_pw.under_clicked = true;
+        let mut inner_user = child(62, "Edit");
+        inner_user.under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(60), &[panel, inner_pw, inner_user], 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        // A clicked window the list does not hold could not be checked.
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(70), &[child(52, "Edit")], 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        // Unknown password state (the caller fails closed) counts as a password.
+        let mut unread = child(80, "CustomEditorPane");
+        unread.password = true;
+        unread.under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(80), &[unread], 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        // Focus on a password field is main's path: the gate's focus mark
+        // covers it, so the chooser returns it as before.
+        let focused = ThreadFocus {
+            focus: (50, true),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(focused, LastClick::Window(50), &[winforms_pw], 1),
+            Ok(KeyTarget::Focus(50))
+        );
     }
 }
 

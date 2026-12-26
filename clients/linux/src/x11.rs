@@ -324,15 +324,32 @@ impl X11 {
     }
 
     /// The visible parts of password manager windows
-    /// (windows::password_manager_rects). A window above covers one only
+    /// (windows::password_manager_rects_for). A window above covers one only
     /// when the window manager manages it (not a popup or an overlay) and
     /// its depth is not 32 bits (a 32-bit window may be translucent).
     pub fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        self.password_manager_windows_for(None)
+    }
+
+    pub fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        self.password_manager_windows_with(target_pid, &|_| true)
+    }
+
+    pub fn password_manager_windows_with(
+        &self,
+        target_pid: Option<u32>,
+        target_painted: &dyn Fn(Window) -> bool,
+    ) -> Vec<[f64; 4]> {
         let managed: HashSet<Window> = self
             .prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096)
             .into_iter()
             .collect();
         let covers = |w: &X11Window| {
+            // In Private mode an unpainted target window is skipped when
+            // compositing, so it must not carve a hole in a vault below it.
+            if target_pid.is_some_and(|pid| w.pid == Some(pid)) && !target_painted(w.frame) {
+                return false;
+            }
             let depth = self
                 .conn
                 .get_geometry(w.frame)
@@ -341,7 +358,13 @@ impl X11 {
                 .map(|g| g.depth);
             (managed.is_empty() || managed.contains(&w.id)) && depth.is_some_and(|d| d < 32)
         };
-        windows::password_manager_rects(&self.list(), &|w| self.app_names(w), &|id| self.title(id), &covers)
+        windows::password_manager_rects_for(
+            &self.list(),
+            target_pid,
+            &|w| self.app_names(w),
+            &|id| self.title(id),
+            &covers,
+        )
     }
 }
 
@@ -610,10 +633,16 @@ impl Capture for X11Capture {
         self.x.password_manager_windows()
     }
 
+    fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        let paint = self.paint.borrow();
+        self.x
+            .password_manager_windows_with(target_pid, &|frame| paint.painted(frame))
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let (mut canvas, owner) = self.grab_canvas(display, plan)?;
         // Password manager windows, before scaling and JPEG.
-        let hide = plan.hidden_after_grab(|| self.x.password_manager_windows());
+        let hide = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
         black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
         let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {

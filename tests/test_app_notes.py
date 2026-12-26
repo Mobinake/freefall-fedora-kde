@@ -336,7 +336,7 @@ def test_cli_reads_a_name_or_note_after_double_dash_even_with_a_leading_dash(cli
     assert code == 0 and json.loads(out)["app"] == "-Mail" and json.loads(out)["apps"] == {}
 
 
-def test_cli_json_is_ascii_and_works_under_a_latin1_locale(tmp_path):
+def test_cli_json_is_ascii_with_latin1_stdout(tmp_path):
     import os
     import subprocess
     from pathlib import Path
@@ -344,17 +344,10 @@ def test_cli_json_is_ascii_and_works_under_a_latin1_locale(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text(f"data_dir = '{tmp_path / 'data'}'\n", encoding="utf-8")
     note = "Signe \u00ab Sam \u00bb, r\u00e9ponds en \u65e5\u672c\u8a9e \u2713"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHONIOENCODING", "PYTHONUTF8"))}
-    env.update(LC_ALL="en_US.ISO8859-1", LANG="en_US.ISO8859-1", PYTHONUTF8="0")
+    # Keep Unicode arguments intact while exercising an output stream that
+    # cannot encode the full note. No installed locale is needed.
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "latin-1:strict"}
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-    # The app passes the note as UTF-8 argv. macOS (and Windows) Python reads
-    # argv as UTF-8 whatever the locale; on Linux the locale decodes argv
-    # (Latin-1, or ASCII when the locale is not installed), and a Latin-1
-    # terminal there sends Latin-1 bytes, which that decodes right.
-    probe = [sys.executable, "-c", "import sys; print(sys.getfilesystemencoding())"]
-    argv_encoding = subprocess.run(probe, capture_output=True, env=env, text=True, timeout=60).stdout.strip()
-    if argv_encoding.lower().replace("-", "") != "utf8":
-        pytest.skip(f"argv is decoded as {argv_encoding} under this locale here, not as UTF-8 like the app sends it")
     cmd = [
         sys.executable,
         "-m",

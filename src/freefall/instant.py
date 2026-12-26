@@ -415,6 +415,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     raise InstantError(f"unknown instant command {k!r}")
 
 
+def _finite_number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, int] | None:
     """Global Quartz point -> pixels of `frame`, or None when outside it.
 
@@ -422,20 +426,23 @@ def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, 
     global points; a whole-display frame maps through its display's origin
     and size from `session.create`.
     """
-    if not (isinstance(gx, (int, float)) and isinstance(gy, (int, float)) and math.isfinite(gx) and math.isfinite(gy)):
+    if not (_finite_number(gx) and _finite_number(gy)):
         return None
     region = frame.meta.get("region")
-    if isinstance(region, list) and len(region) == 4 and all(isinstance(v, (int, float)) for v in region):
+    if isinstance(region, list) and len(region) == 4 and all(_finite_number(v) for v in region):
         ox, oy, w_pt, h_pt = region
     else:
         d = displays.get(frame.meta.get("display"))
         if not d:
             return None
         try:
-            ox, oy = float(d["origin"][0]), float(d["origin"][1])
-            w_pt, h_pt = float(d["width_pt"]), float(d["height_pt"])
-        except (KeyError, IndexError, TypeError, ValueError):
+            ox, oy = d["origin"][0], d["origin"][1]
+            w_pt, h_pt = d["width_pt"], d["height_pt"]
+        except (KeyError, IndexError, TypeError):
             return None
+        if not all(_finite_number(v) for v in (ox, oy, w_pt, h_pt)):
+            return None
+        ox, oy, w_pt, h_pt = float(ox), float(oy), float(w_pt), float(h_pt)
     if not (w_pt > 0 and h_pt > 0):
         return None
     lx, ly = gx - ox, gy - oy

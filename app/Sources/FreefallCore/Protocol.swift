@@ -39,6 +39,8 @@ public enum EventType {
     public static let confirmRequest = "confirm.request"
     public static let inkDraw = "ink.draw"
     public static let say = "say"
+    /// The words of a say line still streaming (to clients that send `say.stream`); the `say` that follows replaces them.
+    public static let sayPartial = "say.partial"
     public static let taskUpdated = "task.updated"
     public static let taskSteered = "task.steered"
     public static let clockReport = "clock.report"
@@ -634,6 +636,13 @@ public struct InkDraw: Codable, Equatable, Sendable {
 }
 
 public struct SayEvent: Codable, Equatable, Sendable { public var text: String }
+
+/// `say.partial`: the words so far of a say line the model is still writing,
+/// or `withdrawn: true` when that line will not run.
+public struct SayPartial: Codable, Equatable, Sendable {
+    public var text: String
+    public var withdrawn: Bool?
+}
 
 public struct RoutineStep: Codable, Equatable, Sendable {
     public var action: String

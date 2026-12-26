@@ -493,11 +493,21 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is allowed in System Settings > Privacy & Security > \(page)."
     }
 
+    /// On-screen windows now, as CGWindowListCopyWindowInfo reports them.
+    /// Replaceable in tests.
+    var windowList: () -> [[String: Any]] = {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
     /// Password manager windows on screen now (Quartz points), blacked out
-    /// with the password fields. Replaceable in tests.
-    var passwordManagerWindows: () -> [CGRect] = {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        return PasswordManagers.rects(list ?? []) { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    /// with the password fields. In Private mode only the bound app's own
+    /// windows can cover its vaults in the frame. Replaceable in tests.
+    lazy var passwordManagerWindows: () -> [CGRect] = { [weak self] in
+        guard let self else { return [] }
+        let target = self.options.guardsFrames ? self.bound?.pid : nil
+        return PasswordManagers.rects(self.windowList(), capturedPID: target) {
+            NSRunningApplication(processIdentifier: $0)?.bundleIdentifier
+        }
     }
 
     /// The list read for the previous frame: it was current before this

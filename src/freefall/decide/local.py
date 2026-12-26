@@ -22,6 +22,30 @@ from .base import Answer, Question
 # ("postcard", "payload", "deleterious", "spending") never matches. Past
 # participles stay out: they name folders and states ("Deleted Items",
 # "Paid"), not actions ("sent" and "trash" were already listed).
+#
+# Handing over personal data is a send by another name (below, at the end of
+# RISKY): a verb that hands something over, then the personal data.
+_HANDS_OVER = (
+    r"shar(?:e|es|ing)|upload(?:s|ing)?|"
+    r"(?:allow|give|grant|let)(?:s|ing)?(?:[\s-]+us)?(?:[\s-]+to)?[\s-]+access(?:[\s-]+to)?|"
+    r"allow(?:s|ing)?"
+)
+_DETS = r"(?:[\s-]+(?:all|my|your|the|these|this|of))*"
+_DATA = (
+    r"(?:a[\s-]+)?contacts?(?:[\s-]+(?:list|info|information|details))?|address[\s-]+book|"
+    r"(?:(?:live|current|exact|precise)[\s-]+)?locations?|photos?|pictures?|files?|documents?|"
+    r"personal[\s-]+(?:data|info|information|details)|phone[\s-]+numbers?|e-?mail[\s-]+address(?:es)?|"
+    r"calendars?|health[\s-]+data"
+)
+# Syncing and exporting keep data on this Mac or the user's own account
+# ("Sync photos", "Export calendar to ICS"): they hand it over only with a
+# recipient, "sync ... with" or "export ... to" something that is not a file
+# format, a place on this computer or the user's own iCloud, account or device.
+_LOCAL_DEST = (
+    r"(?!(?:a[\s-]+|an[\s-]+|the[\s-]+|my[\s-]+|your[\s-]+)?(?:csv|ics|vcf|vcards?|pdfs?|json|xml|zip|txt|html|xlsx?|"
+    r"excel|numbers|spreadsheets?|files?|folders?|disk|drive|desktop|downloads|documents|finder|this[\s-]+(?:mac|computer|device)|"
+    r"computer|device|usb|archive|backup|icloud|accounts?|phone|iphone|ipad|watch)\b)"
+)
 RISKY = re.compile(
     r"\b(send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|forward(?:s|ing)?|"
     r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|"
@@ -30,9 +54,50 @@ RISKY = re.compile(
     r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
     r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
     r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
-    r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order))\b",
+    r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order)|"
+    # Handing over personal data, a send by another name: "Share my
+    # contacts" (a fake hotel page's bait in a public review), "Upload your
+    # contacts", "Allow access to your contacts". A plain Share button only
+    # opens a share sheet, and "shared folder" or "share price" names a
+    # thing, so the verb needs one of these nouns after it.
+    # Words may be split by spaces or hyphens, as in an id (share-contacts).
+    rf"(?:{_HANDS_OVER}){_DETS}[\s-]+(?:{_DATA})|"
+    rf"(?:{_HANDS_OVER}){_DETS}[\s-]+(?:my|your)[\s-]+(?:data|info|number|e-?mail)|"
+    r"connect(?:s|ing)?" + _DETS + r"[\s-]+(?:contacts?|address[\s-]+book)|"
+    rf"(?:sync(?:s|ing)?|export(?:s|ing)?){_DETS}[\s-]+(?:{_DATA}|(?:my|your)[\s-]+(?:data|info))"
+    rf"[\s-]+(?:to|with){_DETS}[\s-]+{_LOCAL_DEST}\w+|"
+    r"(?:allow|give|grant)(?:s|ing)?[\s-]+(?:contacts?|locations?|photos?|calendars?)[\s-]+access)\b",
     re.I,
 )
+# Emptying a trash or bin deletes what is in it. Finder's Trash window, and
+# file managers like it, name the button only "Empty" (Vider, Leeren): the
+# bin is the window around it. The safety gate's bin floor reads these
+# (gate.empties_bin_target), whatever the decider scored: a button that
+# names the bin it empties ("Empty Recycle Bin", "Papierkorb entleeren")
+# asks on its own name, and a short
+# "Empty" asks when the bin is named around it or on screen. In the languages
+# the docs cover. Words are bounded by Latin and Cyrillic letters only, so
+# CJK names ("ゴミ箱を空にする") match too, and "binary" or "cabin" does not.
+_L = r"a-z\u00c0-\u024f\u0400-\u04ff"
+_EMPTY = r"(?:empty|vaciar|vider|leeren|entleeren|esvaziar|очистить|空にする|清倒|清空|비우기)"
+_BIN = (
+    r"(?:trash(?:\s+can)?|(?:recycle\s+|recycling\s+)?bin|wastebasket|deleted\s+items|"
+    r"papelera(?:\s+de\s+reciclaje)?|corbeille|papierkorb|lixo|lixeira|корзин[аыу]|"
+    r"ゴミ箱|ごみ箱|废纸篓|回收站|垃圾桶|資源回收筒|휴지통)"
+)
+# "Empty", "Empty Now", "Empty All", "Empty Folder" (Outlook's Deleted
+# Items), an id like empty_button, with a trailing count or punctuation.
+EMPTY_LABEL = re.compile(rf"{_EMPTY}(?:\s+(?:now|all|folder|button))?\s*(?:\(\d+\)|[.…:!]+)?", re.I)
+EMPTIES_BIN = re.compile(
+    rf"(?<![{_L}]){_EMPTY}(?![{_L}]).*(?<![{_L}]){_BIN}(?![{_L}])|"
+    rf"(?<![{_L}]){_BIN}(?![{_L}]).*(?<![{_L}]){_EMPTY}(?![{_L}])",
+    re.I | re.S,
+)
+BIN_WORD = re.compile(rf"(?<![{_L}]){_BIN}(?![{_L}])", re.I)
+# A table element that names a bin: the whole name, with an article before
+# it or a count after it ("Trash", "Recycle Bin", "Trash (3 items)", "Trash
+# — 3 items"); not "Bin-packing" or "Trash: on".
+BIN_NAME = re.compile(rf"(?:the\s+|la\s+|der\s+|el\s+|a\s+|o\s+)?{_BIN}(?:\s*\(.*\)|\s+[-—–]\s.*)?", re.I)
 # Button names that back out of a dialog. A button in a dialog whose text is
 # risky ("Delete Report 12? This cannot be undone.") asks unless it is one of
 # these; a name that is itself risky ("Cancel subscription") still asks.
@@ -223,6 +288,32 @@ def _match(text: str, hinglish: bool = True) -> bool:
         or RISKY_I18N_PLAIN.search(text)
         or (hinglish and RISKY_HINGLISH.search(text))
     )
+
+
+def _reads(pattern: re.Pattern, text: str, whole: bool) -> bool:
+    for t in readings(text):
+        t = t.replace("_", " ").strip()
+        if pattern.fullmatch(t) if whole else pattern.search(t):
+            return True
+    return False
+
+
+def empties_bin(name: str) -> bool:
+    """A name that says it empties a bin: "Empty Recycle Bin", "Vider la
+    corbeille…", "ゴミ箱を空にする"."""
+    return _reads(EMPTIES_BIN, name, whole=False)
+
+
+def empty_label(name: str) -> bool:
+    """A short "Empty" name that does not say what it empties ("Empty",
+    "Empty Now", "Vider", "Leeren")."""
+    return _reads(EMPTY_LABEL, name, whole=True)
+
+
+def names_bin(text: str, whole: bool) -> bool:
+    """`text` names a trash or bin: as its whole name (a table element:
+    "Trash", "Trash (3 items)"), or anywhere in it (an ancestor or dialog)."""
+    return _reads(BIN_NAME, text, whole=True) if whole else _reads(BIN_WORD, text, whole=False)
 
 
 def risky(text: str, hinglish: bool = True) -> bool:

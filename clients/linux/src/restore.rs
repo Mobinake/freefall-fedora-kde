@@ -291,6 +291,7 @@ pub fn start_with<S>(
 pub fn retry_without_token(sent_token: bool, error: &str) -> bool {
     sent_token
         && !error.contains("cancelled")
+        && !error.contains(crate::portal::PICKER_TIMED_OUT)
         && !error.contains("did not answer")
         && !error.contains("timed out")
         && !error.contains("the portal went away")

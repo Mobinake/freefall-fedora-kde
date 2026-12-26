@@ -319,6 +319,17 @@ def test_the_fuller_fixture_opens_results_and_its_menu(bench):
     assert plain.render()[:2] == b"\xff\xd8" and plain.capture_ms and plain.encode_ms
 
 
+def test_the_stand_in_verifier_judges_the_frame_it_is_given(bench):
+    """A step_done about a frame drawn before the change says not done, even
+    when the app already reached the goal: a real decider only sees pixels."""
+    shown = {1: False, 2: False, 3: True}
+    assert bench.shown_goal(shown, [2]) is False
+    assert bench.shown_goal(shown, [1, 3]) is True  # the newest image decides
+    assert bench.shown_goal(shown, []) is True  # no image: the newest frame sent
+    assert bench.shown_goal(shown, [9]) is True  # unknown seq: the newest frame sent
+    assert bench.shown_goal({}, []) is False
+
+
 def test_loop_steps_split_a_log_into_steps_idle_and_cancelled_turns(bench):
     def timing(turn, line_done, posted, app):
         return dict(
@@ -375,6 +386,43 @@ def test_launch_to_ready_starts_a_fresh_brain_in_a_scratch_home(bench, tmp_path)
         assert len(table) == 5 and table[-1].endswith("| 2/2 |")
     finally:
         shutil.rmtree(short, ignore_errors=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the brain's control socket is POSIX; Windows uses a file")
+def test_launch_runs_from_a_checkout_path_too_long_for_the_control_socket(bench, tmp_path):
+    """A long worktree path puts scratch/h past the 104-byte socket limit:
+    the launched brains get a short private HOME of their own instead,
+    removed after the runs."""
+    import tempfile
+
+    long = tmp_path / ("w" * 60) / ("x" * 60) / ".scratch" / "lt"
+    a = args(long, runs=1, launch=True, timeout=30)
+    assert not bench.socket_fits(long / "h", a.port)
+    before = {p.name for p in Path(tempfile.gettempdir()).glob("ffb-*")}
+    home, made = bench.launch_home(long, a.port)
+    try:
+        assert made and bench.socket_fits(home, a.port) and home.stat().st_mode & 0o077 == 0
+        assert not any(home.iterdir())
+    finally:
+        home.rmdir()
+    runs = bench.launch_runs(a)["launch"]
+    assert len(runs) == 1 and 0 < runs[0]["listening_ms"] <= runs[0]["session_ms"] <= runs[0]["ready_ms"], runs
+    assert {p.name for p in Path(tempfile.gettempdir()).glob("ffb-*")} == before  # removed after the runs
+    assert not (long / "h").exists()
+    assert not (Path.home() / ".freefall" / f"control-{a.port}.sock").exists()
+
+
+def test_launch_refuses_a_port_another_server_already_answers_on(bench, tmp_path):
+    """Two bench runs on one port: the launched brain could not bind it and
+    the client would time the other server. Refused before any run."""
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = other.getsockname()[1]
+        assert bench.port_in_use(port)
+        with pytest.raises(SystemExit, match="already in use"):
+            bench.launch_runs(args(tmp_path, runs=1, launch=True, timeout=5, port=port))
+    assert not bench.port_in_use(free_port())
 
 
 def test_launch_and_loop_files_say_what_they_are(bench):

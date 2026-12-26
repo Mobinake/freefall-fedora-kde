@@ -261,3 +261,16 @@ def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
 def test_language_follows_the_user(monkeypatch):
     monkeypatch.setenv("FREEFALL_SPEECH_LANGUAGE", "fr-FR")
     assert local_speech.language(("en", "de", "es", "fr")) == "fr"
+
+
+@pytest.mark.parametrize(
+    ("override", "lang", "expected"), [("it_IT.UTF-8", "en_US.UTF-8", "it"), ("", "fr.UTF-8", "fr")]
+)
+def test_language_follows_the_effective_linux_messages_locale(monkeypatch, override, lang, expected):
+    monkeypatch.setattr(local_speech.sys, "platform", "linux")
+    monkeypatch.delenv("FREEFALL_SPEECH_LANGUAGE", raising=False)
+    monkeypatch.delenv("LC_MESSAGES", raising=False)
+    monkeypatch.setenv("LC_ALL", override)
+    monkeypatch.setenv("LANG", lang)
+
+    assert local_speech.language(("en", "fr", "it")) == expected

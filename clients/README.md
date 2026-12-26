@@ -94,7 +94,18 @@ spoken stop word does not apply to it.
 Background mode needs at least one working stop (Esc twice, a bound stop
 shortcut, or the stop file): without any, only dry-run and guide run, and
 the refusal names each reason.
-Portal calls time out (10 s for a call, 120 s for a dialog answer).
+Portal calls time out (10 s for a call, 120 s for a dialog answer). The
+screen-share picker gets one wait of 60 s for all its steps (each later
+step still gets at least 10 s): before it may open, the client prints what
+to pick (`waiting for your desktop's share picker: pick the screen to
+share ...`, or, when it sends a saved choice, what to pick if the picker
+opens anyway), and when nobody answers in time it
+closes the request and stops with `nobody answered the desktop's share
+picker within 60 s`, without opening the picker again. Drive mode on
+Wayland needs the portal's RemoteDesktop interface; on a desktop whose
+portal has none (xdg-desktop-portal-hyprland) the client says so before any
+picker opens, and dry-run, guide and background (with `--private`) still
+work there.
 The screen-share dialog is remembered (public #2608): Freefall asks the
 portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
 for a screencast, on SelectDevices for screencast plus remote desktop) and

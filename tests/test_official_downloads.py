@@ -118,6 +118,33 @@ def test_security_and_llms_name_the_official_downloads(path):
     assert "not maintained by us" in line and "SHA256SUMS" in line and "SBOM" in line
 
 
+def test_the_readme_top_names_the_official_links():
+    # AI answers linked look-alike sites as Freefall: the top of the README
+    # names the one site and repo that are ours, and names the others as plain
+    # text so they are never a link.
+    text = README.read_text(encoding="utf-8")
+    top = text[: text.index("## Install")]
+    note = top[top.index("**Official links**") :]
+    assert "[freefall.run](https://freefall.run), the only Freefall website we own" in note
+    assert re.search(REPO_URL + r"/releases", note) and "Releases page" in note
+    # Every look-alike in scripts/lookalikes.txt (the one list; the website keeps
+    # the same names) is on the "Not ours" line, as plain text.
+    names = lookalikes()
+    not_ours = [line for line in note.splitlines() if line.startswith("> - Not ours:")]
+    assert len(not_ours) == 1, "the Official links note has no single '> - Not ours:' line"
+    missing = [n for n in names if not re.search(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-]|\.\w)", not_ours[0])]
+    assert missing == [], f"the Not ours line does not name: {missing}"
+    for name in names:
+        assert not re.search(r"\]\([^)]*" + re.escape(name), text) and "://" + name not in text, name
+
+
+def lookalikes() -> list[str]:
+    lines = (ROOT / "scripts" / "lookalikes.txt").read_text(encoding="utf-8").splitlines()
+    names = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    assert names, "scripts/lookalikes.txt lists no site or repo"
+    return names
+
+
 @pytest.mark.skipif(not PUBLIC.is_dir(), reason="dev tree only")
 def test_the_dev_readme_names_the_official_downloads():
     text = (ROOT / "README.md").read_text(encoding="utf-8")

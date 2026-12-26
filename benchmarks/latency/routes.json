@@ -1,11 +1,19 @@
 {
  "kind": "real model calls, text only, no screen data",
  "not_a_simulator_run": true,
- "command": ".venv/bin/python scripts/route_probe.py --runs 21 (with OPENAI_API_KEY, OPENROUTER_API_KEY and GEMINI_API_KEY in the environment)",
+ "command": [
+  ".venv/bin/python scripts/route_probe.py --runs 21 --max-tokens 40 --planners openrouter:anthropic/claude-haiku-5.5 openrouter:google/gemini-3.1-flash-lite (with OPENAI_API_KEY, OPENROUTER_API_KEY and GEMINI_API_KEY in the environment)",
+  ".venv/bin/python scripts/route_probe.py --runs 21 --planners openai:gpt-6-luna --deciders (with OPENAI_API_KEY in the environment)"
+ ],
  "date": "2026-12-25",
  "machine": "Apple M1 Pro, Darwin 25.6.0",
  "runs": 21,
- "note": "first call per route is the cold one; p50 and p95 over the 20 warm calls. Output cap: 40 tokens for the two OpenRouter routes, 600 (what the planner loop asks) for openai:gpt-6-luna, whose reasoning used up smaller caps before its first text token. Text only: no screenshot, no element table.",
+ "max_tokens": {
+  "openrouter:anthropic/claude-haiku-5.5": 40,
+  "openrouter:google/gemini-3.1-flash-lite": 40,
+  "openai:gpt-6-luna": 600
+ },
+ "note": "Two runs of the committed script, merged: the first command gives the two OpenRouter planner rows (output cap 40 tokens) and both decider rows; the second gives the openai:gpt-6-luna planner row at the default cap of 600 (what the planner loop asks), since its reasoning used up smaller caps before its first text token. First call per route is the cold one; p50 and p95 over the 20 warm calls. Text only: no screenshot, no element table.",
  "results": {
   "planner": {
    "openrouter:anthropic/claude-haiku-5.5": {
