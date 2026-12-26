@@ -10,6 +10,7 @@ newest frame, held modifiers and confirmed commands.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import sys
@@ -269,17 +270,24 @@ def _actions_match(acts_a: list[str], acts_b: list[str]) -> bool:
     return len(acts_a) == len(acts_b) and all(_same_action_line(a, b) for a, b in zip(acts_a, acts_b))
 
 
-def _element_identity(cmd: Command) -> tuple[str | None, str, str, int | None, int | None] | None:
+def _element_identity(cmd: Command) -> tuple[str | None, str, str, float | None, float | None] | None:
     """Identity signature for an `el_press` command across element table updates."""
     if cmd.verb != "el_press":
         return None
+    raw_table = cmd.args.get("table")
+    table_id = raw_table if isinstance(raw_table, str) else None
     el = cmd.args.get("element")
     if not isinstance(el, dict):
-        return None
-    cx = el["x"] + el["w"] // 2 if isinstance(el.get("x"), int) and isinstance(el.get("w"), int) else None
-    cy = el["y"] + el["h"] // 2 if isinstance(el.get("y"), int) and isinstance(el.get("h"), int) else None
-    table_id = cmd.args.get("table")
-    return (table_id if isinstance(table_id, str) else None, element_role(el), element_name(el), cx, cy)
+        return (table_id, "", "", None, None) if table_id is not None else None
+
+    def _coord(key: str) -> float | None:
+        v = el.get(key)
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+    x, y, w, h = _coord("x"), _coord("y"), _coord("w"), _coord("h")
+    cx = x + w / 2 if x is not None and w is not None else None
+    cy = y + h / 2 if y is not None and h is not None else None
+    return (table_id, element_role(el), element_name(el), cx, cy)
 
 
 def _norm_open_target(text: str) -> str:
@@ -1220,8 +1228,9 @@ class Brain:
         self._in_turn: bool = False
         self._turn_steer_epoch: int = 0
         self._last_click_cmd: Command | None = None
+        self._non_click_since_click: bool = False
         self._steered_avoid_action: str | None = None
-        self._steered_avoid_element: tuple[str | None, str, str, int | None, int | None] | None = None
+        self._steered_avoid_element: tuple[str | None, str, str, float | None, float | None] | None = None
         self._steer_skipped_turn: bool = False
         self._turn_start_seq: int | None = None
         self._turn_base_frame: Frame | None = None
@@ -1272,8 +1281,10 @@ class Brain:
         avoid = self._steered_avoid_action
         if avoid is None or not _same_action_line(cmd.as_written, avoid):
             return False
-        if cmd.verb != "el_press" or self._steered_avoid_element is None:
+        if cmd.verb != "el_press":
             return True
+        if self._steered_avoid_element is None:
+            return False
         cur = _element_identity(cmd)
         if cur is None:
             return False
@@ -1281,11 +1292,12 @@ class Brain:
         cur_table, cur_role, cur_name, cx, cy = cur
         if avoid_table is not None and cur_table is not None and avoid_table == cur_table:
             return True
-        if (cur_role, cur_name) != (avoid_role, avoid_name):
+        # why: unnamed controls reusing #N across different tables cannot be distinguished safely.
+        if not cur_name or (cur_role, cur_name) != (avoid_role, avoid_name):
             return False
         if None not in (ax, ay, cx, cy):
             return abs(cx - ax) <= CLICK_JITTER_PX and abs(cy - ay) <= CLICK_JITTER_PX
-        return bool(cur_role or cur_name)
+        return True
 
     def steer(self, text: str) -> str:
         """Accept a live user steering update mid-task without cancelling.
@@ -1307,9 +1319,17 @@ class Brain:
         self._inspect_source = None
         self._retry_zoom = None
         avoid = (
-            self._last_mutating_cmd
-            if (self._last_mutating_cmd is not None and self._last_mutating_cmd.verb in CLICK_REPEAT_VERBS)
-            else self._last_click_cmd
+            self._last_click_cmd
+            if self._last_click_cmd is not None
+            else (
+                self._last_mutating_cmd
+                if (
+                    not self._non_click_since_click
+                    and self._last_mutating_cmd is not None
+                    and self._last_mutating_cmd.verb in CLICK_REPEAT_VERBS
+                )
+                else None
+            )
         )
         if avoid is not None:
             self._steered_avoid_action = avoid.as_written
@@ -2911,9 +2931,12 @@ class Brain:
             self._last_dispatch_client_t = res.posted_client_t
             if cmd.verb in CLICK_REPEAT_VERBS:
                 self._last_click_cmd = cmd
+                self._non_click_since_click = False
             else:
-                # why: clear stale click fallback after non-click mutating actions (scroll/type/open).
+                # why: clear stale click fallback after non-click mutating actions (scroll/type/open),
+                # including post-send errors that leave _last_mutating_cmd on the prior click.
                 self._last_click_cmd = None
+                self._non_click_since_click = True
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
@@ -2921,7 +2944,6 @@ class Brain:
                 if self._steered_avoid_action is not None and not self._matches_steered_avoid(cmd):
                     self._steered_avoid_action = None
                     self._steered_avoid_element = None
-                    self._steer_skipped_turn = False
         if cmd.verb in MUTATING or cmd.verb in draw.ALL_DRAW_VERBS:  # for the done check's table proof
             table_proof.record_for(self).note(self._turn_no, cmd, verdict, res.error, self.table, self.task)
         if res.error is None:

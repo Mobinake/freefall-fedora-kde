@@ -890,4 +890,111 @@ def test_steer_avoid_el_press_handles_reused_element_ids():
         assert brain._steered_avoid_action is None
         assert sent_els == [("t1", 5), ("t2", 5)]
 
+        # Unnamed buttons reusing #5 across different tables must NOT collide
+        t1_unnamed = ElementTable(
+            table="t1",
+            frame_seq=3,
+            width=800,
+            height=600,
+            elements={5: {"role": "button", "x": 280, "y": 140, "w": 40, "h": 30}},
+        )
+        t2_unnamed = ElementTable(
+            table="t2",
+            frame_seq=4,
+            width=800,
+            height=600,
+            elements={5: {"role": "button", "x": 280, "y": 140, "w": 40, "h": 30}},
+        )
+        await brain._dispatch(parse_line("press #5", elements=t1_unnamed), ActionTiming(3, 1, "press #5"), frame)
+        brain.steer("not this unnamed row")
+        tim4 = ActionTiming(4, 1, "press #5")
+        await brain._dispatch(parse_line("press #5", elements=t2_unnamed), tim4, frame)
+        assert tim4.extra.get("steer_skipped") is None
+        assert brain._steered_avoid_action is None
+
+        # Missing element dict: same table blocks, different table allows (no blind string match)
+        c_no_el_t1 = parse_line("press #5", elements=t1_unnamed)
+        c_no_el_t1.args["element"] = None
+        c_no_el_t2 = parse_line("press #5", elements=t2_unnamed)
+        c_no_el_t2.args["element"] = None
+        await brain._dispatch(c_no_el_t1, ActionTiming(5, 1, "press #5"), frame)
+        brain.steer("not this row")
+        tim5 = ActionTiming(6, 1, "press #5")
+        await brain._dispatch(c_no_el_t1, tim5, frame)
+        assert tim5.extra.get("steer_skipped") is True
+        tim6 = ActionTiming(6, 2, "press #5")
+        await brain._dispatch(c_no_el_t2, tim6, frame)
+        assert tim6.extra.get("steer_skipped") is None
+        assert brain._steered_avoid_action is None
+
+        # Float coords match across tables within jitter; bool coords do not match as ints
+        t1_float = ElementTable(
+            table="t1",
+            frame_seq=5,
+            width=800,
+            height=600,
+            elements={5: {"role": "button", "title": "Save", "x": 280.5, "y": 140.5, "w": 40.0, "h": 30.0}},
+        )
+        t2_float_near = ElementTable(
+            table="t2",
+            frame_seq=6,
+            width=800,
+            height=600,
+            elements={5: {"role": "button", "title": "Save", "x": 282.0, "y": 141.0, "w": 40.0, "h": 30.0}},
+        )
+        await brain._dispatch(parse_line("press #5", elements=t1_float), ActionTiming(7, 1, "press #5"), frame)
+        brain.steer("not Save")
+        tim7 = ActionTiming(8, 1, "press #5")
+        await brain._dispatch(parse_line("press #5", elements=t2_float_near), tim7, frame)
+        assert tim7.extra.get("steer_skipped") is True
+
+    asyncio.run(run())
+
+
+def test_steer_skipped_plus_type_plus_done_does_not_finish():
+    brain, _, _, _ = make(
+        [
+            "click 300 155\n",
+            'click 300 155\ntype "hi"\ndone "entered chat"\n',
+            'done "verified"\n',
+        ],
+        dry_run=False,
+        max_turns=4,
+    )
+    brain.cfg.early_done_threshold = None
+    orig_settle = brain._settle
+
+    async def settle_and_steer():
+        if brain._turn_no == 1:
+            brain.steer("wrong chat, click 500 400")
+        return await orig_settle()
+
+    brain._settle = settle_and_steer
+    result = asyncio.run(brain.run("open the chat"))
+    assert result.status == "done"
+    assert result.turns == 3
+    assert result.summary == "verified"
+
+
+def test_steer_after_scroll_no_ack_does_not_reuse_stale_click():
+    from freefall.act.executor import ExecResult
+    from freefall.brain.loop import NO_ACKNOWLEDGEMENT
+
+    async def run():
+        brain, _, _, _ = make(['done "ok"\n'], dry_run=False)
+        brain.task = "scroll then click"
+        frame = brain.ring.newest()
+
+        async def fake_exec(cmd, fr):
+            if cmd.verb == "scroll":
+                return ExecResult(cmd, error=NO_ACKNOWLEDGEMENT)
+            return ExecResult(cmd)
+
+        brain.executor.execute = fake_exec
+        await brain._dispatch(parse_line("click 300 155"), ActionTiming(1, 1, "click 300 155"), frame)
+        await brain._dispatch(parse_line("scroll 500 500 0 200"), ActionTiming(2, 1, "scroll 500 500 0 200"), frame)
+        brain.steer("now click top item at 300 155")
+        assert brain._last_click_cmd is None
+        assert brain._steered_avoid_action is None
+
     asyncio.run(run())
