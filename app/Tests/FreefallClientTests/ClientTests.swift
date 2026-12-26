@@ -682,7 +682,10 @@ import Testing
         for yields in [true, false] {
             let poster = RecordingPoster()
             let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
-            ex.pillWait = 0.05
+            // The pill that yields does so on the 3rd stack read: give it 5 s (a hang
+            // guard; the wait ends at that read), not 0.05 s of wall time a busy runner
+            // spends before the 2nd. The one that stays still waits its short window out.
+            ex.pillWait = yields ? 5 : 0.05
             var asked = 0
             let app = StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true)
             let pill = StackedWindow(x: 140, y: 140, w: 100, h: 26, isTarget: false, owner: "Freefall")
@@ -751,12 +754,12 @@ import Testing
         // The brain gets a fixed line; only the local note names the app on top.
         let covered = ex.execute(.click(x: 200, y: 200, button: .left, count: 1), mapping: m)
         #expect(!covered.ok && covered.error == "off_target_window: blocked by another app's window")
-        #expect(covered.localNote == "Blocked by Slack")
+        #expect(covered.localNote?.text == "Blocked by Slack")
         #expect(!"\(covered.observedJSON)".contains("Slack"))
         // The menu bar belongs to the Window Server, not the target.
         let menuBar = ex.execute(.click(x: 40, y: 10, button: .left, count: 1), mapping: m)
         #expect(menuBar.error == "off_target_window: blocked by another app's window")
-        #expect(menuBar.localNote == "Blocked by Window Server")
+        #expect(menuBar.localNote?.text == "Blocked by Window Server")
         // A gap (no window under the point) has no blocker and no note.
         let gap = ex.execute(.click(x: 700, y: 500, button: .left, count: 1), mapping: m)
         #expect(gap.error?.hasPrefix("off_target_window: ") == true && !gap.error!.contains("blocked by"))
@@ -781,7 +784,7 @@ import Testing
         for owner in [nil, ""] as [String?] {
             let msg = Executor.offTarget(app: "FixtureApp", blocker: StackedWindow(x: 0, y: 0, w: 1, h: 1, isTarget: false, owner: owner))
             #expect(msg.error == "off_target_window: blocked by another app's window")
-            #expect(msg.localNote == "Blocked by another window")
+            #expect(msg.localNote?.text == "Blocked by another window")
         }
     }
 
@@ -790,7 +793,7 @@ import Testing
     @MainActor @Test func localNoteIsLoggedNotSent() {
         let s = ClientSession(config: SessionConfig())
         var logged = [String]()
-        s.events.log = { logged.append($0) }
+        s.events.log = { logged.append($0.text) }
         let cmd = WireCommand(cmdID: "c1", line: "click 1 1", frameSeq: nil, mode: "drive")
         var out = ExecOutcome(ok: false, error: "off_target_window: blocked by another app's window", via: "none")
         out.localNote = "Blocked by Slack"
@@ -1250,6 +1253,11 @@ import Testing
         c.startStepping()
         let start = BuddyModel.now
         try await Task.sleep(for: .seconds(1))
+        // A main actor held by a busy host for the whole second can resume this
+        // sleep before the timer's first tick: wait for that tick, 5 s at most.
+        while ticks == 0, BuddyModel.now - start < 5 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         let rate = Double(ticks) / (BuddyModel.now - start)
         // Allow a busy test host to skip ticks. A fixed 60 Hz timer fails.
         #expect(ticks > 0 && rate < 22)

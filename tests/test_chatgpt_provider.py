@@ -570,10 +570,10 @@ def test_a_cloned_repo_config_cannot_choose_the_codex_binary(tmp_path, monkeypat
     monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "none.toml", config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path / "repo")
     (tmp_path / "repo/freefall.toml").write_text(
-        f'codex_bin = {json.dumps(str(planted))}\ncodex_effort = "medium"\n', encoding="utf-8"
+        f"codex_bin = {json.dumps(str(planted))}\nring_size = 3\n", encoding="utf-8"
     )
     cfg = config.load_config()
-    assert cfg.codex_bin == "" and cfg.codex_effort == "medium"  # harmless settings still apply
+    assert cfg.codex_bin == "" and cfg.ring_size == 3  # harmless settings still apply
     assert "codex_bin" in capsys.readouterr().err
     assert config.load_config(tmp_path / "repo/freefall.toml").codex_bin == str(planted)  # explicit --config
 

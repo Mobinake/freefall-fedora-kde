@@ -23,6 +23,9 @@ import pytest
 from brain_host import as_brain_host
 from test_background_recovery import planner
 from test_server import client, frame, send, until
+from waits import at_once
+
+from freefall.server import dispatch
 
 
 async def ack(ws, c, **observed):
@@ -171,13 +174,12 @@ def test_a_drive_type_with_the_task_app_in_front_runs_at_once(monkeypatch):
                 await asyncio.sleep(0.01)
             b = s.brain(planning=True)
             b._key_app = "Notes"
-            loop = asyncio.get_running_loop()
-            t0 = loop.time()
-            refused = await b.keys_elsewhere(parse_line('type "hello"', width=128, height=96))
-            return refused, loop.time() - t0
+            # At once: it never waits for a later report. (A 50 ms bound on the
+            # loop's clock, which ticks every 15.6 ms on Windows, could fail on
+            # a busy runner.)
+            return at_once(b.keys_elsewhere(parse_line('type "hello"', width=128, height=96)))
 
-    refused, took = asyncio.run(run())
-    assert refused is False and took < 0.05
+    assert asyncio.run(run()) is False
 
 
 def test_a_report_read_after_the_click_counts_even_before_its_result(monkeypatch):
@@ -206,7 +208,9 @@ def test_a_report_read_after_the_click_counts_even_before_its_result(monkeypatch
 
     line, took = asyncio.run(run())
     assert line == 'type "hello"'
-    assert took < 0.5, f"the type waited {took:.2f} s"
+    # Not the lag wait (FOCUS_REPORT_LAG_S, 1.2 s); a bound well under it,
+    # with room for a busy runner.
+    assert took < dispatch.FOCUS_REPORT_LAG_S - 0.2, f"the type waited {took:.2f} s"
 
 
 def test_a_refused_key_line_does_not_block_the_next_one(monkeypatch):

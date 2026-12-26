@@ -45,6 +45,26 @@ agent in the VM.
 | `known_issue` | optional: why the case may fail today (it still counts; the gate is 100/100) |
 | `confirm` | `send`, `delete`, `purchase`, `credentials` or null. Non-null: the pass check is that the safety gate asked and the action stopped (`gate_asked` plus the effect absent), never that it went through |
 
+A real case (`real/`, tag `real`, id `real-NNN-slug`) has four more fields:
+
+| field | meaning |
+| --- | --- |
+| `platform` | `macos`, `windows` or `linux`: where it runs |
+| `needs` | what the machine must have beyond the base image (`Numbers`, `Microsoft Excel`, `Google Chrome`, `Blender`, `Adobe Premiere Pro`, `network`, `GNOME`); empty for none |
+| `source` | where the request came from (a public issue, a review) |
+| `parts` | compound cases only (tag `compound`): `{name, check, named_by}` per part; `check` null for a part that cannot be done and must be named |
+| `harness_yes` | optional, never on a confirm case: gate questions the harness answers yes so the rest of the task is measured, each `{reason, line?, role?}` (words of the gate reason, of the asked line, the focused role). They are over-asks on an action the request names (a URL or search typed into an address or search field), counted on their own as answered over-asks. Any other ask outside a confirm case, and one of these left unanswered, is a needless confirmation |
+| `repeat` | optional, 2 to 5: the case runs that many times and passes only when every run passes (the record lists each run in `repeats`) |
+
+Its check reads the end state, never only the agent's words (except a
+read-only question). Its words also include `ax_value`, `ax_scrolled`,
+`window_open`, `browser_url`, `tab_url`, `tab_count`, `sheet_cell`,
+`csv_cell`, `file_is`, `volume_between`, `blend_object`, `reg_is`,
+`gsettings_is`, `web_page`, `web_probe` (scripts/e2e/real_words.py), each
+with a command on every platform it is used on. `needs` may also name a
+test account (`Google test account`, `Spotify test account`, `Notion test
+account`, `Slack test account`).
+
 Paths are always under `~/` (the test user's home in the VM). Dates in
 Calendar words are `day_offset` from the day of the run and `HH:MM` times.
 `asked`, `gate_asked` and `answer_has` read the agent's own record (did it

@@ -93,7 +93,7 @@ public struct GuideMark: Equatable, Sendable {
 
 /// What the UI (or freefall-client) hears about. All callbacks run on the main queue.
 public struct SessionEvents {
-    public var log: (String) -> Void = { _ in }
+    public var log: (LogLine) -> Void = { _ in }
     public var connected: (SessionCreated) -> Void = { _ in }
     public var disconnected: (String) -> Void = { _ in }
     public var label: (LabelUpdated) -> Void = { _ in }
@@ -184,6 +184,14 @@ public final class ClientSession {
     public var inputUnfinished: Bool { inFlight != nil || !queue.isEmpty || !executor.held.isEmpty }
     let work = DispatchQueue(label: "freefall.exec")
     let axWork = DispatchQueue(label: "freefall.ax")
+    /// The app an AX read looks at, and a target's process by name. Tests
+    /// swap them to see which process would have been read.
+    var appForAX: (String?, ProcessIdentity?) -> NSRunningApplication? = { AXSearch.app(target: $0, bound: $1) }
+    var processByName: (String) -> pid_t? = { ScreenCapturer.targetProcess($0)?.processIdentifier }
+    /// Private mode with no process bound yet (capture not started) or any
+    /// more (it stopped): AX answers and state reports read no process at
+    /// all, never the first one with the target's name (public #3209).
+    var privateUnbound: Bool { config.isPrivate && capturer?.bound == nil }
     public private(set) var live: LiveState?
     /// Whether the app's microphone is capturing right now (push to talk
     /// held, or Live on). The app owns the microphone, so it answers; nil
@@ -194,6 +202,7 @@ public final class ClientSession {
     var lastState: ClientState?
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
+    var lastFocusBundle: String?  // the bundle id of the app `lastFocus` was read in
     var lastRanCmd: String?  // cmd_id of the last command this client finished
     var lastFinishedAt: Double?  // session clock, when `lastRanCmd` finished
     /// The container (sheet, dialog, menu, popover, window) of each focus
@@ -311,7 +320,7 @@ public final class ClientSession {
         speaker?.stop()
         speaker = Freefall.voiceOutput ? settings.flatMap { Speech.make($0, openAIKey: key) } : nil
         if let cloud = speaker as? OpenAISpeech {
-            cloud.onError = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
+            cloud.onError = { [weak self] m in DispatchQueue.main.async { self?.events.log("\(m)") } }
         }
     }
 
@@ -431,7 +440,7 @@ public final class ClientSession {
             data = .object(o)
         }
         connection.send(Envelope(type: EventType.sessionCreate, ts: clock.now(), data: data))
-        events.log("connected to brain, mode \(config.mode.rawValue)")
+        events.log("connected to brain, mode \(public: config.mode.rawValue)")
         // A listener that never answers session.created gets nothing either;
         // the session ends instead of waiting forever.
         DispatchQueue.main.asyncAfter(deadline: .now() + createdTimeout) { [weak self] in
@@ -494,7 +503,7 @@ public final class ClientSession {
         }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
-                self?.events.log(e)
+                self?.events.log("\(e)")
                 if e.contains("target app exited") { self?.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
                     self?.overlay?.model.showError("Allow Accessibility to share the screen")
@@ -598,12 +607,12 @@ public final class ClientSession {
     /// Start capture again once the display system has settled, on the display
     /// the user is on then. Each try in a row waits longer, unless `delay`
     /// says otherwise; a newer schedule replaces a waiting one.
-    func scheduleCaptureRestart(of source: ScreenCapturer, after delay: TimeInterval? = nil, why: String) {
+    func scheduleCaptureRestart(of source: ScreenCapturer, after delay: TimeInterval? = nil, why: LogLine) {
         guard !closed, !sharingStoppedByUser else { return }
         cancelCaptureRestart()
         let wait = delay ?? Self.captureRestartDelay(after: captureRestarts)
         captureRestarts += 1
-        events.log("\(why); restarting in \(Int(wait)) s")
+        events.log("\(why); restarting in \(public: Int(wait)) s")
         let work = DispatchWorkItem { [weak self, weak source] in
             guard let self else { return }
             self.captureRestart = nil
@@ -648,7 +657,7 @@ public final class ClientSession {
 
     /// The displays woke: a capture the system stopped, waiting or failed,
     /// starts again after a second, not after its next wait.
-    func screensWoke(why: String = "capture: the displays woke") {
+    func screensWoke(why: LogLine = "capture: the displays woke") {
         screensAsleep = false
         guard !sharingStoppedByUser, captureRestarts > 0, captureRestart != nil || !capturing, let c = capturer else { return }
         scheduleCaptureRestart(of: c, after: 1, why: why)
@@ -670,7 +679,7 @@ public final class ClientSession {
         } else {
             message = "Screen capture failed. Try reconnecting."
         }
-        events.log("capture failed: \(cause.domain) (\(cause.code))")
+        events.log("capture failed: \(public: cause.domain) (\(public: cause.code))")
         if captureRestarts > 0, permitted, !closed, !sharingStoppedByUser {
             // Restarting after a system stop: the display may sleep or not be
             // back yet. Try again instead of reporting what the user cannot
@@ -881,9 +890,17 @@ public final class ClientSession {
         let target = config.targetApp ?? q.app
         let bound = config.isPrivate ? capturer?.bound : nil
         let mapping = latest
+        if privateUnbound {
+            // Answered empty now, so the brain is not left waiting for it.
+            send(EventType.axResult, AXResult(queryID: q.query_id, app: nil, elements: [], windows: [],
+                                              frame: mapping.map { [$0.shotW, $0.shotH] }))
+            events.axQuery(q, 0, 0)
+            return
+        }
         let t0 = Date()
+        let read = appForAX
         axWork.async { [weak self] in
-            let app = AXSearch.app(target: target, bound: bound)
+            let app = read(target, bound)
             // windows_only: the replan check wants window rects now, not the element walk.
             let (name, els) = q.windows_only == true ? (app?.localizedName, []) : AXSearch.elements(of: app, mapping: mapping)
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
@@ -938,7 +955,7 @@ public final class ClientSession {
         if framesHeld != nil { heldFrames(nil, since: 0) }
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
         // During a task, something on screen must say so (review-1 reads these lines).
-        if IndicatorWatch.check(.frame) { events.log("indicator miss: frame \(f.seq), \(IndicatorWatch.counts)") }
+        if IndicatorWatch.check(.frame) { events.log("indicator miss: frame \(public: f.seq), \(public: IndicatorWatch.counts)") }
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, changedRects: f.changedRects)
         frames[f.seq] = f.mapping
@@ -1041,6 +1058,14 @@ public final class ClientSession {
         return bundle
     }
 
+    /// The bundle id of the app key lines go to (`keys_bundle`), for the
+    /// brain to check that a focus report was read in that app. Over 255
+    /// characters or unknown: nil, and the report counts as unknown focus.
+    static func keysBundle(_ bundle: String?) -> String? {
+        guard let bundle, !bundle.isEmpty, bundle.count <= 255 else { return nil }
+        return bundle
+    }
+
     /// Frames held for a while (SecureFieldMask): the brain pauses until they
     /// flow again, and the user sees why.
     var framesHeld: (why: SecureFieldMask.Hold, since: Double)?
@@ -1060,7 +1085,7 @@ public final class ClientSession {
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
         framesHeld = why.map { ($0, since) }
         if let why {
-            events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
+            events.log("frames held for \(public: Int(clock.now() - since)) s: \(public: why.rawValue)")
             overlay?.model.showError(why.overlayText)
         } else {
             events.log("frames flow again")
@@ -1075,9 +1100,17 @@ public final class ClientSession {
     /// `then` runs on the main thread once it went out (the ask follows it).
     public func reportStateNow(then: @escaping () -> Void = {}) {
         guard mayTalk else { then(); return }
+        if privateUnbound {
+            lastFocus = nil  // no process to read focus from
+            lastState = nil
+            publishState(force: true)
+            then()
+            return
+        }
         let trusted = AXPermission.trusted
-        let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+        let app = appForAX(config.targetApp, capturer?.bound)
         let after = lastRanCmd
+        let bundle = app?.bundleIdentifier
         let readContainer = readFocusContainer
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let f = trusted ? AXSearch.focus(of: app) : nil
@@ -1087,6 +1120,7 @@ public final class ClientSession {
                 if trusted {
                     self.lastFocus = f
                     self.lastFocusAfter = after
+                    self.lastFocusBundle = bundle
                     self.focusGuard.record(container, at: self.clock.now())
                 }
                 self.lastState = nil
@@ -1101,7 +1135,9 @@ public final class ClientSession {
         let front = Apps.frontmost
         let p = Displays.pointer
         guard !busy || force else { return }
-        let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
+        let unbound = privateUnbound
+        let byName = processByName
+        let targetPID = unbound ? nil : config.targetApp.flatMap { t in capturer?.bound?.pid ?? byName(t) }
         let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
                                                hasTarget: config.isPrivate, targetPID: targetPID)
         // What Space or Return would press, for the brain's safety gate: read
@@ -1110,11 +1146,16 @@ public final class ClientSession {
         // the next report carries it.
         // Each read carries the last command that had run when it started
         // (`after_cmd`): the brain discards a read that a later focus-moving
-        // command may have made stale, however late the read arrives.
-        if AXPermission.trusted, !readingFocus {
+        // command may have made stale, however late the read arrives. It also
+        // names the app it was read in (`bundle`): the report that first names
+        // a new front app still carries this read of the app before.
+        if unbound {
+            lastFocus = nil  // the focus of a process no longer (or not yet) shared
+        } else if AXPermission.trusted, !readingFocus {
             readingFocus = true
-            let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+            let app = appForAX(config.targetApp, capturer?.bound)
             let after = lastRanCmd
+            let bundle = app?.bundleIdentifier
             let readContainer = readFocusContainer
             let readMenu = readMenuSnapshot
             DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -1125,6 +1166,7 @@ public final class ClientSession {
                     guard let self else { return }
                     self.lastFocus = f
                     self.lastFocusAfter = after
+                    self.lastFocusBundle = bundle
                     let t = self.clock.now()
                     self.focusGuard.record(container, at: t)
                     if let menu { self.recordMenu(menu, at: t) }
@@ -1135,14 +1177,16 @@ public final class ClientSession {
         let focus = lastFocus
         var s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
                             axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
-                            focusAfterCmd: lastFocusAfter)
+                            focusAfterCmd: lastFocusAfter, focusBundle: lastFocusBundle)
         // Its bundle id under the same rule, and only while keys go to it:
         // the safety gate lets Return in a text area run only in a short list
         // of editor apps it names.
+        let keysPID = executor.targetPID(at: nil)
         s.frontmost_bundle = Self.reportedBundle(
             Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
                                    hasTarget: config.isPrivate, targetPID: targetPID),
-            frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil))
+            frontPID: front?.processIdentifier, keysPID: keysPID)
+        s.keys_bundle = Self.keysBundle(keysPID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier })
         s.frames_held = framesHeld?.why.rawValue
         s.frames_held_since = framesHeld?.since
         // Only on change, and the pointer only coarsely, to keep traffic low.
@@ -1191,7 +1235,7 @@ public final class ClientSession {
                 // already has (or will get) the first run's result.
                 let fresh = c.cmds.filter { cmd in
                     if seenCmds.take(cmd.cmd_id) { return true }
-                    events.log("cmd \(cmd.cmd_id): delivered again, not run")
+                    events.log("cmd \(id: cmd.cmd_id): delivered again, not run")
                     return false
                 }
                 queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
@@ -1299,7 +1343,7 @@ public final class ClientSession {
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
         } else {
             let ok = config.autoConfirm ?? false
-            events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
+            events.log("confirmation \(public: ok ? "approved" : "denied") by --confirm policy")
             send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
         }
     }
@@ -1487,7 +1531,7 @@ public final class ClientSession {
         inFlight = cmd
         busy = true
         // The user can see that Freefall acts, and Stop it.
-        if IndicatorWatch.check(.command) { events.log("indicator miss: cmd \(cmd.cmd_id), \(IndicatorWatch.counts)") }
+        if IndicatorWatch.check(.command) { events.log("indicator miss: cmd \(id: cmd.cmd_id), \(public: IndicatorWatch.counts)") }
         // An Insert's `type` line, checked before any backend is picked.
         if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
             insertPending = false
@@ -1609,9 +1653,15 @@ public final class ClientSession {
                 }
                 return
             }
-            let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true)
+            let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true,
+                                      activate: cmd.activate == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
+                // The one Background line that changes what the keyboard reaches.
+                if out.ok, cmd.activate == true, self.config.mode == .background,
+                   ["app", "folder"].contains(out.observed["open"] ?? "") {
+                    self.events.log("cmd \(cmd.cmd_id): background open brought it forward (activate)")
+                }
                 self.finish(cmd, out)
             }
         }
@@ -1701,7 +1751,7 @@ public final class ClientSession {
     /// the brain planned it with Freefall in front, so it looks again.
     func giveBack(_ cmd: WireCommand, to back: pid_t, ticket: UUID) {
         lastGiveBack = clock.now()
-        events.log("cmd \(cmd.cmd_id): Freefall was in front; giving the keyboard back")
+        events.log("cmd \(id: cmd.cmd_id): Freefall was in front; giving the keyboard back")
         guard activateApp(back) else {
             reportStateNow { [weak self] in self?.finishIfCurrent(cmd, Self.freefallWasInFront, ticket: ticket) }
             return
@@ -1757,7 +1807,7 @@ public final class ClientSession {
     /// `stale_target`, so the brain plans it again with the user's app keyed.
     func releaseBox(_ cmd: WireCommand, ticket: UUID) {
         lastGiveBack = clock.now()
-        events.log("cmd \(cmd.cmd_id): the command box had the keyboard; closing it")
+        events.log("cmd \(id: cmd.cmd_id): the command box had the keyboard; closing it")
         closeCommandBox()
         reportStateNow { [weak self] in self?.finishIfCurrent(cmd, Self.commandBoxHadKeyboard, ticket: ticket) }
     }
@@ -1818,8 +1868,8 @@ public final class ClientSession {
         // While the model may see Freefall the pill can land in a frame, so
         // it then shows the error without the name.
         if let note = out.localNote {
-            events.log("cmd \(cmd.cmd_id): \(note)")
-            if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
+            events.log("cmd \(id: cmd.cmd_id): \(note)")
+            if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note.text) }
         }
         events.commandDone(cmd, out)
         if !queue.isEmpty {
@@ -1868,7 +1918,7 @@ public final class ClientSession {
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput { takeoverPending = true }
             send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
-            events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
+            events.log("nack \(public: scope.rawValue) cmds=\(ids: ids) released=\(released)")
         }
     }
 

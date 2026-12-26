@@ -59,6 +59,9 @@ import Testing
     @Test func aTreeBuiltLateIsWaitedFor() {
         let calls = Calls()
         let (ex, poster) = executor(web: true, calls: calls, answerAfter: 2)
+        // The 3rd look answers: 5 s is a hang guard (the wait ends there), not 0.5 s
+        // of wall time for two 50 ms sleeps that a busy runner can overrun.
+        ex.webTreeWait = 5
         let out = ex.execute(.click(x: 50, y: 50, button: .left, count: 1), mapping: Self.mapping)
         #expect(out.ok && out.via == "ax-press")
         #expect(calls.hitTests == 3)

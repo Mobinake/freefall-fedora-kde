@@ -32,7 +32,7 @@ from ..platforms import local_platform
 from ..redact import describe_error
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
-from .echo import TranscriptEcho
+from .echo import TranscriptEcho, word_count
 from .resolve import Found, Resolver
 
 _LIVE_PLATFORM = local_platform()
@@ -77,6 +77,31 @@ If a tool fails, fix it or tell the user in a few words. If the user corrects yo
 ACT_LINE_LIMIT = MAX_ACT_LINES
 DRAW_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
+# A backend whose final user transcript comes on its own schedule (OpenAI
+# Realtime's input transcription) can call a tool before the words that
+# prompted it are judged. A short act then ran before the transcript showed
+# those words were Freefall's own question coming back. While a speech's
+# final transcript is due and the speech may be an echo (Freefall's voice
+# played within the echo window, or the turn before was one), a tool call
+# waits for the final transcript of every speech still due, at most
+# VERDICT_WAIT_S, and is refused when one does not come, comes empty or
+# failed, or, right after an echo, has fewer than VERDICT_MIN_WORDS words
+# (noise transcribed as "you" or "Thank you", a cut piece of the echo).
+# find, check and task status or stop change nothing the user could not undo:
+# they never wait. A speech still due after VERDICT_STALE_S gets no transcript.
+VERDICT_WAIT_S = 3.0
+VERDICT_STALE_S = 10.0
+VERDICT_MIN_WORDS = 3
+VERDICT_FREE_TOOLS = frozenset({"find", "check"})
+VERDICT_FREE_TASK_OPS = frozenset({"status", "stop"})
+UNHEARD = (
+    "refused: what the user just said was not transcribed in time, so it may be Freefall's own voice coming back; "
+    "nothing ran. Ask the user to say it again"
+)
+UNCLEAR = (
+    "refused: right after Freefall's own words came back, too few words were heard to tell the user from that echo; "
+    "nothing ran. Ask the user to say it again in a few more words"
+)
 # Agent voice counts as still playing this long after its estimated end:
 # the client starts playing a little after the audio arrives here.
 PLAYBACK_SLACK_S = 1.0
@@ -84,6 +109,10 @@ NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 HEARD_ECHO = "refused: that was Freefall's own words coming back, not the user; nothing runs until the user speaks"
+HEARD_TAIL = (
+    "refused: those words are your own question as it played, without its first words, so they may be its echo; "
+    "nothing runs until the user speaks again (ask them to say yes or no)"
+)
 
 TOOLS = [
     ToolSpec(
@@ -363,10 +392,26 @@ class LiveAgent:
         # user, and tool calls from that turn are refused.
         self.echo = TranscriptEcho()
         self.echo_turn = False
+        self.echo_error = HEARD_ECHO  # why this echo turn refuses tool calls
+        # The reply being received sent voice to the client (speak on).
+        self._reply_played = False
+        self.tails_held = 0
         self.speech_start_t = NOT_PLAYING
         self._tool_start: dict[str, float] = {}
         self._echoed: set[str] = set()  # call ids cancelled as an echo's
         self.echoes_dropped = 0
+        # VERDICT_WAIT_S: the speeches whose final transcript has not come
+        # yet, oldest first: (the backend's item id or None, start time, a
+        # future that resolves "judged", or why the speech gives no verdict).
+        # `voice_out_t`: when the agent's voice last went to the client
+        # (session clock). `_after_echo`: the turn before was an echo, and no
+        # final transcript judged the user's own words since.
+        self._due: list[tuple[str | None, float, asyncio.Future[str]]] = []
+        self._echo_t = NOT_PLAYING  # when a final transcript was last judged an echo
+        self.voice_out_t = NOT_PLAYING
+        self._after_echo = False
+        self.calls_held = 0
+        self.calls_unheard = 0
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -536,6 +581,60 @@ class LiveAgent:
                 return
 
     async def _on_event(self, ev: LiveEvent) -> None:
+        after_echo = self._after_echo or self.echo_turn  # a speech start clears echo_turn
+        await self._handle_event(ev)
+        # After the event was handled, so a call held for the verdict
+        # (VERDICT_WAIT_S) resumes only once an echo or a held tail has
+        # cancelled it. An event that failed to be handled leaves the wait
+        # running: it ends refused.
+        if ev.kind == "activity" and ev.active:
+            self._after_echo = after_echo
+            future = asyncio.get_running_loop().create_future()
+            self._due.append((ev.args.get("item_id") or None, self.s.clock.now(), future))
+        elif ev.kind == "transcript_failed":
+            self._settle_speech(ev.args.get("item_id"), "failed")
+        elif ev.kind == "transcript_in" and ev.final:
+            if self.echo_turn:
+                # An echo or a held tail: refused here too, as a call held
+                # for it may have started before a later speech start and
+                # be out of reach of the echo's cancel.
+                outcome = "echo"
+                self._echo_t = self.s.clock.now()
+            elif not word_count(ev.text):
+                outcome = "empty"
+            else:
+                recent = self.s.clock.now() - self._echo_t <= self.echo.window
+                short = word_count(ev.text) < VERDICT_MIN_WORDS
+                outcome = "short" if self._after_echo and recent and short else "judged"
+                self._after_echo = False  # the user's own words, however short
+            self._settle_speech(ev.args.get("item_id"), outcome)
+
+    def _settle_speech(self, item_id: str | None, outcome: str) -> None:
+        """The speech `item_id` names gives `outcome`; without ids (a backend
+        that sends none), the oldest one still due. A transcript for no speech
+        due, or for an id none of them has, settles nothing."""
+        self._prune_due()
+        if not self._due:
+            return
+        if item_id and any(item for item, _, _ in self._due):
+            i = next((i for i, (item, _, _) in enumerate(self._due) if item == item_id), None)
+            if i is None:
+                return
+        else:
+            i = 0
+        _, _, future = self._due.pop(i)
+        if not future.done():
+            future.set_result(outcome)
+
+    def _prune_due(self) -> None:
+        """Drop speeches due longer than VERDICT_STALE_S: they get no transcript."""
+        now = self.s.clock.now()
+        while self._due and now - self._due[0][1] > VERDICT_STALE_S:
+            _, _, future = self._due.pop(0)
+            if not future.done():
+                future.set_result("lost")
+
+    async def _handle_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call" and self.closed:
             # close() waits only PUMP_CLOSE_WAIT_S for the event pump: one
@@ -558,9 +657,11 @@ class LiveAgent:
                 return
             if self.echo_turn:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_echo": ev.name})
-                await self._reply(ev, {"ok": False, "error": HEARD_ECHO})
+                await self._reply(ev, {"ok": False, "error": self.echo_error})
                 return
-            t = asyncio.create_task(self._tool(ev))
+            # What the call waits for is read now, not when its task first
+            # runs: a transcript handled in between would be missed.
+            t = asyncio.create_task(self._tool(ev, self._verdict_due()))
             self.tasks.add(t)
             if ev.call_id:
                 self._tool_tasks[ev.call_id] = t
@@ -591,13 +692,16 @@ class LiveAgent:
             # A final transcript is the whole utterance, so the next partial
             # starts a new caption, even with no speech start in between.
             self.user_text = "" if ev.final else text
-            if ev.final and self.echo.is_echo(ev.text, s.clock.now()):
+            verdict = self.echo.verdict(ev.text, s.clock.now()) if ev.final else "user"
+            if verdict == "echo":
                 await self._heard_echo(ev.text)
                 return
             if ev.final:
                 self.echo_turn = False
             self.trace.append({"t": round(s.clock.now(), 3), "user": text[-200:]})
             await s.emit("live.transcript", role="user", text=text[-400:], final=ev.final)
+            if verdict == "tail":
+                await self._held_tail(ev.text)
             # The whole utterance, or its last piece ("wait, " + "stop"): a
             # backend that sends the utterance in pieces gives it as args["last"].
             if ev.final and self.duplex and (is_stop(ev.text) or is_stop(ev.args.get("last") or "")):
@@ -611,7 +715,9 @@ class LiveAgent:
             if self.speak and not self.heard_stop:
                 now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
+                self._reply_played = True
                 await s.emit_media(3, ev.audio)
+                self.voice_out_t = now
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
@@ -625,18 +731,21 @@ class LiveAgent:
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
-            # What was already said can still come back as an echo.
-            self.echo.note(self.agent_text, s.clock.now())
+            # What was already said can still come back as an echo, also
+            # after a barge-in: the speech that cut it may be that echo.
+            self.echo.note(self.agent_text, s.clock.now(), played=self._reply_played)
+            self._reply_played = False
             self.agent_text = ""
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
-                self.echo.note(self.agent_text, s.clock.now())
+                self.echo.note(self.agent_text, s.clock.now(), played=self._reply_played)
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
+            self._reply_played = False
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
@@ -655,7 +764,12 @@ class LiveAgent:
                 task.cancel()
         if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
             self.playing_until = NOT_PLAYING
+            # What already played can still come back as an echo. The speech
+            # that started this barge-in may be that echo, so it is not taken
+            # as the user talking over the reply.
+            self.echo.note(self.agent_text, s.clock.now(), played=self._reply_played)
             self.agent_text = ""
+            self._reply_played = False
             self.metrics.interrupts += 1
             self.trace.append({"t": round(s.clock.now(), 3), "barge_in": True})
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
@@ -665,9 +779,27 @@ class LiveAgent:
         shown as the user, tool calls started since that speech began are
         cancelled, and new ones are refused until the user speaks again."""
         s = self.s
-        self.echo_turn = True
         self.echoes_dropped += 1
         self.trace.append({"t": round(s.clock.now(), 3), "echo_dropped": text[-200:]})
+        self._refuse_turn(HEARD_ECHO)
+
+    async def _held_tail(self, text: str) -> None:
+        """A final user transcript made only of a question Freefall just
+        played, without its first words: "delete the old invoices" after
+        "Should I delete the old invoices?". It is shown as the user, since
+        it is word for word their answer, but it is also how that question
+        sounds coming back cut, so tool calls from that turn are refused
+        until the user speaks again (public #3309). Not used when nothing
+        played (speak off) or the user talked over the reply."""
+        self.tails_held += 1
+        self.trace.append({"t": round(self.s.clock.now(), 3), "tail_held": text[-200:]})
+        self._refuse_turn(HEARD_TAIL)
+
+    def _refuse_turn(self, error: str) -> None:
+        """Refuse tool calls until the user speaks again, and cancel those
+        started since this speech began."""
+        self.echo_turn = True
+        self.echo_error = error
         for cid, task in list(self._tool_tasks.items()):
             if not task.done() and self._tool_start.get(cid, NOT_PLAYING) >= self.speech_start_t:
                 self._echoed.add(cid)
@@ -685,8 +817,51 @@ class LiveAgent:
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
 
+    def _verdict_due(self) -> list[asyncio.Future[str]]:
+        """The verdicts a tool call now waits for (VERDICT_WAIT_S): those of
+        the speeches still due, when the backend sends final transcripts on
+        their own schedule and the speech may be an echo (Freefall's voice
+        played within the echo window, or the turn before was an echo).
+        Voice plays until `playing_until`: a long reply arrives well before
+        it ends. Empty: nothing to wait for."""
+        self._prune_due()
+        if not self._due or getattr(self.backend, "late_user_transcripts", False) is not True:
+            return []
+        played = max(self.voice_out_t, self.playing_until)
+        voiced = self.speak and self.s.clock.now() - played <= self.echo.window
+        return [future for _, _, future in self._due] if voiced or self._after_echo else []
+
+    async def _wait_verdict(self, ev: LiveEvent, due: list[asyncio.Future[str]]) -> str | None:
+        """Hold this call until every speech it may come from (`due`, read
+        when the call arrived) is judged. None: nothing to wait for, or all
+        judged the user's own words. Else why it is refused: a speech was an
+        echo or a held tail; it was too short right after an echo; or it got
+        no final transcript within VERDICT_WAIT_S, an empty or a failed one."""
+        if ev.name in VERDICT_FREE_TOOLS or (
+            ev.name == "task" and ev.args.get("op", "status") in VERDICT_FREE_TASK_OPS
+        ):
+            return None
+        if not due:
+            return None
+        self.calls_held += 1
+        self.trace.append({"t": round(self.s.clock.now(), 3), "held_for_verdict": ev.name})
+        try:
+            async with asyncio.timeout(VERDICT_WAIT_S):  # never wait_for: see tests/test_no_wait_for.py
+                await asyncio.gather(*map(asyncio.shield, due))
+        except TimeoutError:
+            pass
+        outcomes = {f.result() if f.done() else "timeout" for f in due}
+        if outcomes == {"judged"}:
+            return None
+        self.calls_unheard += 1
+        self.trace.append({"t": round(self.s.clock.now(), 3), "unheard": ev.name, "why": sorted(outcomes)})
+        if "echo" in outcomes:
+            # A held tail (when the turn has one) names its own reason.
+            return getattr(self, "echo_error", HEARD_ECHO)
+        return UNCLEAR if "short" in outcomes else UNHEARD
+
     # ------------------------------------------------------------------- tools
-    async def _tool(self, ev: LiveEvent) -> None:
+    async def _tool(self, ev: LiveEvent, due: list[asyncio.Future[str]] | None = None) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         handler = {
@@ -698,9 +873,14 @@ class LiveAgent:
             "draw": self.tool_draw,
         }.get(ev.name)
         try:
+            refused = await self._wait_verdict(ev, due or [])
             if self.closed:
                 # Live closed before this call ran: it never acts.
                 result = {"ok": False, "error": "stopped: Live is off"}
+            elif refused:
+                result = {"ok": False, "error": refused}
+            elif self.heard_stop:
+                result = {"ok": False, "error": HEARD_STOP}  # said while this call waited
             elif handler:
                 result = await handler(**ev.args)
             else:
@@ -715,7 +895,7 @@ class LiveAgent:
             self._echoed.discard(ev.call_id)
             # A user stop (Esc twice, the stop key) asks for no new reply.
             result = (
-                {"ok": False, "error": HEARD_ECHO}
+                {"ok": False, "error": self.echo_error}
                 if echoed
                 else {"ok": False, "error": BARGED_IN}
                 if barged
@@ -918,7 +1098,7 @@ class LiveAgent:
         return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
 
     async def tool_say(self, text: str = "") -> dict:
-        self.echo.note(text[:300], self.s.clock.now())
+        self.echo.note(text[:300], self.s.clock.now(), played=self.speak)
         await self.s.emit("say", text=text[:300])
         return {"ok": True}
 

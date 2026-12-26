@@ -274,8 +274,9 @@ def test_any_other_key_just_after_the_prompt_closes_is_a_takeover(keycode):
     brain, gate, sink, _ = build(risk=4, confirm=answer_with(holder))
     holder["brain"] = brain
     dispatch(brain, "click 10 10")
-    assert time.monotonic() - brain._answered_t < ANSWER_GRACE_S
-    brain.interrupt("user key_down", keycode)
+    # Pressed inside the grace, stamped as the CLI monitor stamps it: how
+    # long a busy runner takes to get here does not matter (as above).
+    brain.interrupt("user key_down", keycode, at=brain._answered_t + ANSWER_GRACE_S / 2)
     assert brain.interrupted.is_set() and brain.takeovers == 1
 
 

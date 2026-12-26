@@ -74,11 +74,13 @@ def test_the_wait_ends_when_the_report_counts():
     async def go():
         asyncio.get_running_loop().call_later(0.1, lambda: setattr(me, "focus", dict(BODY)))
         t0 = time.monotonic()
-        await SessionBrain.await_focus(me)
+        # A wide limit: the settled report (FOCUS_SETTLED_S) bounds the wait,
+        # so a busy runner cannot reach the limit before the 0.1 s report.
+        await SessionBrain.await_focus(me, limit_s=5.0)
         return time.monotonic() - t0
 
     waited = asyncio.run(go())
-    assert 0.05 <= waited < FOCUS_WAIT_S
+    assert 0.05 <= waited < FOCUS_SETTLED_S - 0.5  # ended on the report, well before the settled one
     assert me.logged[-1] == ("focus_wait", {"waited_s": me.logged[-1][1]["waited_s"], "fresh": True})
 
 
@@ -91,7 +93,7 @@ def test_the_wait_is_bounded():
         return time.monotonic() - t0
 
     waited = asyncio.run(go())
-    assert 0.15 <= waited < 0.5
+    assert 0.15 <= waited < FOCUS_WAIT_S  # the 0.2 s limit, not the default wait
     assert me.logged[-1][1]["fresh"] is False
 
 

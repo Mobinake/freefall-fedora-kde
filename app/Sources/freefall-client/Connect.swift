@@ -65,7 +65,7 @@ enum Connect {
         let t0 = Date()
         func log(_ m: String) { print(String(format: "[%6.2f] ", Date().timeIntervalSince(t0)) + m); fflush(stdout) }
         var frames = 0
-        s.events.log = log
+        s.events.log = { log($0.text) }
         if cfg.captureEnabled {
             log(capture == .screen
                 ? "capture: the whole screen (every window) goes to the brain and its models; --capture app --target-app NAME sends one app only"

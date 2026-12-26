@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "open", "say.stream", "activity.log"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "open", "say.stream", "drive.ask", "target.switch", "activity.log"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "file_window_unreachable", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -72,10 +72,10 @@
       "properties": {
         "type": {"enum": [
           "session.create", "input.text.append", "input.steer", "input.audio.end", "computer.command.results", "computer.input.nack",
-          "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
+          "task.activate", "task.dismiss", "task.finish", "confirm.reply", "drive.reply", "client.state", "media.frame.meta",
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
-          "computer.safety.finished", "confirm.request", "ink.draw", "say", "say.partial", "task.updated", "task.steered", "clock.report", "model.call", "error",
+          "computer.safety.finished", "confirm.request", "drive.request", "drive.answered", "drive.task", "ink.draw", "say", "say.partial", "task.updated", "task.steered", "clock.report", "model.call", "error",
           "live.state", "live.transcript", "live.activity", "ax.query"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -92,6 +92,7 @@
         {"if": {"properties": {"type": {"const": "computer.input.nack"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputNack"}}}},
         {"if": {"properties": {"type": {"enum": ["task.activate", "task.dismiss", "task.finish"]}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TaskAction"}}}},
         {"if": {"properties": {"type": {"const": "confirm.reply"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/ConfirmReply"}}}},
+        {"if": {"properties": {"type": {"const": "drive.reply"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/DriveReply"}}}},
         {"if": {"properties": {"type": {"const": "client.state"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/ClientState"}}}},
         {"if": {"properties": {"type": {"const": "media.frame.meta"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/FrameMeta"}}}},
         {"if": {"properties": {"type": {"const": "live.start"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/LiveStart"}}}},
@@ -107,6 +108,9 @@
         {"if": {"properties": {"type": {"const": "computer.commands"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Commands"}}}},
         {"if": {"properties": {"type": {"enum": ["computer.safety.started", "computer.safety.finished"]}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SafetyEvent"}}}},
         {"if": {"properties": {"type": {"const": "confirm.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/ConfirmRequest"}}}},
+        {"if": {"properties": {"type": {"const": "drive.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/DriveRequest"}}}},
+        {"if": {"properties": {"type": {"const": "drive.answered"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/DriveAnswered"}}}},
+        {"if": {"properties": {"type": {"const": "drive.task"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/DriveTask"}}}},
         {"if": {"properties": {"type": {"const": "ink.draw"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/InkDraw"}}}},
         {"if": {"properties": {"type": {"const": "say"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Say"}}}},
         {"if": {"properties": {"type": {"const": "say.partial"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SayPartial"}}}},
@@ -288,6 +292,13 @@
       "properties": {"task_id": {"type": ["integer", "string"]}},
       "examples": [{"task_id": 1}]
     },
+    "DriveReply": {
+      "x-events": ["drive.reply"], "x-direction": "client-to-brain", "x-swift": "DriveReply",
+      "description": "The answer to drive.request, from the card's buttons. A yes needs Drive consent (client.state drive_consent true first); without it the brain takes it as a no. A reply to any other request id is ignored.",
+      "type": "object", "required": ["request_id", "approved"], "additionalProperties": false,
+      "properties": {"request_id": {"type": "string"}, "approved": {"type": "boolean"}},
+      "examples": [{"request_id": "d_0001", "approved": true}]
+    },
     "ConfirmReply": {
       "x-events": ["confirm.reply"], "x-direction": "client-to-brain", "x-swift": "ConfirmReply",
       "type": "object", "required": ["confirm_id", "approved"], "additionalProperties": false,
@@ -307,7 +318,8 @@
         "drive_consent": {"type": "boolean"},
         "ax_focus": {"type": "object", "required": ["role", "title"], "additionalProperties": false,
                      "description": "The focused element of the target app (the frontmost app without a target): what Space or Return would press. title is its name (title, description, placeholder, help, else its nearest named ancestor); context is the title and text of the dialog around it. Never a value.",
-                     "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "context": {"type": "string"}, "after_cmd": {"type": "string", "description": "cmd_id of the last command the client had run when it read this focus; the brain ignores a focus read that a later focus-moving command may have made stale."}}},
+                     "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "context": {"type": "string"}, "after_cmd": {"type": "string", "description": "cmd_id of the last command the client had run when it read this focus; the brain ignores a focus read that a later focus-moving command may have made stale."}, "bundle": {"type": "string", "maxLength": 255, "description": "Bundle id of the app this focus was read in (clients with the focus.bundle capability). The brain counts the report only while it matches keys_bundle: the report that first names a new front app may carry a read of the app before."}}},
+        "keys_bundle": {"type": "string", "maxLength": 255, "description": "Bundle id of the app a key line would go to now (clients with the focus.bundle capability): in Background mode the app last acted on, which may be behind. The brain counts ax_focus only while its bundle matches this."},
         "frames_held": {"type": "string", "maxLength": 200, "description": "Present while the client has held every frame for about 2 s because it cannot hide a password field or has no Accessibility access: the reason. The brain starts no turn and Live acts on nothing until it is gone and a newer frame arrives."},
         "frames_held_since": {"type": "number", "description": "Session clock time the hold began."}
       },
@@ -400,6 +412,8 @@
         "missing_key_env": {"type": "string", "description": "Windows and Linux clients: the planner lacks a key (shown before consent and the first frame). Environment variable name only."},
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
+        "drive_ask": {"type": "boolean", "description": "Only to a client whose capabilities include drive.ask: in Background the brain may send drive.request when a step needs Drive. Absent from older brains."},
+        "target_switch": {"type": "boolean", "description": "Only to a client whose capabilities include target.switch: in Background with a target app on screen capture, an open of another app may move the target (observed.retargeted). Absent from older brains."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
         "screen_local": {"type": "boolean", "description": "Outside Live, no frame or app text leaves this computer: the planner, the safety check and the pointer model run on it, and so does every one an MCP caller may pick. Absent from older brains."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
@@ -440,8 +454,11 @@
                     "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "ax_only": {"description": "Only with an element line that took the safety gate's fast path: act through AX only. If the element refuses AX focus, refuse the line with `ax_focus_failed` instead of clicking or typing at its centre; the brain checks it the normal way and sends it again without this flag.",
                     "type": "boolean"},
+        "task_id": {"type": "string", "description": "Only while a Drive ask's yes holds (drive.task active true): the task.updated task_id this Drive line belongs to. The client runs a line with mode drive in a Background session only when this matches the task it allowed, else it refuses with mode_unavailable."},
         "confirmed": {"description": "The user said yes to this line (the brain asked first). A client refuses to type into a password field without it, with `secure_field` and nothing typed; the brain then asks and sends the line again with this flag.",
                       "type": "boolean"},
+        "activate": {"description": "Only with a Background `open` of a plain app or folder name that is the whole task: bring that app or folder forward (never a link or mail draft; ignored in dry-run and Guide). The brain counts the task done only when a fresh client.state names it in front. A client that cannot activate ignores it.",
+                     "type": "boolean"},
         "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
                   "type": "object", "required": ["png"], "additionalProperties": false,
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
@@ -466,6 +483,33 @@
       "examples": [{"cmd_id": "0001", "risk": 0.1, "outcome": "allow", "reason": "low risk"},
                    {"cmd_id": "0002", "target": {"x": 734, "y": 144, "display": 1}, "frame_seq": 18},
                    {"cmd_id": "0002", "withdrawn": true}]
+    },
+    "DriveRequest": {
+      "x-events": ["drive.request"], "x-direction": "brain-to-client", "x-swift": "DriveRequest",
+      "description": "Background, a step only Drive can do (the real pointer, keys to the front app or system shortcuts, another app in front): ask once per task whether this task may run in Drive. A permission, not a confirmation of any action: every risky line after a yes still gets its own confirm.request. Never sent while a confirm.request is open (and the reverse), nor in Guide, dry-run or Private mode. A timeout is a no.",
+      "type": "object", "required": ["request_id", "task_id", "reason", "summary", "countdown_s"], "additionalProperties": false,
+      "properties": {
+        "request_id": {"type": "string"},
+        "task_id": {"type": "string", "description": "The task.updated task_id it is for."},
+        "reason": {"type": "string", "description": "keys or pointer today, more may come: for logs; show summary."},
+        "summary": {"type": "string", "maxLength": 300},
+        "countdown_s": {"type": "number"}
+      },
+      "examples": [{"request_id": "d_0001", "task_id": "3", "reason": "keys", "summary": "This task needs control of your keyboard. Allow Drive for this task?", "countdown_s": 60}]
+    },
+    "DriveAnswered": {
+      "x-events": ["drive.answered"], "x-direction": "brain-to-client", "x-swift": "DriveAnswered",
+      "description": "The brain heard the answer (the user said or typed yes or no while the ask was open): close the card and take it as the answer. drive.task follows a yes.",
+      "type": "object", "required": ["request_id", "approved", "by"], "additionalProperties": false,
+      "properties": {"request_id": {"type": "string"}, "approved": {"type": "boolean"}, "by": {"enum": ["voice", "text"]}},
+      "examples": [{"request_id": "d_0001", "approved": true, "by": "voice"}]
+    },
+    "DriveTask": {
+      "x-events": ["drive.task"], "x-direction": "brain-to-client", "x-swift": "DriveTask",
+      "description": "active true: after a yes to request_id, that task's lines come with mode drive and its task_id. active false: the task ended (done, stopped, failed, cancelled), sent before its final task.updated; everything after it is Background again. A client that misses it reverts on that task's final task.updated.",
+      "type": "object", "required": ["task_id", "request_id", "active"], "additionalProperties": false,
+      "properties": {"task_id": {"type": "string"}, "request_id": {"type": "string"}, "active": {"type": "boolean"}},
+      "examples": [{"task_id": "3", "request_id": "d_0001", "active": true}, {"task_id": "3", "request_id": "d_0001", "active": false}]
     },
     "ConfirmRequest": {
       "x-events": ["confirm.request"], "x-direction": "brain-to-client", "x-swift": "ConfirmRequest",

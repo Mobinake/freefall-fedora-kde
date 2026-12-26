@@ -56,13 +56,13 @@ import Testing
     @Test func theDockBarStillBlocks() {
         let r = clicks(at: (500, 760), info() + [row(Self.target, layer: 0, CGRect(x: 0, y: 600, width: 1000, height: 200), name: "FixtureApp")])
         #expect(!r.ok && !r.posted && r.out.error == "off_target_window: blocked by another app's window")
-        #expect(r.out.localNote == "Blocked by Dock")
+        #expect(r.out.localNote?.text == "Blocked by Dock")
     }
 
     /// The bar could not be read: the row blocks as before (fail closed).
     @Test func anUnreadableBarKeepsTheRow() {
         let r = clicks(at: (400, 300), info(), bar: nil)
-        #expect(!r.ok && !r.posted && r.out.localNote == "Blocked by Dock")
+        #expect(!r.ok && !r.posted && r.out.localNote?.text == "Blocked by Dock")
     }
 
     /// Only the real Dock's row that covers a whole display is dropped: a

@@ -153,6 +153,13 @@ pub struct ConfirmReply {
     pub approved: bool,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DriveReply {
+    pub request_id: String,
+    pub approved: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
@@ -170,6 +177,10 @@ pub struct AxFocus {
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_cmd: Option<String>,
+    /// The bundle id of the app the focus was read in (clients with the
+    /// `focus.bundle` capability, the Mac app).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -182,6 +193,10 @@ pub struct ClientState {
     /// The bundle id of the app `frontmost_app` names (macOS), same rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmost_bundle: Option<String>,
+    /// The bundle id of the app a key line would go to now (clients with the
+    /// `focus.bundle` capability, the Mac app).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_bundle: Option<String>,
     pub pointer: Point,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
@@ -396,6 +411,7 @@ pub enum ClientEvent {
     TaskDismiss(TaskAction),
     TaskFinish(TaskAction),
     ConfirmReply(ConfirmReply),
+    DriveReply(DriveReply),
     ClientState(ClientState),
     FrameMeta(FrameMeta),
     LiveStart(LiveStart),
@@ -435,6 +451,7 @@ impl ClientEvent {
             ev::TASK_DISMISS => ClientEvent::TaskDismiss(d(kind, data)?),
             ev::TASK_FINISH => ClientEvent::TaskFinish(d(kind, data)?),
             ev::CONFIRM_REPLY => ClientEvent::ConfirmReply(d(kind, data)?),
+            ev::DRIVE_REPLY => ClientEvent::DriveReply(d(kind, data)?),
             ev::CLIENT_STATE => ClientEvent::ClientState(d(kind, data)?),
             ev::FRAME_META => ClientEvent::FrameMeta(d(kind, data)?),
             ev::LIVE_START => ClientEvent::LiveStart(d(kind, data)?),
@@ -463,6 +480,7 @@ impl ClientEvent {
             ClientEvent::TaskDismiss(_) => ev::TASK_DISMISS,
             ClientEvent::TaskFinish(_) => ev::TASK_FINISH,
             ClientEvent::ConfirmReply(_) => ev::CONFIRM_REPLY,
+            ClientEvent::DriveReply(_) => ev::DRIVE_REPLY,
             ClientEvent::ClientState(_) => ev::CLIENT_STATE,
             ClientEvent::FrameMeta(_) => ev::FRAME_META,
             ClientEvent::LiveStart(_) => ev::LIVE_START,

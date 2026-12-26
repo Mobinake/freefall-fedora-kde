@@ -192,15 +192,20 @@ def test_windows_live_holder_refuses_in_bounded_time(windows):
 
 
 def test_windows_holder_that_lets_go_after_the_window_still_refuses(windows):
-    windows(FakeMsvcrt(free_after_s=0.6))  # well past 200 ms: treated as live
+    # Seconds past the 200 ms window: treated as live. (0.6 s let a retry
+    # sleep stalled for 0.4 s on a busy runner land after the release.)
+    windows(FakeMsvcrt(free_after_s=acting.WINDOWS_RETRY_S + 5))
     with pytest.raises(AgentActing):
         with acting.acting():
             pass
 
 
-def test_windows_just_exited_holder_is_recovered(windows):
+def test_windows_just_exited_holder_is_recovered(windows, monkeypatch):
     """The PR's case: the dead holder's byte-range lock goes ~50 ms later.
-    Fails on main (refused on the first try), passes with the PR."""
+    Fails on main (refused on the first try), passes with the PR.
+    The retry window is widened here so a busy Windows runner cannot stall
+    past it before the lock goes; the tests above keep the real window."""
+    monkeypatch.setattr(acting, "WINDOWS_RETRY_S", 5.0)
     fake = windows(FakeMsvcrt(free_after_s=0.05))
     with acting.acting():
         pass
@@ -298,9 +303,13 @@ def test_windows_holder_through_the_whole_wait_refuses_and_keeps_its_lock(window
     assert inside.most == 1 and table.owner is None
 
 
-def test_windows_wait_enters_only_after_the_holder_lets_go(windows):
+def test_windows_wait_enters_only_after_the_holder_lets_go(windows, monkeypatch):
     """A holder that lets go inside the window: the waiting run gets in, but
-    only once the holder is out, never beside it."""
+    only once the holder is out, never beside it.
+    The window is 5 s here, not 0.2 s: a loaded Windows runner (run c90) let
+    the 0.05 s release miss the real window, and the release still comes
+    while the run waits. The test above keeps the real window."""
+    monkeypatch.setattr(acting, "WINDOWS_RETRY_S", 5.0)
     table = windows(FakeLockTable())
     inside = Inside()
     held, release, done = threading.Event(), threading.Event(), []

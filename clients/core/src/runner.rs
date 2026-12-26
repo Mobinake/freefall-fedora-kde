@@ -75,8 +75,14 @@ pub fn parse_args_with_options(args: &[String], allow_drive_consent: bool) -> Re
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--brain" => a.brain = value()?,
+            // Given twice, the first request or app was dropped without a word
+            // (public #3258): refuse instead, before anything is sent or shared.
+            "--text" if a.text.is_some() => return Err(REPEATED_TEXT.into()),
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
+            "--private" if a.private.is_some() => {
+                return Err("--private was given more than once: a run shares one app".into());
+            }
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
@@ -124,6 +130,9 @@ fn startup_private_display(
 ) -> Option<u32> {
     private_display(binding, displays, windows).or_else(|| (platform == Some("linux")).then_some(1))
 }
+
+const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
+     (for several tasks, put them in one --text as a numbered list, one task per line)";
 
 pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
@@ -1904,6 +1913,32 @@ mod tests {
         assert_eq!(
             startup_private_display(Some("windows"), app, &displays, &painted),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn a_repeated_text_or_private_is_refused_not_dropped() {
+        // public #3258: only the last --text was kept, the first silently lost.
+        let err = parse_args(&s(&["--text", "Open Notepad", "--text", "Type hello"])).unwrap_err();
+        assert_eq!(err, REPEATED_TEXT);
+        assert!(err.contains("numbered list"));
+        // Refused even when a later flag is wrong or the value is missing.
+        assert_eq!(parse_args(&s(&["--text", "a", "--text"])).unwrap_err(), REPEATED_TEXT);
+        let err = parse_args(&s(&[
+            "--private",
+            "notepad",
+            "--mode",
+            "background",
+            "--private",
+            "calc",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--private was given more than once"), "{err}");
+        // Once each is still fine.
+        let a = parse_args(&s(&["--text", "Open Notepad", "--private", "notepad"])).unwrap();
+        assert_eq!(
+            (a.text.as_deref(), a.private.as_deref()),
+            (Some("Open Notepad"), Some("notepad"))
         );
     }
 

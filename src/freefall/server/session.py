@@ -12,6 +12,7 @@ from collections import OrderedDict, deque
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
+from pathlib import Path
 
 from .. import draw, instant
 from ..app_notes import AppNotes
@@ -116,6 +117,7 @@ _SCRUBBED_FIELDS = frozenset({"error", "status", "task", "log"})
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
+DRIVE_TURNED_OFF = "Drive was turned off before this task was done. Left undone: the rest of the task."
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
@@ -458,6 +460,10 @@ class Session:
         self.asked = set()
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
+        # When a client.state first named another front app (name or bundle
+        # id): its ax_focus, and the next ones for FRONT_STALE_S, may still be
+        # the focus read in the app before (SessionBrain.client_focus).
+        self.front_changed_t = 0.0
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -477,6 +483,10 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        # Set while an instant open in Background runs its one line: the
+        # client brings that app forward (WireSink, `activate`).
+        self.activate_open = False
+        self.opened_kind = None  # observed.open of the last open the client ran
         # Set when the speech setting itself cannot work (Session.speech): the
         # same reason is reported for every recording instead of rebuilding it.
         self.speech_error: SpeechSetting | None = None
@@ -517,6 +527,13 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        # The Drive ask (drive.request): the one open request id, how it was
+        # answered (voice or text, when the brain heard it), the request
+        # counter, and the running task's deadline (the ask's wait is added).
+        self.drive_open = None
+        self.drive_by = {}
+        self.drive_serial = 0
+        self.task_deadline = None
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -607,6 +624,20 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
+
+    async def answers_drive(self, text, by) -> bool:
+        """The user said or typed yes or no while a Drive ask is open: the
+        brain answers it (drive.answered tells the app to close the card).
+        Anything else is not an answer and goes on as before."""
+        from .dispatch import drive_answer
+
+        rid = self.drive_open
+        if rid is None or (approved := drive_answer(text)) is None:
+            return False
+        self.drive_by[rid] = by
+        self.resolve(rid, approved)
+        await self.emit("drive.answered", request_id=rid, approved=approved, by=by)
+        return True
 
     def resolve(self, key, value):
         future = self.pending.get(key)
@@ -704,6 +735,8 @@ class Session:
             # brain reports this (public #2045).
             screen_local=egress.screen_stays_local(self.cfg),
             **({"routines": True} if "routines" in self.capabilities else {}),
+            **({"drive_ask": True} if "drive.ask" in self.capabilities else {}),
+            **({"target_switch": True} if "target.switch" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -1188,6 +1221,8 @@ class Session:
                 failure = "Heard stop. Could not stop the task."
                 await self.stop()
                 return
+            if await self.answers_drive(text, "voice"):
+                return  # a yes or no to the open Drive ask, not a new task
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
@@ -1371,6 +1406,8 @@ class Session:
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
+                elif not replay and await self.answers_drive(d["text"], "text"):
+                    pass  # a yes or no to the open Drive ask, not a new task
                 else:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
@@ -1385,6 +1422,10 @@ class Session:
                 # Checked first: a malformed hold rejects the whole report,
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
+                # The session's first report is no switch: nothing was in front before it.
+                front_before = (
+                    (self.state.get("frontmost_app"), self.state.get("frontmost_bundle")) if self.state_t else None
+                )
                 self.state.pop("ax_focus", None)
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
@@ -1395,11 +1436,19 @@ class Session:
                 self.state.pop("frames_held_since", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
+                front_now = (self.state.get("frontmost_app"), self.state.get("frontmost_bundle"))
+                if front_before is not None and front_now != front_before:
+                    self.front_changed_t = self.state_t
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
                         await self.stop()
                         self.mode = "dry-run"
+                    elif not self.consent and getattr(self.planning, "drive_grant", None) is not None:
+                        # Drive was turned off while a task ran on its Drive
+                        # ask's yes: that task ends, as a Drive session's would.
+                        self.planning.drive_end_why = "consent_off"
+                        self.planning.killswitch.trigger(DRIVE_TURNED_OFF)
             case "computer.command.results":
                 for r in d["results"]:
                     # A result without a command id answers nothing this
@@ -1410,6 +1459,10 @@ class Session:
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
+            case "drive.reply":
+                # Only the one open Drive ask: a stray or replayed reply answers nothing.
+                if self.drive_open is not None and d["request_id"] == self.drive_open:
+                    self.resolve(self.drive_open, d["approved"] is True)
             case "computer.input.nack":
                 await self.stop()
                 if d.get("scope") == "escape":
@@ -1774,7 +1827,13 @@ class Session:
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
             intent = instant.match(
-                text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
+                text,
+                last_scroll=self.last_scroll,
+                now=self.clock.now(),
+                platform=self.platform,
+                app=app,
+                # Only the Mac client opens a "~/" path.
+                home=Path.home() if resolve_platform(self.platform) == "macos" else None,
             )
             if intent is not None:
                 if intent.kind == "type":
@@ -2059,14 +2118,31 @@ class Session:
                 # The error reaches the client and its history. Omit the server path.
                 raise OSError("Cannot write log. Check disk space and permissions.") from exc
 
-    async def plan(self, b, t, routine=None):
+    async def end_drive_grant(self, b) -> None:
+        """The task a Drive ask allowed has ended (done, stopped, failed or
+        cancelled): Drive ends with it. The app goes back to Background for
+        everything after it; its final task.updated comes after this."""
+        grant = getattr(b, "drive_grant", None)
+        if grant is None:
+            return
+        b.drive_grant = None
+        task_id, rid = grant
+        b._log("drive_ended", task_id=task_id, request_id=rid, why=getattr(b, "drive_end_why", None) or "task_ended")
+        with suppress(Exception):  # a closed connection: the app reverts on its own
+            await self.emit("drive.task", task_id=task_id, request_id=rid, active=False)
+
+    async def plan(self, b, t, routine=None, logged=False):
+        """`logged`: task_start is already in the run log (an instant open
+        that goes on as a planner task, run_instant)."""
         candidate = None
         try:
-            self._log_task_start(t.id)
+            if not logged:
+                self._log_task_start(t.id)
             await self.publish_tasks()
             await self.label("Thinking")
             plan_timeout = getattr(getattr(b, "cfg", None), "max_seconds", self.cfg.max_seconds)
-            async with asyncio.timeout(plan_timeout):
+            async with asyncio.timeout(plan_timeout) as deadline:
+                self.task_deadline = deadline  # a Drive ask's wait is added to it
                 await self.fresh(allow_held=True)
                 self.planning = b
                 self._active_brain = b
@@ -2086,13 +2162,16 @@ class Session:
                             # asks before sending again (public #95).
                             b.carry_sends(replayed)
                             b.carry_not_found(replayed)  # its one recovery turn holds here
+                            b.carry_drive(replayed)  # one Drive ask per task; a yes holds
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
                     self._active_brain = None
+                    self.task_deadline = None
                     self.last_planned = (t.id, b)  # also when stopped: what it sent was sent
+                    await self.end_drive_grant(b)
             if self.list is not None and any(e[0] == t.id for e in self.list[1]):
                 self.ends[t.id] = result.status  # read by list_status
             if b.cfg.guide:
@@ -2182,14 +2261,18 @@ class Session:
 
     @staticmethod
     def open_not_found_hint(intent) -> str | None:
-        """What to say instead when `open <name>` found no app or folder.
+        """What to say instead when `open <name>` found no app or folder,
+        where neither a well-known site (open_sites) nor the planner took
+        over (instant_fallback: Drive only).
 
         A public review said "open YouTube", meaning the website, and got
-        only "no app or folder by that name". The instant path still never
-        calls the planner here (the agreed rule for public #923): the
-        message says how to reach a website or the model instead. A link
-        that did not open, or a folder path, keeps the plain message. The
-        name appears once, so the message fits the 300-character error."""
+        only "no app or folder by that name". Until v0.4.0 the instant path
+        never called the planner (the rule agreed for public #923). Now, in
+        Drive, a plain name not found goes on as a planner task with one
+        bounded recovery turn, and a well-known site's name opens that site;
+        this message is what is left elsewhere. A link that did not open, or
+        a folder path, keeps the plain message. The name appears once, so the
+        message fits the 300-character error."""
         name = intent.text
         if intent.kind != "open" or not name or "://" in name or name.lower().startswith("mailto:"):
             return None
@@ -2199,6 +2282,138 @@ class Session:
             f"no app or folder is named “{name}”. For a website, say its address (“open example.com”); "
             "for anything else, say it in more words so the model plans it"
         )
+
+    @staticmethod
+    def plain_name(intent) -> bool:
+        """An instant `open <name>` of a name, not a link, mail draft or path."""
+        name = intent.text
+        return (
+            intent.kind == "open"
+            and bool(name)
+            and "://" not in name
+            and not name.lower().startswith("mailto:")
+            and "/" not in name
+            and not name.startswith("~")
+        )
+
+    def instant_fallback(self, t, intent, error):
+        """Drive: a plain name the instant open did not find goes on as a
+        planner task. Its first turn is the one recovery turn of public
+        #669 (SessionBrain._not_found): the app's right name only, never a
+        web search, a link or a download, and a second name not found ends
+        the task with the plain reason. None when the planner cannot take
+        it (another mode, no key, a scripted planner outside its modes)."""
+        from .dispatch import DRIVE_HINTS, did_you_mean, guess_hint
+
+        if self.mode != "drive" or not self.plain_name(intent):
+            return None
+        provider = self.cfg.provider
+        if scripted(provider) and not self.scripted_ok(self.mode):
+            return None
+        try:
+            self.require_key(provider)
+            b = self.brain(planning=True)
+        except Exception:
+            return None
+        guess = did_you_mean(error)
+        b._not_found, b._guess = (0, intent.text), guess
+        hint = (
+            f"The user asked: “{t.title[:200]}”. open {quote(intent.text)} found no app or folder by that name "
+            f"on this computer. {DRIVE_HINTS['open_not_found']} If the name is a kind of app (a code editor, "
+            "a browser, a music app), write open with the real name of the installed app of that kind."
+        ) + guess_hint(guess)
+        b.hints.append(hint)
+        return b
+
+    def front_after_open(self):
+        """The front app from a client.state that reflects the last line
+        that moved focus (an `open` does): its ax_focus names that line or a
+        later one, or, without ax_focus, it arrived FOCUS_REPORT_LAG_S
+        after it. None when no such report has come."""
+        from .dispatch import FOCUS_REPORT_LAG_S, _cmd_serial
+
+        f = self.state.get("ax_focus")
+        if isinstance(f, dict) and "after_cmd" in f:
+            after = _cmd_serial(f.get("after_cmd"))
+            fresh = getattr(self, "focus_moved_serial", 0) <= after <= self.serial
+        else:
+            fresh = getattr(self, "state_t", 0.0) >= getattr(self, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S
+        front = self.state.get("frontmost_app")
+        return front if fresh and isinstance(front, str) and front else None
+
+    # How long an instant open waits for its app to come forward: a cold
+    # launch of a large app takes a few seconds.
+    INSTANT_FRONT_WAIT_S = 4.0
+
+    def checks_front(self) -> bool:
+        """Only the Mac app outside Private mode names every front app in
+        client.state: the Windows and Linux clients send null outside
+        Private mode, and in Private mode the Mac app leaves the key out
+        while another app is in front, so the last name can be stale."""
+        front = self.state.get("frontmost_app")
+        return (
+            resolve_platform(self.platform) == "macos"
+            and not self.target_app
+            and isinstance(front, str)
+            and bool(front)
+        )
+
+    async def site_in_front(self, b, site: str) -> str | None:
+        """Drive, after an instant open of a site (open_sites) the client
+        acknowledged: None once a fresh frontmost report names an app other
+        than Freefall (the browser came forward) and a frame changed since the
+        open, else why not. Not checked where front reports cannot be trusted
+        (checks_front)."""
+        if not self.checks_front():
+            return None
+        loop = asyncio.get_running_loop()
+        end = loop.time() + self.INSTANT_FRONT_WAIT_S
+        front = None
+        while loop.time() < end and not b.killswitch.stopped:
+            front = self.front_after_open()
+            if front is not None and front.strip().casefold() != "freefall":
+                if await b.screen_moved():
+                    return None
+            await asyncio.sleep(0.05)
+        host = site.split("://", 1)[-1]
+        return f"“{host}” was sent to the browser, but no browser window came to the front"
+
+    async def instant_in_front(self, opened: str, kind: str | None = None) -> str | None:
+        """After an instant `open` the client acknowledged: None once a fresh
+        frontmost report names the app, else why not. `kind` is the client's
+        `observed.open`: Finder in front counts only for a folder.
+        A client whose front-app reports cannot be trusted is not checked."""
+
+        def norm(name):
+            return name.strip().lower().removesuffix(".app").strip()
+
+        def same_app(opened, front):
+            # brain.loop.same_app counts Finder for any name (a folder opens
+            # there); here only for a folder the client opened.
+            a, b = norm(opened), norm(front)
+            if not (a and b):
+                return False
+            if b == "finder" and a != "finder":
+                return kind == "folder"
+            return a in b or b in a
+
+        if not self.checks_front():
+            return None
+        loop = asyncio.get_running_loop()
+        end = loop.time() + self.INSTANT_FRONT_WAIT_S
+        while True:
+            front = self.front_after_open()
+            if front is not None:
+                if same_app(opened, front):
+                    return None
+                if loop.time() >= end:
+                    return f"“{opened}” opened, but “{front}” is in front"
+            elif loop.time() >= end:
+                last = self.state.get("frontmost_app")
+                if isinstance(last, str) and same_app(opened, last):
+                    return None  # it was already in front: no newer report comes for that
+                return f"“{opened}” did not come to the front"
+            await asyncio.sleep(0.05)
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
@@ -2228,8 +2443,13 @@ class Session:
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
+        from ..open_sites import site_for
+        from .dispatch import error_code
+
         b = None
         status = "stopped"
+        handoff = None  # the planner brain an instant open that found no app goes on with
+        not_front = None  # why an opened app is not shown in front
         try:
             self._log_task_start(t.id, instant=intent.kind)
             async with asyncio.timeout(self.cfg.max_seconds):
@@ -2244,19 +2464,69 @@ class Session:
                 point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
                 lines = instant.plan(intent, frame.width, frame.height, point)
                 await self.publish_tasks()
-                # A newer frame can arrive during the update. Keep the frame
-                # whose coordinates instant.plan used so stale() can compare it.
-                await b.raw(lines, untasked=False, frame=frame)
+                opens_app = intent.kind == "open" and self.plain_name(intent) and not b.cfg.dry_run
+                # Background: the whole task is opening the app, so its one
+                # line brings it forward (`activate`, docs/PROTOCOL.md).
+                self.activate_open = opens_app and self.mode == "background"
+                self.opened_kind = None
+                try:
+                    # A newer frame can arrive during the update. Keep the frame
+                    # whose coordinates instant.plan used so stale() can compare it.
+                    await b.raw(lines, untasked=False, frame=frame)
+                finally:
+                    self.activate_open = False
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
+                error = failed[0].extra.get("error") if failed else None
+                site = None
+                if not ran and opens_app and error_code(error) == "open_not_found":
+                    if (site := site_for(intent.text)) is not None:
+                        # A well-known site's name (open_sites): its https root,
+                        # through the gate like any line. No model call. A
+                        # brain of its own: the refusal above interrupted this one.
+                        b = self.brain(decider=decider, model=NoModel())
+                        site_lines = instant.plan(replace(intent, text=site), frame.width, frame.height, None)
+                        await b.raw(site_lines, untasked=False)
+                        failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                        ran = not failed and len(b.timings) >= len(site_lines)
+                    else:
+                        handoff = self.instant_fallback(t, intent, error)
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
                 # ignores the event): it is done only when the screen shows it.
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
                     moved = await b.screen_moved()
+                if ran and opens_app and site is None:
+                    # Done only when a fresh frontmost report shows the app.
+                    opened = b._opened or intent.text
+                    not_front = await self.instant_in_front(opened, self.opened_kind)
+                    if not_front and self.mode == "drive":
+                        # Once more (an open activates in Drive), from a brain of
+                        # its own: this one's open-again guard would skip it.
+                        retry = self.brain(decider=decider, model=NoModel())
+                        await retry.raw(lines, untasked=False)
+                        if not any(m.extra.get("error") or m.extra.get("verdict") == "deny" for m in retry.timings):
+                            not_front = await self.instant_in_front(retry._opened or opened, self.opened_kind)
+                elif ran and site is not None and self.mode == "drive":
+                    # real-011 / real-030: the site's open was acknowledged and
+                    # the task ended at once, before the browser showed it.
+                    not_front = await self.site_in_front(b, site)
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
-            if ran and moved is not True:
+            if handoff is not None:
+                status = "planner"
+                self.tasks.note(f"instant open found no app named {quote(intent.text)}: planning it", t.id)
+            elif ran and not_front:
+                self.stopped.add(t.id)
+                status = "not_in_front"
+                why = not_front + (
+                    ". Background mode brings an app forward only when its open can; switch to Drive to bring it up."
+                    if self.mode == "background"
+                    else "."
+                )
+                self.tasks.note(why, t.id)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” is not done: {why}"[:300])
+            elif ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
                 why = self.SCROLL_NOT_SEEN[status]
@@ -2275,8 +2545,18 @@ class Session:
                         else "stopped"
                     )
                 )
-                code = why.split(":")[0]
-                hint = self.open_not_found_hint(intent) if code == "open_not_found" else None
+                code = error_code(why)
+                hint = None
+                if code == "open_not_found":
+                    from .dispatch import did_you_mean
+
+                    guess = did_you_mean(why)
+                    name = intent.text.strip()[:80]
+                    hint = (
+                        f"I could not find an app called “{name}”; did you mean “{guess}”?"
+                        if guess
+                        else self.open_not_found_hint(intent)
+                    )
                 why = hint or self.INSTANT_ERRORS.get(code, why)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
@@ -2304,6 +2584,10 @@ class Session:
         finally:
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
+        if handoff is not None:
+            # The same task goes on, planned (instant_fallback); plan() ends it.
+            await self.plan(handoff, t, logged=True)
+            return
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
@@ -2315,7 +2599,12 @@ class Session:
             for timing in timings:
                 safe = replace(timing, command=kind, extra={}, headers_t=None, line_start_t=None)
                 self.telemetry.event("timing", **safe.to_dict())
-            self.telemetry.event("run_done", status=status, summary=kind, turns=0, commands=len(timings))
+            if status == "planner":
+                # Not the end of the task: the planner goes on with it and
+                # writes the run_done (a run_done here ended the e2e case early).
+                self.telemetry.event("instant_handoff", summary=kind, commands=len(timings))
+            else:
+                self.telemetry.event("run_done", status=status, summary=kind, turns=0, commands=len(timings))
         except OSError:
             log("Could not record instant command timings")
 

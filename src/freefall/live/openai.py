@@ -45,6 +45,12 @@ def usage_from(u: dict[str, Any]) -> Usage:
     return out
 
 
+def _item(ev: dict[str, Any]) -> dict[str, Any]:
+    """The conversation item a speech or transcript event names, if any."""
+    item = ev.get("item_id")
+    return {"item_id": item} if isinstance(item, str) and item else {}
+
+
 class OpenAIRealtimeBackend:
     max_fps = 0.5  # every image is a separate item billed on each reply
     # For about 2 s after an act, changed frames (mostly small crops) go out
@@ -55,6 +61,14 @@ class OpenAIRealtimeBackend:
     keep_images = 2
     vendor = "openai"
     function_call_event = "response.output_item.done"
+
+    @property
+    def late_user_transcripts(self) -> bool:
+        """The final user transcript comes on its own schedule, often after
+        the reply's tool calls (LiveAgent holds those calls for it while the
+        speech may be an echo). Only when input transcription is on: with
+        none, no final transcript would ever end the hold."""
+        return bool(self.transcribe)
 
     def __init__(
         self,
@@ -216,9 +230,13 @@ class OpenAIRealtimeBackend:
             elif kind == "conversation.item.input_audio_transcription.delta":
                 yield LiveEvent("transcript_in", text=ev.get("delta", ""))
             elif kind == "conversation.item.input_audio_transcription.completed":
-                yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True)
+                yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True, args=_item(ev))
+            elif kind == "conversation.item.input_audio_transcription.failed":
+                # No transcript is coming for this speech: a call held for it is refused.
+                yield LiveEvent("transcript_failed", args=_item(ev))
             elif kind == "input_audio_buffer.speech_started":
-                yield LiveEvent("activity", active=True)
+                # The item id ties this speech to its transcript (LiveAgent's verdict wait).
+                yield LiveEvent("activity", active=True, args=_item(ev))
             elif kind == "input_audio_buffer.speech_stopped":
                 yield LiveEvent("activity", active=False)
             elif kind == self.function_call_event:

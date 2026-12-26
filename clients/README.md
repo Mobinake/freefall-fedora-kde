@@ -50,6 +50,10 @@ freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--
 freefall-linux stop     stop the running client (see "Stop on any desktop")
 ```
 
+The Linux and Windows clients take `--text` and `--private` once per run; given
+twice, the run stops with an error instead of dropping the first one. For
+several tasks, put them in one `--text` as a numbered list, one task per line.
+
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. A vision model on this
 computer (Ollama, LM Studio, vLLM) can take over a minute to read a 1920 px

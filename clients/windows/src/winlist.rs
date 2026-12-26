@@ -103,6 +103,22 @@ pub fn ax_windows(windows: &[(isize, &str)]) -> Vec<isize> {
         .collect()
 }
 
+/// The target's windows a Private-mode frame is captured from, and whose top
+/// one Background keys go through, from its windows in paint order
+/// (`paint_order`) and each window's `class`: the windows UI Automation reads
+/// for it too (`ax_windows`). File Explorer with a folder open shares only its
+/// folder windows: the desktop and the taskbars it also owns refuse a capture
+/// item, and the desktop, its largest window, failed the whole frame (public
+/// #3285); read, they would show the desktop's icons and file names, not the
+/// folder the user chose. The taskbar is always on top, so keys went through
+/// its thread instead of the folder window's.
+pub fn shared_windows(order: Vec<(isize, [f64; 4])>, class: impl Fn(isize) -> String) -> Vec<(isize, [f64; 4])> {
+    let classes: Vec<(isize, String)> = order.iter().map(|(h, _)| (*h, class(*h))).collect();
+    let named: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+    let keep = ax_windows(&named);
+    order.into_iter().filter(|(h, _)| keep.contains(h)).collect()
+}
+
 /// The image path names the Store frame host (any folder, any case).
 pub fn is_frame_host_image(image_path: &str) -> bool {
     image_path
@@ -1491,7 +1507,7 @@ mod tests {
 
 #[cfg(test)]
 mod shell_tests {
-    use super::{ax_windows, is_shell_window};
+    use super::{ax_windows, is_shell_window, shared_windows};
 
     #[test]
     fn desktop_taskbar_and_desktop_window_classes_are_the_shell() {
@@ -1558,6 +1574,28 @@ mod shell_tests {
         let desktop = [(1, "Progman"), (2, "Shell_TrayWnd")];
         assert_eq!(ax_windows(&desktop), vec![1, 2]);
         assert!(ax_windows(&[]).is_empty());
+    }
+
+    #[test]
+    fn private_file_explorer_captures_its_folder_window_not_the_desktop() {
+        // public #3285, Windows 11 23H2: `--private explorer` with one folder
+        // open. The taskbar and the desktop refuse a capture item, and the
+        // desktop is the largest window, so the frame failed at once.
+        let rect = |w: f64, h: f64| [0.0, 0.0, w, h];
+        let order = vec![
+            (1, rect(1536.0, 864.0)), // Progman, bottom
+            (3, rect(753.0, 420.0)),  // CabinetWClass
+            (2, rect(1536.0, 72.0)),  // Shell_TrayWnd, top
+        ];
+        let class = |h: isize| ["", "Progman", "Shell_TrayWnd", "CabinetWClass"][h as usize].to_string();
+        assert_eq!(shared_windows(order.clone(), class), vec![(3, rect(753.0, 420.0))]);
+        // No folder open: unchanged (the desktop is all there is to share).
+        let desktop = vec![order[0], order[2]];
+        assert_eq!(shared_windows(desktop.clone(), class), desktop);
+        // Any other app keeps every window, in paint order.
+        let notepad = vec![(7, rect(800.0, 600.0)), (8, rect(300.0, 200.0))];
+        let classes = |h: isize| if h == 7 { "Notepad" } else { "#32770" }.to_string();
+        assert_eq!(shared_windows(notepad.clone(), classes), notepad);
     }
 }
 

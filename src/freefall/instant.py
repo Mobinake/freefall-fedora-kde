@@ -32,6 +32,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
@@ -53,6 +54,11 @@ _TASKY = re.compile(
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
+# Folder names the client resolves itself (OpenTarget.folders): "applications
+# folder" means /Applications there, not ~/Applications.
+_CLIENT_FOLDERS = frozenset(
+    "home|home folder|desktop|documents|downloads|pictures|music|movies|public|applications".split("|")
+)
 _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
@@ -187,6 +193,26 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+def _home_folder(home: Path, name: str) -> str | None:
+    """The folder in `home` that `name` says, in its own spelling, or None.
+
+    One visible name only (no separator, no ".."), and never a link that
+    leads out of the home folder."""
+    if "/" in name or "\\" in name or ".." in name or name.startswith((".", "~")):
+        return None
+    if name.casefold() in _CLIENT_FOLDERS:
+        return None
+    try:
+        root = home.resolve()
+        # The exact spelling first: a disk may hold both "Projects" and "projects".
+        for entry in sorted(home.iterdir(), key=lambda p: (p.name != name, p.name)):
+            if entry.name.casefold() == name.casefold() and entry.is_dir() and entry.resolve().is_relative_to(root):
+                return entry.name
+    except OSError:
+        return None
+    return None
+
+
 def match(
     text: str,
     *,
@@ -194,6 +220,7 @@ def match(
     now: float | None = None,
     platform: str | None = None,
     app: str | None = None,
+    home: Path | None = None,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
@@ -203,6 +230,8 @@ def match(
     `app` is the app input goes to (the target app, else the frontmost app
     the client reports; None: unknown). Find, back, forward, reload and new
     tab match only when it is a known browser (BROWSER_ONLY).
+    `home` is the user's home folder on a Mac (None: not known): "open my
+    Projects folder" then opens ~/Projects when that folder exists.
     """
     if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
         return None
@@ -278,7 +307,9 @@ def match(
     if verb == "open" and rest:
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
         name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
+        said = name
         name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
+        folder = name != said
         if (
             not name
             or len(name) > MAX_OPEN_CHARS
@@ -289,6 +320,8 @@ def match(
             or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
         ):
             return None
+        if folder and home is not None and (found := _home_folder(home, name)):
+            return Intent("open", text="~/" + found)
         return Intent("open", text=name)
 
     m = _SCROLL.match(low)

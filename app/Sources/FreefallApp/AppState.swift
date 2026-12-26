@@ -1214,7 +1214,7 @@ final class AppState: ObservableObject {
             if n.full != n.short { self?.showProblem(n.full) }
         }
         s.events.clock = { [weak self] c in self?.clock(c) }
-        s.events.log = { NSLog("Freefall: %@", BrainLaunch.scrub($0, url: url)) }
+        s.events.log = { SessionLog.write($0, url: url) }
         // Drive: a line about to go to Freefall itself gives the keyboard back to this app first.
         s.appToGiveBack = { [weak self] in
             guard let self, let back = self.appBeforeBox,
@@ -1278,7 +1278,7 @@ final class AppState: ObservableObject {
     /// The command box opened but macOS did not give Freefall the keyboard
     /// (another app kept it), so typing would go to that app: say so.
     func keyboardMissed() {
-        NSLog("Freefall: command box open without the keyboard (another app kept it)")
+        SessionLog.write("command box open without the keyboard (another app kept it)")
         notify(CompanionNotice(short: "Typing is not reaching Freefall",
                                full: "The app in front kept the keyboard. Click the Freefall box, then type."),
                state: .error)
@@ -1916,15 +1916,22 @@ enum HistoryStore {
 }
 
 extension TaskRecord {
-    /// What history.json keeps of this record: its steps' typed text as
-    /// lengths, the values those steps typed scrubbed from its notes (a done
-    /// summary may quote one), and a request that was itself typing (the
-    /// instant `type hello world`) as `type [typed 11 chars]`. Any other
-    /// title stays as asked: Replay runs it again.
+    /// What history.json and Copy log keep of this record: its steps' typed
+    /// text as lengths, the values those steps typed scrubbed from its notes
+    /// and from its other steps (a `done` or `say` line may quote one), and
+    /// a request that was itself typing (the instant `type hello world`) as
+    /// `type [typed 11 chars]`. Any other title stays as asked: Replay runs
+    /// it again.
     var persisted: TaskRecord {
         let typed = steps.compactMap(\.typedText)
         var r = self
-        r.steps = steps.map(\.persisted)
+        r.steps = steps.map { s in
+            guard s.typedText == nil else { return s.persisted }
+            var kept = s
+            kept.line = Self.scrub(s.line, values: typed)
+            kept.text = Self.scrub(s.text, values: typed)
+            return kept
+        }
         r.notes = notes.map { Self.scrub($0, values: typed) }
         if let value = Self.typedRequest(title), typed.contains(value) {
             r.title = "\(title.split(separator: " ", maxSplits: 1)[0]) \(Self.length(value))"

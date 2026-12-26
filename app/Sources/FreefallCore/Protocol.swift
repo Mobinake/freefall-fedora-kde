@@ -13,6 +13,8 @@ public enum EventType {
     public static let taskDismiss = "task.dismiss"
     public static let taskFinish = "task.finish"
     public static let confirmReply = "confirm.reply"
+    /// The answer to `drive.request` (docs/PROTOCOL.md).
+    public static let driveReply = "drive.reply"
     public static let clientState = "client.state"
     public static let mediaFrameMeta = "media.frame.meta"
     public static let liveStart = "live.start"
@@ -37,6 +39,12 @@ public enum EventType {
     public static let safetyStarted = "computer.safety.started"
     public static let safetyFinished = "computer.safety.finished"
     public static let confirmRequest = "confirm.request"
+    /// Background: may this one task run in Drive? A timeout is a no.
+    public static let driveRequest = "drive.request"
+    /// The brain heard a spoken or typed answer: close the card.
+    public static let driveAnswered = "drive.answered"
+    /// A task's Drive grant started (active true) or ended (active false).
+    public static let driveTask = "drive.task"
     public static let inkDraw = "ink.draw"
     public static let say = "say"
     /// The words of a say line still streaming (to clients that send `say.stream`); the `say` that follows replaces them.
@@ -439,6 +447,15 @@ public struct ConfirmReply: Codable, Equatable, Sendable {
     }
 }
 
+public struct DriveReply: Codable, Equatable, Sendable {
+    public var request_id: String
+    public var approved: Bool
+    public init(requestID: String, approved: Bool) {
+        self.request_id = requestID
+        self.approved = approved
+    }
+}
+
 public struct ClientState: Codable, Equatable, Sendable {
     public struct Point: Codable, Equatable, Sendable {
         public var x: Double
@@ -454,11 +471,19 @@ public struct ClientState: Codable, Equatable, Sendable {
         public var context: String?
         /// cmd_id of the last command the client had run when it read this focus.
         public var after_cmd: String?
+        /// The bundle id of the app this focus was read in (capability
+        /// `focus.bundle`): a read from the app in front before a switch never
+        /// counts for the app in front now.
+        public var bundle: String?
     }
     public var held: [String]
     public var frontmost_app: String?
     /// The bundle id of the app `frontmost_app` names, under the same rule.
     public var frontmost_bundle: String? = nil
+    /// The bundle id of the app a key line would go to now (capability
+    /// `focus.bundle`): in Background mode the app last acted on, which may
+    /// be behind. The brain counts `ax_focus` only when its `bundle` is this.
+    public var keys_bundle: String? = nil
     public var pointer: Point
     public var ax_focus: Focus?
     /// While the app holds every frame (a password field it cannot hide,
@@ -466,12 +491,14 @@ public struct ClientState: Codable, Equatable, Sendable {
     public var frames_held: String? = nil
     public var frames_held_since: Double? = nil
     public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
-                focusContext: String? = nil, focusAfterCmd: String? = nil) {
+                focusContext: String? = nil, focusAfterCmd: String? = nil, focusBundle: String? = nil) {
         self.held = held
         self.frontmost_app = frontmostApp
         self.pointer = Point(x: pointerX, y: pointerY)
         let context = focusContext.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
-        self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd) }
+        self.ax_focus = axFocus.map {
+            Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd, bundle: focusBundle)
+        }
     }
 }
 
@@ -524,6 +551,10 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     /// The brain's half of the owner proof (BrainLaunch.ownerProof), only
     /// to the app that started it. Absent from any other brain.
     public var owner_proof: String? = nil
+    /// The brain may send drive.request (the client sent capability drive.ask).
+    public var drive_ask: Bool? = nil
+    /// The brain follows observed.retargeted (capability target.switch).
+    public var target_switch: Bool? = nil
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {
@@ -586,8 +617,13 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// The user said yes to this line. The client types into a password
     /// field only with it (`secure_field` otherwise).
     public var confirmed: Bool?
+    /// The task whose Drive grant this line runs under (mode drive in Background).
+    public var task_id: String? = nil
+    /// Background `open` of an app or folder only: bring it forward. The
+    /// brain sets it on the one line of an open-only task (docs/PROTOCOL.md).
+    public var activate: Bool?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
-                axOnly: Bool? = nil, confirmed: Bool? = nil) {
+                axOnly: Bool? = nil, confirmed: Bool? = nil, activate: Bool? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
@@ -595,6 +631,7 @@ public struct WireCommand: Codable, Equatable, Sendable {
         self.element = element
         self.ax_only = axOnly
         self.confirmed = confirmed
+        self.activate = activate
     }
 }
 
@@ -633,6 +670,47 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
         self.cmd_id = cmdID
         self.summary = summary
         self.countdown_s = countdown
+    }
+}
+
+/// Background asks once per task whether the task may run in Drive. A
+/// permission, not a confirmation: risky lines still get confirm.request.
+public struct DriveRequest: Codable, Equatable, Sendable {
+    public var request_id: String
+    public var task_id: String
+    /// keys or pointer today, more may come; show `summary`, not this.
+    public var reason: String
+    public var summary: String
+    public var countdown_s: Double
+    public init(requestID: String, taskID: String, reason: String, summary: String, countdown: Double) {
+        self.request_id = requestID
+        self.task_id = taskID
+        self.reason = reason
+        self.summary = summary
+        self.countdown_s = countdown
+    }
+}
+
+public struct DriveAnswered: Codable, Equatable, Sendable {
+    public var request_id: String
+    public var approved: Bool
+    /// voice | text
+    public var by: String
+    public init(requestID: String, approved: Bool, by: String) {
+        self.request_id = requestID
+        self.approved = approved
+        self.by = by
+    }
+}
+
+public struct DriveTask: Codable, Equatable, Sendable {
+    public var task_id: String
+    public var request_id: String
+    public var active: Bool
+    public init(taskID: String, requestID: String, active: Bool) {
+        self.task_id = taskID
+        self.request_id = requestID
+        self.active = active
     }
 }
 
@@ -785,7 +863,8 @@ public enum Freefall {
     /// claims voice.out, never asks Live for its voice, and makes no speaker
     /// (no SystemSpeech, OpenAISpeech or VoicePlayer).
     public static let voiceOutput = false
-    public static let capabilities = ["ax.query", "ax.elements", "live", "open"] + (voiceOutput ? ["voice.out"] : [])
+    /// `focus.bundle`: every `ax_focus` names the app it was read in.
+    public static let capabilities = ["ax.query", "ax.elements", "live", "open", "focus.bundle"] + (voiceOutput ? ["voice.out"] : [])
     /// Instant commands that need no model or key (src/freefall/instant.py).
     public static let instantExamples = ["scroll down", "next tab", "zoom in", "open Safari", "again"]
 }

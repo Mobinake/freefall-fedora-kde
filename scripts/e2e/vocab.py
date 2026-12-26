@@ -883,3 +883,8 @@ def sim_step(world, node: dict) -> None:
 
 def day(today: date, offset: int) -> str:
     return (today + timedelta(days=int(offset))).isoformat()
+
+
+# The real-tasks set's words and apps (tests/e2e_macos/real): registered here
+# so every importer of vocab knows them.
+from . import real_words  # noqa: E402,F401

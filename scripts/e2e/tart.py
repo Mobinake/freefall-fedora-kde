@@ -48,6 +48,25 @@ class Completed:
     stderr: str = ""
 
 
+def passed_or_unreadable(node: dict, res: Completed, reads: list | None = None) -> bool:
+    """A check leaf's result: exit 0 passes. A page word (real_words.READS_PAGE)
+    that exits real_words.UNREADABLE could not read the page: that raises a
+    "harness: ..." error, so the case is a harness problem, not a fail. A page
+    word that fails says what it read (its `read:` line), kept in `reads`."""
+    from . import real_words
+
+    name, _ = vocab.split(node, "check")
+    page = name in getattr(real_words, "READS_PAGE", ())
+    if res.returncode == getattr(real_words, "UNREADABLE", None) and page:
+        why = (res.stderr or "").strip().splitlines()
+        last = why[-1][:400] if why else ""
+        raise RuntimeError(last if last.startswith("harness:") else f"harness: {name} could not read the page")
+    if res.returncode != 0 and page and reads is not None:
+        seen = [ln[:700] for ln in (res.stderr or "").splitlines() if ln.startswith("read: ")]
+        reads.append({"check": node, "read": seen[-1] if seen else "read: nothing (no read line)"})
+    return res.returncode == 0
+
+
 def run_process(argv: list[str], timeout: float) -> Completed:
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
@@ -85,6 +104,7 @@ class TartVM:
     commands: list[list[str]] = field(default_factory=list)
     timed_out: bool = False  # the last run_agent: the app did not finish every request in time
     via_app: bool = False  # every request typed into the app, not only a case's followups
+    page_reads: list = field(default_factory=list)  # what failed page words read (passed_or_unreadable)
 
     def _do(self, argv: list[str], timeout: float = 120.0, check: bool = True) -> Completed:
         self.commands.append(argv)
@@ -202,4 +222,4 @@ class TartVM:
         command = vocab.guest_check(node)
         if command is None:
             raise ValueError(f"{node} reads the agent's record, not the VM")
-        return self.exec(command, timeout=60, check=False).returncode == 0
+        return passed_or_unreadable(node, self.exec(command, timeout=60, check=False), self.page_reads)

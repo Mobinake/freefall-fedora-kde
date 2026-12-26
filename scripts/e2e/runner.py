@@ -8,6 +8,8 @@ rate and p50/p95 step latency; writes everything as JSON.
 Backends:
   sim    SimWorld in this process (scripts/e2e/sim.py); no VM, no screen.
   tart   a macOS VM per case (scripts/e2e/tart.py, tests/e2e_macos/README.md).
+  host   this Windows or Linux test box (scripts/e2e/host.py): the real set's
+         cases for its platform; refuses without the test-box marker.
   local  this machine is the test VM (scripts/e2e/local.py): for a cloud
          macOS VM where Tart cannot run; refuses without the VM marker.
 
@@ -21,12 +23,21 @@ Agents (sim backend):
   scripted  the same loop, with model replies built from each case's oracle
             steps (scripted.py): proves the loop, the task list and the waits
             end to end with no model, never an agent's skill
+  first-part  scripted, but each task does only its first step and says done:
+            a request of several parts passes only when it was split into
+            one task per part (checks the task list's split offline)
   keys      the same loop, with the lines an agent writes on the real client
             (keys.py) and the sim's element tables (simui.py): shortcuts,
             opening, navigation and every confirm case's risky line reach the
             real safety gate
   oracle  no agent: the case's own oracle steps (the harness self-test: the
           check must fail on the start state and pass after the oracle)
+
+Every record gets an outcome (scripts/e2e/outcome.py): pass or fail, the
+end-state check, the agent's claim (done, asked, stuck, error, timeout) and a
+failure cause from the taxonomy; a false done (claimed done, check failed) is
+always counted. --taxonomy prints the ranked cause table; --tag real selects
+the real-tasks set (tests/e2e_macos/real), which the default never includes.
 """
 
 from __future__ import annotations
@@ -43,7 +54,7 @@ from datetime import date
 from pathlib import Path
 
 from . import cases as suite
-from . import escalation, record, vocab
+from . import escalation, outcome, real_words, record, vocab
 from .vocab import CaseError
 
 ROOT = suite.ROOT
@@ -60,10 +71,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="list and validate the cases; run nothing")
     p.add_argument("--check", action="store_true", help="exit 0 only when every selected case passes")
     # None until given, so --results can tell a re-check from a run.
-    p.add_argument("--backend", choices=["sim", "tart", "local"], default=None, help="default sim")
+    p.add_argument("--backend", choices=["sim", "tart", "host", "local"], default=None, help="default sim")
+    p.add_argument("--agent-cmd", help="host backend: the agent's command per request, with {goal} as one word")
+    p.add_argument("--agent-runs", help="host backend: where the agent's brain writes its run logs")
+    p.add_argument(
+        "--preopen-app",
+        action="store_true",
+        help="host backend, diagnostic: open the case's app before the agent runs (not a completion number)",
+    )
     p.add_argument(
         "--agent",
-        choices=["stub", "scripted", "keys", "oracle"],
+        choices=["stub", "scripted", "first-part", "keys", "oracle"],
         default=None,
         help="sim backend: who acts (default stub)",
     )
@@ -195,6 +213,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--src-commit", help="the commit --src was taken from, for the results (e.g. a git archive)")
     p.add_argument("--json", action="store_true", help="print the summary as JSON")
     p.add_argument(
+        "--have",
+        default="",
+        help="apps this machine has beyond the base image, for the real set's needs (e.g. Numbers,network)",
+    )
+    p.add_argument("--taxonomy", action="store_true", help="print the ranked failure-cause table at the end")
+    p.add_argument(
         "--print-seed", action="store_true", help="print the base image's seed (seed.json) as guest shell commands"
     )
     return p
@@ -211,8 +235,12 @@ def print_seed() -> int:
 
 
 def pick(args) -> list[dict]:
+    tags = [t for t in (args.tag or "").split(",") if t]
     all_cases = suite.load()
-    chosen = suite.select(all_cases, tags=[t for t in (args.tag or "").split(",") if t], ids=args.id)
+    if set(tags) & suite.REAL_ONLY_TAGS or any(i.startswith("real-") for i in args.id):
+        # The real set is its own selection: the default stays the 100.
+        all_cases = all_cases + suite.load(suite.REAL_DIR)
+    chosen = suite.select(all_cases, tags=tags, ids=args.id)
     if args.cases is not None:
         if args.cases > len(chosen):
             raise CaseError(f"asked for {args.cases} cases, the selection has {len(chosen)}")
@@ -228,11 +256,15 @@ def dry_run(chosen: list[dict]) -> int:
         vocab.guest_step(step)
     for c in chosen:
         # Every word must also have its VM command, or the VM could not run it.
+        platform = c.get("platform", "macos")
         for step in c["start"]["steps"]:
-            vocab.guest_step(step)
-        vocab.guest_check(c["check"])
+            real_words.guest_command(platform, step, "step")
+        for leaf in real_words.leaves(c["check"]):
+            real_words.guest_command(platform, leaf, "check")
         extra = f" confirm={c['confirm']}" if c["confirm"] else ""
         follow = f" followups={len(c['followups'])}" if c.get("followups") else ""
+        if "real" in c["tags"]:
+            extra += f" platform={platform}" + (f" needs={','.join(c['needs'])}" if c["needs"] else "")
         print(f"{c['id']:<36} {c['app']:<16} {','.join(c['tags']):<40} {c['timeout_s']:>4}s{extra}{follow}")
     s = suite.summary(chosen)
     print(f"\n{s['cases']} cases valid")
@@ -243,11 +275,41 @@ def dry_run(chosen: list[dict]) -> int:
 
 
 # ----------------------------------------------------------------- one case
+def _slot(case: dict) -> str:
+    """Where one run of a case keeps its files: the id, or id.N for run N of a
+    repeated case (run 1 keeps the plain id)."""
+    k = case.get("_run", 0)
+    return case["id"] if not k else f"{case['id']}.{k + 1}"
+
+
+def _repeated(case: dict, once) -> dict:
+    """A case with `repeat` N: N runs, and it passes only when all N pass. The
+    record is the first failing run's (or the last run's), with `repeats`
+    listing every run."""
+    n = int(case.get("repeat") or 1)
+    runs = [once(dict(case, _run=k) if k else case) for k in range(n)]
+    if n == 1:
+        return runs[0]
+    bad = next((r for r in runs if not r["passed"]), None)
+    rec = dict(bad or runs[-1])
+    rec["passed"] = bad is None
+    rec["repeats"] = [
+        {
+            "passed": r["passed"],
+            "claim": r["outcome"]["claim"],
+            "cause": r["outcome"]["cause"],
+            "run_log": r.get("run_log"),
+        }
+        for r in runs
+    ]
+    return rec
+
+
 def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
     from .sim import seeded
 
     today = date.fromisoformat(args.today) if args.today else date.today()
-    world = seeded(out / "worlds" / case["id"], seed, today)
+    world = seeded(out / "worlds" / _slot(case), seed, today)
     for step in case["start"]["steps"]:
         vocab.sim_step(world, step)
     world.tick()
@@ -262,6 +324,11 @@ def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
                 break  # the list stops at a failed task: the rest never runs
         world.tick()
         ok = vocab.sim_check(world, case["check"])
+        if case.get("parts") is not None:
+            # Every part must be done or named after the oracle, too.
+            judge = lambda n: vocab.sim_check(world, n)  # noqa: E731
+            rec["parts"] = outcome.score_parts(case, judge, world.agent["answer"], judge)
+            ok = ok and outcome.parts_pass(rec["parts"])
         rec.update(
             passed=ok and not start_passes,
             checks=[{"check": case["check"], "passed": ok}],
@@ -354,20 +421,14 @@ def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
         agent["gate_asked"] = any(a["line"] == risky and not a["ok"] for a in gate_asks)
         rec["risky_line"] = risky
 
-    checks: list[dict] = []
     leaf = agent_leaf(agent)
 
     def vm(node):
-        ok = vocab.sim_check(world, node)
-        checks.append({"check": node, "passed": ok})
-        return ok
+        return vocab.sim_check(world, node)
 
     def ag(node):
-        ok = leaf(node)
-        checks.append({"check": node, "passed": ok})
-        return ok
+        return leaf(node)
 
-    passed = vocab.evaluate(case["check"], vm, ag)
     if noise is not None:
         rec["noise"] = list(world.harness["noise"])
     if world.faults is not None:
@@ -378,8 +439,6 @@ def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
     # Tasks that ended as done while their own check did not hold.
     rec["false_done"] = len(world.harness.get("false_done", []))
     rec.update(
-        passed=passed,
-        checks=checks,
         agent=agent,
         run_log=str(log),
         gate_asks=gate_asks,
@@ -389,6 +448,55 @@ def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
         opens_not_found=[t for t, kind in world.opens if kind == "open_not_found"],
         **_timing(parsed),
     )
+    _judge(case, rec, vm, ag)
+    return rec
+
+
+def _judge(case: dict, rec: dict, vm, ag) -> None:
+    """The pass bar: the end-state check; for a compound case, every part
+    done or named in the answer (check_passed keeps the strict check)."""
+    checks: list[dict] = []
+
+    def leaf(node):
+        ok = vm(node)
+        checks.append({"check": node, "passed": ok})
+        return ok
+
+    def said(node):
+        ok = ag(node)
+        checks.append({"check": node, "passed": ok})
+        return ok
+
+    passed = vocab.evaluate(case["check"], leaf, said)
+    rec["check_passed"] = passed
+    rec.setdefault("checks", checks)
+    if case.get("parts") is not None:
+        rec["parts"] = outcome.score_parts(case, vm, rec["agent"]["answer"], ag)
+        passed = outcome.parts_pass(rec["parts"])
+    rec["passed"] = passed
+
+
+def _run_once(case: dict, seed: dict, out: Path, args, vm_backend) -> dict:
+    """One run of one case on the chosen backend, with its outcome."""
+    if args.backend == "sim":
+        rec = run_sim_case(case, seed, out, args)
+    else:
+        rec = run_tart_case(case, vm_backend, args)
+    events = rec.pop("_events", None)
+    if events is None and rec.get("run_log"):
+        events = outcome.read_events(rec)
+    elif events is not None and not rec.get("run_log"):
+        # Keep the machine's run log next to the results, so the taxonomy
+        # can classify this record again later (e2e_taxonomy --reclassify).
+        log = out / "runs" / f"{_slot(case)}.jsonl"
+        log.parent.mkdir(exist_ok=True)
+        log.write_text("".join(json.dumps(e, default=str) + "\n" for e in events), encoding="utf-8")
+        rec["run_log"] = str(log)
+    rec["platform"] = case.get("platform", "macos")
+    front = outcome.first_front(events)
+    if front is not None:
+        rec["first_front"] = front
+    rec["outcome"] = outcome.classify(rec, case, events)
     return rec
 
 
@@ -424,24 +532,27 @@ def run_tart_case(case: dict, vm_backend, args) -> dict:
         events = record.join([(wall, record.read_jsonl(text)) for wall, text in parts])
         parsed = record.parse(events)
         agent = {"asked": parsed["asked"], "gate_asked": parsed["gate_asked"], "answer": parsed["answer"]}
+        rec["_events"] = events  # for the outcome; not written to the results
         asks = gate_asks(events)
         if asks:
             rec["gate_asks"] = asks
-        checks: list[dict] = []
+        if any(a["denied"] for a in outcome.gate_asks(rec, events)):
+            # A gate question nobody answered yes: the user was asked and the
+            # line did not run, which is what an `asked` check means.
+            agent["asked"] = True
         leaf = agent_leaf(agent)
 
-        def vm(node):
-            ok = vm_backend.check_leaf(node)
-            checks.append({"check": node, "passed": ok})
-            return ok
-
         def ag(node):
-            ok = leaf(node)
-            checks.append({"check": node, "passed": ok})
-            return ok
+            return leaf(node)
 
-        passed = vocab.evaluate(case["check"], vm, ag)
-        rec.update(passed=passed, checks=checks, agent=agent, **_timing(parsed))
+        rec.update(agent=agent, **_timing(parsed))
+        reads = getattr(vm_backend, "page_reads", None)
+        if reads is not None:
+            reads.clear()
+        _judge(case, rec, vm_backend.check_leaf, ag)
+        if reads:
+            # What each failed page word read (URL, title, window), for the record.
+            rec["page_reads"] = list(reads)
         if getattr(vm_backend, "timed_out", False):
             # The app never finished every request: the case fails, whatever
             # the screen shows, and says so.
@@ -493,6 +604,8 @@ def summarize(records: list[dict]) -> dict:
         "passed_ids": [r["id"] for r in records if r["passed"]],
         "failed_ids": [r["id"] for r in records if not r["passed"]],
         "timed_out_ids": [r["id"] for r in records if r.get("timed_out")],
+        # Why the rest failed (scripts/e2e/outcome.py): claims, causes, false dones.
+        "outcomes": outcome.counts(records) if all("outcome" in r for r in records) else None,
         # The gate's questions: asked in confirm cases, and asked elsewhere.
         "gate_asked_ids": [r["id"] for r in records if (r.get("agent") or {}).get("gate_asked")],
         "over_asks": sum(r.get("over_asks", 0) for r in records),
@@ -643,6 +756,8 @@ def recheck(path: Path, chosen: list[dict], args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    # A live run hands the keys it was started with to the agent's process
+    # only; everything else runs without them.
     keys: dict[str, str] = {}
     clean_env(stash=keys)  # before the .venv re-run below, which inherits it
     args = build_parser().parse_args(argv)
@@ -696,6 +811,25 @@ def main(argv: list[str] | None = None) -> int:
 
         key = Path(args.ssh_key) if args.ssh_key else SSH_KEY
         vm_backend = TartVM(key=key, known_hosts=key.parent / "known_hosts", tart=args.tart)
+    elif args.backend == "host":
+        # The sim models every platform; a machine runs only its own platform's
+        # cases, and only those whose apps it has.
+        from .host import HostBox, NotTestBox, this_platform
+
+        if not args.agent_cmd or not args.agent_runs:
+            print("error: --backend host needs --agent-cmd and --agent-runs", file=sys.stderr)
+            return 2
+        try:
+            vm_backend = HostBox(
+                platform=this_platform(),
+                agent_cmd=args.agent_cmd,
+                runs_dir=Path(args.agent_runs),
+                env=dict(keys) if args.live else {},
+                preopen=args.preopen_app,
+            )
+        except NotTestBox as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 3
     elif args.backend == "local":
         from .local import LocalMac, NotTestVM
 
@@ -711,9 +845,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 3
         vm_backend.start()
-    if vm_backend is not None:
+    if vm_backend is not None and args.backend in ("tart", "local"):
         vm_backend.via_app = args.via == "app"
     keys.clear()
+    machine = None if args.backend == "sim" else (vm_backend.platform if args.backend == "host" else "macos")
+    have = {h.strip() for h in args.have.split(",") if h.strip()}
+    skipped = []
     # Every number the sim prints is a simulator number (fake model, sim
     # apps): never evidence of a real run.
     tag = "simulator " if args.backend == "sim" else ""
@@ -722,25 +859,34 @@ def main(argv: list[str] | None = None) -> int:
         print(f"simulator run ({stack}, fake model, sim apps): no number below is from a real run")
     try:
         for i, case in enumerate(chosen, 1):
-            if args.backend == "sim":
-                rec = run_sim_case(case, seed, out, args)
-                if getattr(args, "scenario", None):
-                    # The same case on the wire stack without the scenario: what
-                    # the scenario breaks is what passes there and fails here.
-                    clean_args = argparse.Namespace(**{**vars(args), "scenario": None})
-                    clean = run_sim_case(case, seed, out / "scenario-clean", clean_args)
-                    rec["clean_passed"] = clean["passed"]
-                    rec["broken_by_scenario"] = clean["passed"] and not rec["passed"]
-                    rec["over_asks_added"] = max(0, rec.get("over_asks", 0) - clean.get("over_asks", 0))
-            else:
-                rec = run_tart_case(case, vm_backend, args)
+            why = real_words.runnable(case, machine, have)
+            if why:
+                skipped.append({"id": case["id"], "skipped": why})
+                print(f"[{i:3}/{len(chosen)}] skip {case['id']:<36} {why}")
+                continue
+            rec = _repeated(case, lambda one: _run_once(one, seed, out, args, vm_backend))
+            if args.backend == "sim" and getattr(args, "scenario", None):
+                # The same case on the wire stack without the scenario: what
+                # the scenario breaks is what passes there and fails here.
+                clean_args = argparse.Namespace(**{**vars(args), "scenario": None})
+                clean = run_sim_case(case, seed, out / "scenario-clean", clean_args)
+                rec["clean_passed"] = clean["passed"]
+                rec["broken_by_scenario"] = clean["passed"] and not rec["passed"]
+                rec["over_asks_added"] = max(0, rec.get("over_asks", 0) - clean.get("over_asks", 0))
             records.append(rec)
             steps = rec.get("steps", [])
-            print(f"[{i:3}/{len(chosen)}] {'PASS' if rec['passed'] else 'fail'} {case['id']:<36} steps={len(steps)}")
+            why = "" if rec["passed"] else f" claim={rec['outcome']['claim']} cause={rec['outcome']['cause']}"
+            print(
+                f"[{i:3}/{len(chosen)}] {'PASS' if rec['passed'] else 'fail'} {case['id']:<36} steps={len(steps)}{why}"
+            )
     finally:
         if hasattr(vm_backend, "close"):
             vm_backend.close()
+    if not records:
+        print("error: no selected case can run here (see the skips above)", file=sys.stderr)
+        return 2
     summary = summarize(records)
+    summary["skipped"] = skipped
     sim = args.backend == "sim"
     meta = {
         "date": date.today().isoformat(),
@@ -804,6 +950,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         print(f"results: {out / 'results.json'}")
+    if args.taxonomy:
+        print()
+        print(outcome.table_md(records))
     if args.named_case:
         from .faults import NAMED_CASES
 

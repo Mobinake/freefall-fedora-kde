@@ -80,7 +80,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public var onStop: ((Error) -> Void)?
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
-    public var onLog: ((String) -> Void)?
+    public var onLog: ((LogLine) -> Void)?
     var stream: SCStream?
     let queue = DispatchQueue(label: "freefall.capture")
     var gate = FrameGate()
@@ -190,7 +190,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             if options.cropToTarget {
                 targetPID = id.pid
                 if let r = Self.appRegion(pid: id.pid, in: fullDisplay) { display = r }
-                onLog?("capture region \(Self.describe(display)); windows: \(Self.regionWindows(pid: id.pid))")
+                onLog?("capture region \(public: Self.describe(display)); windows: \(public: Self.regionWindows(pid: id.pid))")
             }
         case .display:
             // Whole display: only in screen mode, never in Private mode.
@@ -343,7 +343,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             movingTo = nil  // back on (or partly on) the capture display, or hidden: no move
             return false
         }
-        if movingTo != dest { onLog?("capture display \(fullDisplay.id) -> \(dest): the shared app moved") }
+        if movingTo != dest { onLog?("capture display \(public: fullDisplay.id) -> \(public: dest): the shared app moved") }
         movingTo = dest
         regionPending = true
         filterGeneration &+= 1
@@ -367,7 +367,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.gate.reset()
                 self.movingTo = nil
                 self.moveFailReported = nil
-                self.onLog?("capture region \(Self.describe(move.area)) on display \(move.full.id)")
+                self.onLog?("capture region \(public: Self.describe(move.area)) on display \(public: move.full.id)")
             }
         }
         return true
@@ -386,14 +386,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let wins = Self.regionWindows(pid: pid)
             if wins != lastWindowsLogged {
                 lastWindowsLogged = wins
-                onLog("capture windows: \(wins)")
+                onLog("capture windows: \(public: wins)")
             }
         }
         // No window to crop to (closed, minimised, screen locked): keep the
         // current crop instead of widening to the whole display. The mask
         // drops frames that show no window anyway.
         guard let next = Self.appRegion(pid: pid, in: fullDisplay), next != display else { return }
-        onLog?("capture region \(Self.describe(display)) -> \(Self.describe(next))")
+        onLog?("capture region \(public: Self.describe(display)) -> \(public: Self.describe(next))")
         // Until the new configuration is live, frames are dropped; afterwards
         // only frames captured after the switch (and of the new size) are
         // used, so no frame is masked or mapped with the other geometry.
@@ -574,7 +574,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             if lastHold != why {
                 lastHold = why
-                onLog?(why.rawValue)
+                onLog?("\(public: why.rawValue)")
                 if why == .noAccess { onError?(Self.needsAccessibility) }
             }
             return nil

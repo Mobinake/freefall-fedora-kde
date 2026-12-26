@@ -248,7 +248,7 @@ public final class BuddyModel: ObservableObject {
     /// by Freefall, or the executor is acting), or nil.
     var injectedReason: () -> String? = { BuddyModel.liveInjectedReason() }
     /// Local log lines (approvals and ignored approvals, with their source).
-    public var onLog: ((String) -> Void)?
+    public var onLog: ((LogLine) -> Void)?
 
     static func liveInjectedReason() -> String? {
         if let e = (NSApp as NSApplication?)?.currentEvent, InjectedInput.isOurs(e.cgEvent) {
@@ -288,10 +288,10 @@ public final class BuddyModel: ObservableObject {
             if let why = Self.approvalRefusal(sinceShown: t - c.start, injected: injectedReason(), source: source,
                                               rested: c.restStart.map { t - $0 })
             {
-                onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
+                onLog?("confirmation \(id: c.id): approval by \(public: source.rawValue) ignored: \(public: why)")
                 return
             }
-            onLog?("confirmation \(c.id) approved (\(source.rawValue))")
+            onLog?("confirmation \(id: c.id) approved (\(public: source.rawValue))")
         }
         confirm = nil
         if !approved { cancelPreview() }  // declined or timed out: the previewed line will not run

@@ -24,6 +24,7 @@ from freefall.providers.fake import FakeProvider
 from freefall.server.session import HEADER
 from freefall.types import Frame
 from test_server import client, send, until
+from waits import at_once
 
 TIMEOUT = 1.5
 
@@ -228,18 +229,15 @@ def test_ring_metadata_without_captured_or_no_metadata_keeps_the_ack_rule():
         loop = asyncio.get_running_loop()
         ring = FrameRing(4)
         ring.push(Frame(b"", 1, 1, 10.5, changed=True, meta={"meta_received": True}))
-        t0 = loop.time()
-        assert await ring.wait_change_after(10.0, 1.0, client_t=1.5) is not None
-        assert loop.time() - t0 < META_GRACE_S  # older client: its meta is here, no wait
+        # No wait at all (not a bound of a few 15.6 ms Windows clock ticks).
+        assert at_once(ring.wait_change_after(10.0, 1.0, client_t=1.5)) is not None  # older client: its meta is here
 
         ring = FrameRing(4)
         ring.push(Frame(b"", 1, 1, 10.5, changed=True))  # a client that sends no metadata
         t0 = loop.time()
         assert await ring.wait_change_after(10.0, 1.0, client_t=1.5) is not None
         assert META_GRACE_S <= loop.time() - t0 < 0.5  # the grace, not the timeout
-        t0 = loop.time()
-        assert await ring.wait_change_after(10.0, 1.0) is not None  # no `at`: no wait
-        assert loop.time() - t0 < META_GRACE_S
+        assert at_once(ring.wait_change_after(10.0, 1.0)) is not None  # no `at`: no wait
 
     asyncio.run(go())
 

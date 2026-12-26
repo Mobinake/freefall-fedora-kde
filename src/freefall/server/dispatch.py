@@ -16,7 +16,8 @@ from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult
 from ..brain import loop as loop_mod
-from ..brain.loop import NO_ACKNOWLEDGEMENT, STOPPED_BEFORE_SEND, Brain
+from ..brain.loop import NO_ACKNOWLEDGEMENT, QUESTION_TASK, STOPPED_BEFORE_SEND, TASK_COMMIT_ASK, Brain, global_shortcut
+from ..brain.prompt import BACKGROUND_HINT
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
@@ -29,6 +30,7 @@ from ..commands import (
     parse_line,
     quote,
 )
+from ..config import split_spec
 from ..open_links import SCHEME, planner_link
 from ..elements import _clean_text
 from ..platforms import resolve_platform
@@ -208,6 +210,10 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if verdict.reason.startswith(TASK_COMMIT_ASK):
+            # The task-level confirmation (Brain._blind_commit_verdict): the
+            # user answers about the send or submit itself, not this click.
+            what = verdict.reason
         # Credentials, a signature, a payment or a second send: say which, it
         # asks even with confirmations off.
         if verdict.force and verdict.reason != target:
@@ -293,6 +299,31 @@ def scripted(spec: str | None) -> bool:
     return (spec or "").partition(":")[0].strip().lower() in SCRIPTED_VENDORS
 
 
+def demo_planner(spec) -> bool:
+    """The scripted Demo model (`fake:demo`, the first run's dry run)."""
+    vendor, model = split_spec(str(spec or ""))
+    return vendor == "fake" and model.lower() == "demo"
+
+
+def must_say(text: str) -> bool:
+    """A say line the user sees even in a turn that acts: it puts a question
+    to them (a choice, a yes). Any language: the question mark is the sign."""
+    return any(q in text for q in ("?", "¿", "？"))
+
+
+def question_task(task: str) -> bool:
+    """The user asked something rather than gave a task: English question
+    words (the brain's QUESTION_TASK), or a request in any language that
+    ends in a question mark. Its answer is shown as it comes."""
+    t = (task or "").strip()
+    return bool(QUESTION_TASK.search(t)) or t.endswith(("?", "？"))
+
+
+# How a quiet run's held say lines end (SessionBrain._show_needed): an ask
+# shows its lines; a blocker its last one; a done only when no action ran.
+QUIET_BLOCKED = frozenset({"stuck", "max_turns", "timeout", "error"})
+
+
 class WireSink(Executor):
     def __init__(self, session, scripted=False, *, provider=None):
         super().__init__(DryRunBackend(), session.clock)
@@ -307,6 +338,9 @@ class WireSink(Executor):
         # last await before a line is posted.
         self.stopping = lambda: False
         self.releasing = lambda: False
+        # (task_id, request_id) while a Drive ask's yes holds for the running
+        # task (SessionBrain.ask_drive): its lines go out as Drive lines.
+        self.drive_task = None
         # Drive: True when a key line would go to an app other than the one
         # its task types into (SessionBrain.keys_elsewhere); an open's result.
         self.keys_elsewhere = None
@@ -315,9 +349,18 @@ class WireSink(Executor):
         # complete `say` has not been sent yet (SayStream).
         self.say_open = False
         self._sending: set[asyncio.Task] = set()
+        # Write only when it must: while a planned task runs
+        # quiet (SessionBrain.run), its say lines wait here instead of
+        # reaching the overlay, and the brain shows the ones the user needs
+        # when the run ends (an ask, an answer, a blocker). The planner and
+        # its prompt are unchanged; only what the user sees is.
+        self.quiet = False
+        self.held_says: list[str] = []
 
     async def partial(self, text: str) -> None:
         """SayStream: the words of a say line the model is still writing."""
+        if self.quiet:
+            return  # held lines show whole or not at all
         self.say_open = True
         with suppress(Exception):  # never fails the turn: the line still comes whole
             await self.s.emit("say.partial", text=text)
@@ -335,16 +378,24 @@ class WireSink(Executor):
         with suppress(Exception):  # a closed connection has no card left to clear
             await self.s.emit("say.partial", text="", withdrawn=True)
 
+    def item_mode(self) -> str:
+        """The mode a line goes out in: Drive while a Drive ask's yes holds
+        for the running task, else the session's."""
+        return "drive" if self.drive_task is not None else self.s.mode
+
     async def execute(self, cmd, frame):
         s = self.s
-        if self.scripted and not s.scripted_ok(s.mode, self.provider):
+        if self.scripted and not s.scripted_ok(self.item_mode(), self.provider):
             return ExecResult(cmd, error="dry_run_only")
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
         if cmd.verb == "say":
             self.say_open = False  # the complete line replaces the streamed words
-            await s.emit("say", text=cmd.args["text"])
+            if self.quiet and not must_say(cmd.args["text"]):
+                self.held_says.append(cmd.args["text"])
+            else:
+                await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
             await s.publish_tasks()
         if s.local:
@@ -360,7 +411,15 @@ class WireSink(Executor):
             if frame.meta.get("meta_received") != latest.meta.get("meta_received"):
                 if not await s.wait_for_frame_meta(frame, latest) or s.ring.newest() is not latest:
                     return ExecResult(cmd, error="stale_target")
-        s.validate_mode(s.mode)
+        mode = self.item_mode()
+        try:
+            s.validate_mode(mode)  # Drive asks for the app's consent (drive_consent) here too
+        except ValueError:
+            if self.drive_task is None:
+                raise
+            # Drive was turned off (or went away) during a task on a Drive
+            # ask's yes: nothing is sent, and the task ends (mode_unavailable).
+            return ExecResult(cmd, error="mode_unavailable: Drive is no longer allowed")
         latest = s.ring.newest()
         if stale(cmd, frame, latest, s.clock.now()):
             return ExecResult(cmd, error="stale_target")
@@ -396,10 +455,16 @@ class WireSink(Executor):
             line=cmd.raw,  # a bare domain is its link already (as_sent)
             seq=send_frame.seq,
             frame_seq=send_frame.seq,
-            mode=s.mode,
+            mode=mode,
         )
+        if self.drive_task is not None:
+            item["task_id"] = self.drive_task[0]  # the app runs a Drive line only for the task it allowed
         if point := target(cmd, frame):
             item["target"] = point
+        if cmd.verb == "open" and s.mode == "background" and getattr(s, "activate_open", False):
+            # The final step of a task that is only opening an app
+            # (Session.run_instant): bring it forward once (docs/PROTOCOL.md).
+            item["activate"] = True
         if cmd.verb == "copy":
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.
@@ -465,10 +530,28 @@ class WireSink(Executor):
         observed = reply.get("observed")
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
-        if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
+        if cmd.verb == "open":
+            s.opened_kind = result.opened_kind  # the instant open's front check reads it
+        switches = (  # only an open can move the target, and only on the client's say-so
+            cmd.verb == "open"
+            and s.mode == "background"
+            and "target.switch" in getattr(s, "capabilities", ())
+            and not s.private_capture
+        )
+        # A Background open the client brought forward (`activate`) names the
+        # app too, so the front check matches a translated or bundle-id name.
+        brought = s.mode == "background" and getattr(s, "activate_open", False)
+        if cmd.verb == "open" and (mode == "drive" or switches or brought) and isinstance(observed, dict):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
+        if switches and result.opened_app and isinstance(observed, dict) and observed.get("retargeted") is True:
+            # Background with a shared app on screen capture: the app opened
+            # another app and moved its target there, instead of refusing it
+            # as off_target_app. Never in Private mode (one shared app only).
+            before, s.target_app = s.target_app, result.opened_app
+            if s.telemetry and before != s.target_app:
+                s.telemetry.event("retargeted", task_id=str(s.current), from_app=before, to_app=s.target_app)
         if cmd.verb == "open":
             self.opened(result)
         return result
@@ -516,12 +599,40 @@ WINDOWS_REFUSALS = {
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
+# After the app in front changes (the user switched, or an app came forward on
+# its own, with no line of the brain's to mark focus as moved), the report
+# that first names the new app still carries the focus read before the
+# switch: the Mac client sends the read its state timer started on the tick
+# before (0.5 s). A report counts only once its client.state arrived this
+# long after the change, so that tick's read is never taken for the new
+# app's: a Finder list read while Mail came forward let a Return there run
+# on the score alone.
+FRONT_STALE_S = 0.4
 # The Mac client's settled focus report comes FOCUS_REPORT_LAG_S + 0.3 s after
 # a command ends (ClientSession's settled report delay); with time to read
 # focus and reach the brain, a line that needs focus waits until this long
 # after the line that moved it, and at most FOCUS_WAIT_S (SessionBrain.await_focus).
 FOCUS_SETTLED_S = FOCUS_REPORT_LAG_S + 0.6
 FOCUS_WAIT_S = 0.6
+
+
+def _report_element(f: dict) -> dict | None:
+    """An ax_focus report as the gate's element: {role, title?, dialog?}."""
+    role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
+    if not role:
+        return None
+    el = {"role": role[:64]}
+    if title:
+        el["title"] = title
+    if context:
+        el["dialog"] = context
+    return el
+
+
+def _same_app(read_in, front) -> bool:
+    """Two bundle ids name the same app (case-blind, as macOS treats them)."""
+    ok = all(isinstance(b, str) and 0 < len(b) <= 255 for b in (read_in, front))
+    return ok and read_in.casefold() == front.casefold()
 
 
 def _cmd_serial(cmd_id) -> int:
@@ -556,6 +667,62 @@ def as_sent(cmd, front=None):
 # gets one recovery turn, for the app's right name only: never a web search, a
 # link or a download instead (SessionBrain.refuses_link_after_not_found).
 DRIVE_RECOVERABLE = frozenset({"open_not_found"})
+
+# Background, a step only Drive can do (drive.request, capability drive.ask):
+# what the client refused, as the reason the ask gives. A system shortcut
+# (app search, the app switcher) is refused by the brain itself: "keys".
+DRIVE_NEEDS = {
+    "background_web_click": "pointer",  # a web page that only the real pointer can click
+    "background_drag": "pointer",
+    "background_focus": "keys",
+}
+DRIVE_ASK_TIMEOUT_S = 60  # no answer in time is a no, as with confirmations
+DRIVE_ASKS = {
+    "keys": "This task needs control of your keyboard. Allow Drive for this task?",
+    "pointer": "This task needs control of your mouse. Allow Drive for this task?",
+}
+DRIVE_YES = frozenset(
+    {"yes", "yeah", "yep", "sure", "ok", "okay", "allow", "allow it", "yes please", "do it", "oui", "vas-y", "d'accord"}
+)
+DRIVE_NO = frozenset({"no", "nope", "no thanks", "don't", "do not", "deny", "not now", "non"})
+
+
+def drive_answer(text) -> bool | None:
+    """A yes or a no to the open Drive ask, typed or spoken; None when the
+    words are anything else (they are a new request, not an answer)."""
+    if not isinstance(text, str) or len(text) > 40:
+        return None
+    words = " ".join(text.casefold().replace("’", "'").strip(" .!?,").split())
+    if words in DRIVE_YES:
+        return True
+    if words in DRIVE_NO:
+        return False
+    return None
+
+
+def drive_step(cmd) -> str:
+    """The step left undone, in plain words, never the typed text."""
+    if cmd.verb in ("press", "hold"):
+        keys = cmd.args.get("keys") or cmd.args.get("key")
+        if isinstance(keys, (list, tuple)):
+            keys = "+".join(str(k) for k in keys)
+        return f"pressing {keys}" if isinstance(keys, str) and keys else "pressing keys"
+    return {"type": "typing", "drag": "a drag", "open": "opening an app"}.get(cmd.verb, "a click")
+
+
+def drive_refused(cmd, consent: bool) -> str:
+    """Why the task stopped (the stop adds its own "Task stopped:")."""
+    if not consent:
+        return (
+            "This task needs Drive (control of your keyboard and mouse), and Drive is not allowed in "
+            f"Freefall on this computer. Left undone: {drive_step(cmd)} and the rest of the task."
+        )
+    return (
+        "This task needs control of your keyboard and mouse (Drive), which was not allowed. "
+        f"Left undone: {drive_step(cmd)} and the rest of the task."
+    )
+
+
 DRIVE_HINTS = {
     "open_not_found": "no app or folder has that name on this computer. You get one more try: write open with "
     "the app's exact name if you know it (a spelling fix or its full name). Do not search the web, open a link or "
@@ -572,9 +739,33 @@ def error_code(error) -> str:
     ).strip()
 
 
-def not_installed(name: str) -> str:
+def did_you_mean(error) -> str | None:
+    """The client's one guess on a final miss ("open_not_found:
+    did_you_mean=Visual Studio Code", after its app-opening ladder found
+    nothing): one printable line, quotes stripped, at most 80 characters.
+    Untrusted app text; None without a guess."""
+    if error_code(error) != "open_not_found":
+        return None
+    _, sep, guess = error.partition("did_you_mean=")
+    text = (_clean_text(guess) or "").strip("\"'“”‘’ ") if sep else ""
+    return text[:80] or None
+
+
+def guess_hint(guess: str | None) -> str:
+    """The planner's recovery hint for the client's guess ("" without one)."""
+    if not guess:
+        return ""
+    return f' The app looked for a close match: did you mean "{guess}"? If that is the app the user meant, write open "{guess}".'
+
+
+def not_installed(name: str, guess: str | None = None) -> str:
     """The stop reason when a Drive `open` found no app, even after its recovery turn."""
     shown = name.strip()[:80] or "that app"
+    if guess:
+        return (
+            f"I could not find an app called “{shown}”; did you mean “{guess}”? "
+            "Freefall does not search the web or download apps for it."
+        )
     return f"No app named “{shown}” is on this Mac. Freefall does not search the web or download apps for it."
 
 
@@ -651,6 +842,13 @@ def client_to_session(at, frame):
 RUN_ENDED = "run ended with an error or a cancel"
 
 
+def task_mode(brain) -> str:
+    """The mode a brain's lines run in: Drive after its Drive ask's yes, else
+    the session's. (A plain function: helpers also run on stand-in brains.)"""
+    item_mode = getattr(brain.executor, "item_mode", None)
+    return item_mode() if callable(item_mode) else brain.executor.s.mode
+
+
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
@@ -665,6 +863,137 @@ class SessionBrain(Brain):
     # Drive: the planner turn and the name of an `open` that found no app,
     # until a line runs (one recovery turn, refuses_link_after_not_found).
     _not_found: tuple[int, str] | None = None
+    _guess: str | None = None  # the client's did_you_mean for that name, if it sent one
+    # Background: the Drive ask (drive.request) of this task, once at most,
+    # and its yes: (task_id, request_id) while Drive holds for this task. A
+    # new task gets a new brain, so the yes never outlives its task.
+    _drive_asked = False
+    drive_grant: tuple | None = None
+    drive_end_why: str | None = None
+
+    def effective_mode(self) -> str:
+        return task_mode(self)
+
+    def drive_can_ask(self) -> bool:
+        """A Background planner task on an app that takes the Drive ask
+        (capability drive.ask), not yet asked in this task. Never in Guide,
+        dry-run, Private mode (one shared app only), a local session, a
+        stopped task, or for a scripted planner (its lines are blind to the
+        screen)."""
+        s = self.executor.s
+        return (
+            isinstance(self.executor, WireSink)
+            and not self.executor.scripted
+            and not self.killswitch.stopped
+            and not s.local
+            and s.mode == "background"
+            and "drive.ask" in s.capabilities
+            and not getattr(s, "private_capture", False)
+            and s.planning is self
+            and not self._drive_asked
+            and self.drive_grant is None
+            and not self.cfg.guide
+            and not self.cfg.dry_run
+        )
+
+    async def ask_drive(self, reason: str, cmd) -> None:
+        """Ask once whether this task may run in Drive. Not a confirmation
+        of any action: after a yes, every line is gated as before, and a risky
+        one still asks. Yes: the rest of this task runs in Drive (the step is
+        planned again on a fresh screen, never replayed). No, a timeout or no
+        Drive consent: the task stops and says what was left undone."""
+        s = self.executor.s
+        self._drive_asked = True
+        s.drive_serial += 1
+        rid = f"d_{s.drive_serial:04d}"
+        task_id = str(s.current)  # a string on the wire, as the app's task.updated id is read
+        self._log("drive_asked", task_id=task_id, request_id=rid, reason=reason, verb=cmd.verb)
+        loop = asyncio.get_running_loop()
+        # The wait is the user's: the task's time limit (the session's and
+        # this brain's own turn clock) stops while the ask is open and goes on
+        # with what was left after it.
+        deadline = s.task_deadline
+        left = None
+        if deadline is not None and not deadline.expired() and deadline.when() is not None:
+            left = max(0.0, deadline.when() - loop.time())
+            deadline.reschedule(None)
+        asked_at = loop.time()
+        s.drive_open = rid
+        try:
+            answer = await s.request(
+                rid,
+                "drive.request",
+                DRIVE_ASK_TIMEOUT_S,
+                request_id=rid,
+                task_id=task_id,
+                reason=reason,
+                summary=DRIVE_ASKS[reason],
+                countdown_s=DRIVE_ASK_TIMEOUT_S,
+            )
+        finally:
+            s.drive_open = None
+            if left is not None and not deadline.expired():
+                deadline.reschedule(loop.time() + left)
+            self.cfg.max_seconds += loop.time() - asked_at  # this task's brain only
+        by = s.drive_by.pop(rid, None) or ("button" if answer is not None else "timeout")
+        consent = bool(s.consent) and "drive" in s.modes
+        approved = answer is True and consent
+        self._log("drive_answered", task_id=task_id, request_id=rid, approved=approved, by=by)
+        if not approved:
+            self._log("drive_ended", task_id=task_id, request_id=rid, why="refused")
+            self.killswitch.trigger(drive_refused(cmd, consent))
+            return
+        self._hold_drive((task_id, rid))
+        await s.emit("drive.task", task_id=task_id, request_id=rid, active=True)
+        self.feedback.append(
+            "The user allowed Drive for this task: your lines now move the real pointer and keyboard, in the "
+            "app in front. The screen may have changed while they answered: look at it again and do that step."
+        )
+
+    def _hold_drive(self, grant: tuple) -> None:
+        self.drive_grant = grant
+        self.executor.drive_task = grant
+        self.cfg.background = False  # system shortcuts are Drive lines now; the gate still checks each
+        for hints in (self.hints, self.private_hints):
+            while BACKGROUND_HINT in hints:
+                hints.remove(BACKGROUND_HINT)
+
+    def carry_drive(self, replayed) -> None:
+        """A routine handing off to the planner (Session.plan, only there):
+        it is the same task, so its Drive ask, and a yes to it, carry over.
+        The task is never asked twice, and Drive ends with the task."""
+        self._drive_asked = replayed._drive_asked
+        if replayed.drive_grant is not None:
+            grant, replayed.drive_grant = replayed.drive_grant, None
+            replayed.executor.drive_task = None
+            self._hold_drive(grant)
+
+    async def asks_drive_first(self, cmd, timing, frame, assessment) -> bool:
+        """Background refuses a system shortcut itself (Brain.refuses). With
+        the Drive ask, that refusal becomes the ask: the line is not run, keys
+        held for it are let go first (as after any refused shortcut), and
+        after a yes the planner writes it again on a fresh screen."""
+        if not (
+            self.cfg.background
+            and not self._releasing
+            and not self._refused_turn
+            and not self.interrupted.is_set()  # a line the brain is dropping: its plan is stale
+            and self.drive_can_ask()
+            and global_shortcut(cmd, self.cfg.platform, held=self.gate.held_keys())
+        ):
+            return False
+        self._not_run(cmd)
+        if assessment is not None:
+            assessment.cancel()
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        timing.extra["drive_asked"] = True
+        self._finish_timing(timing)
+        self._refused_turn = True
+        await self._release_held_keys(timing, frame)  # a split hold cmd + press space: cmd goes up in Background
+        self.interrupt("drive asked")
+        await self.ask_drive("keys", cmd)
+        return True
 
     def _posted_nothing(self, cmd, error):
         return posted_nothing(error, cmd, self.executor.s)
@@ -683,7 +1012,7 @@ class SessionBrain(Brain):
         FOCUS_REPORT_LAG_S after the last line that moved focus, and its
         `after_cmd` is not older than that line). None when unknown."""
         s = self.executor.s
-        if s.mode == "background":
+        if task_mode(self) == "background":
             return getattr(s, "target_app", None)
         if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
             return None
@@ -786,7 +1115,7 @@ class SessionBrain(Brain):
         target, keys follow the app in front or the app last pointed at, and a
         click on a covered part of a window moves them."""
         s = self.executor.s
-        return bool(s.target_app) and (s.mode == "background" or bool(s.private_capture))
+        return bool(s.target_app) and (task_mode(self) == "background" or bool(s.private_capture))
 
     async def front_bundle(self):
         return self._reported_app(self.executor.s.serial)
@@ -839,9 +1168,12 @@ class SessionBrain(Brain):
         stale however recently it arrived (a slow read reports old focus).
         A report without `after_cmd` counts only before any line moved focus.
         Also, a report counts only once it arrived FOCUS_REPORT_LAG_S after
-        that line ran."""
+        that line ran, and FRONT_STALE_S after the app in front changed (the
+        first report naming a new app carries the read from the app before)."""
         s = self.executor.s
         if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
+            return None
+        if self._read_in_another_app():
             return None
         f = s.state.get("ax_focus")
         if not isinstance(f, dict):
@@ -851,15 +1183,63 @@ class SessionBrain(Brain):
             # Older than the last focus move, or naming a command this
             # session never sent (c_999999999999): not a report to trust.
             return None
-        role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
-        if not role:
-            return None
-        el = {"role": role[:64]}
-        if title:
-            el["title"] = title
-        if context:
-            el["dialog"] = context
-        return el
+        return _report_element(f)
+
+    def _read_in_another_app(self) -> bool:
+        """The last focus report may have been read in another app than the
+        one keys go to now. A client with `focus.bundle` names the app it read
+        (`ax_focus.bundle`) and the app keys go to (`keys_bundle`): they must
+        match (in Background mode keys go to the target, which may be
+        behind). Any other client: the report that first names a new front
+        app carries the read from the app before, so a report counts only
+        once its client.state arrived FRONT_STALE_S after the change."""
+        s = self.executor.s
+        if "focus.bundle" in getattr(s, "capabilities", ()):
+            f = s.state.get("ax_focus")
+            return isinstance(f, dict) and not _same_app(f.get("bundle"), s.state.get("keys_bundle"))
+        return getattr(s, "state_t", 0.0) < getattr(s, "front_changed_t", 0.0) + FRONT_STALE_S
+
+    def _focus_unknown_after_switch(self) -> bool:
+        """Focus is unknown (every line that needs it asks) when either:
+
+        - the last report would count but for _read_in_another_app (it came
+          FOCUS_REPORT_LAG_S after the last focus-moving line and names a
+          command no older than it): it is held back as possibly read in the
+          app before, so neither it nor the plan may stand in for focus;
+        - another app came to the front after a line last planned focus, by
+          no line of the brain's, and no report counts yet: the planned focus
+          was in the app before.
+
+        A change within FOCUS_REPORT_LAG_S of the brain's own last
+        focus-moving line, with no report that would count, is that line's
+        (an open, a click into another window): its plan stands, as before."""
+        if self._report_held_back():
+            return True
+        s = self.executor.s
+        changed = getattr(s, "front_changed_t", 0.0)
+        if changed <= self._focus_planned_t:
+            return False
+        if abs(changed - getattr(s, "focus_moved_t", 0.0)) < FOCUS_REPORT_LAG_S:
+            return False
+        return self.client_focus() is None
+
+    def _report_held_back(self) -> bool:
+        """The last focus report passes every check client_focus makes but
+        _read_in_another_app (so a client without that rule would use it)."""
+        s = self.executor.s
+        if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
+            return False
+        f = s.state.get("ax_focus")
+        if not isinstance(f, dict) or _report_element(f) is None:
+            return False
+        after = _cmd_serial(f.get("after_cmd"))
+        if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
+            return False
+        return self._read_in_another_app()
+
+    def _report_element(self) -> dict | None:
+        f = self.executor.s.state.get("ax_focus")
+        return _report_element(f) if isinstance(f, dict) else None
 
     def focus_due(self) -> bool:
         """A focus report is on its way and none counts yet: the client
@@ -915,6 +1295,8 @@ class SessionBrain(Brain):
         await self._start_cmd(cmd, frame)
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        if await self.asks_drive_first(cmd, timing, frame, assessment):
+            return
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
@@ -1004,15 +1386,31 @@ class SessionBrain(Brain):
                 seen = s.ring.newest()
                 if in_parts(cmd) and not await s.ring.wait_for(lambda f: f.seq > seen.seq, 5):
                     self.killswitch.trigger("no fresh frame")
-            elif s.mode == "drive" and error_code(error) in DRIVE_RECOVERABLE:
+            elif task_mode(self) == "drive" and error_code(error) in DRIVE_RECOVERABLE:
                 # Drive: one recovery turn per name not found, never a loop.
                 if self._not_found is None and self._count_refusal() < MAX_RECOVERIES:
                     self._not_found = (self._turn_no, cmd.args.get("text", ""))
+                    self._guess = did_you_mean(error)
                     self._recoveries += 1
-                    self.feedback.append(f"{cmd.raw} did not run (open_not_found): {recoverable(error, s.mode)}")
+                    self.feedback.append(
+                        f"{cmd.raw} did not run (open_not_found): {recoverable(error, task_mode(self))}"
+                        + guess_hint(self._guess)
+                    )
                 else:
-                    self.killswitch.trigger(not_installed(self._not_found[1] if self._not_found else cmd.args["text"]))
-            elif (hint := recoverable(error, s.mode)) and self._count_refusal() < MAX_RECOVERIES:
+                    name = self._not_found[1] if self._not_found else cmd.args["text"]
+                    self.killswitch.trigger(not_installed(name, did_you_mean(error) or self._guess))
+            elif self.drive_can_ask() and (reason := DRIVE_NEEDS.get(error_code(error))):
+                # Background: only Drive can do this step. Ask once for this
+                # task; the step is planned again after a yes, never replayed.
+                await self.ask_drive(reason, cmd)
+            elif self.drive_grant is not None and error_code(error) == "mode_unavailable":
+                # The app took Drive back (Stop, Esc twice, a takeover).
+                self.drive_end_why = "mode_unavailable"
+                self.killswitch.trigger(
+                    f"Drive for this task ended before it was done. Left undone: {drive_step(cmd)} and the rest "
+                    "of the task."
+                )
+            elif (hint := recoverable(error, task_mode(self))) and self._count_refusal() < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
@@ -1048,7 +1446,7 @@ class SessionBrain(Brain):
         name not found was itself a bare domain ("claude.ai" read as a file
         next to Finder), its own site is what was meant: https to that same
         host stays open, any other link is still refused."""
-        if self._not_found is None or self.executor.s.mode != "drive" or cmd.verb != "open":
+        if self._not_found is None or task_mode(self) != "drive" or cmd.verb != "open":
             return False
         text = cmd.args.get("text", "")
         link = planner_link(text, self.link_front()) or (text.strip() if SCHEME.match(text.strip()) else None)
@@ -1071,7 +1469,7 @@ class SessionBrain(Brain):
         self._done_summary = None
         self._refused_turn = True
         self.interrupt("command rejected")
-        self.killswitch.trigger(not_installed(self._not_found[1]))
+        self.killswitch.trigger(not_installed(self._not_found[1], self._guess))
         return True
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
@@ -1081,7 +1479,7 @@ class SessionBrain(Brain):
         model is told to split the line; refused too often in a row, the task
         stops, as for a client refusal."""
         s = self.executor.s
-        why = type_too_long(cmd, s.mode, s.platform)
+        why = type_too_long(cmd, task_mode(self), s.platform)
         if why is None:
             return False
         self._not_run(cmd)
@@ -1193,7 +1591,7 @@ class SessionBrain(Brain):
         return name
 
     def _key_app_opened(self, result):
-        if self.executor.s.mode != "drive":
+        if task_mode(self) != "drive":
             return
         if result.opened_app:
             self._key_app = result.opened_app
@@ -1219,7 +1617,7 @@ class SessionBrain(Brain):
         keys = cmd.verb in ("type", "press") or (cmd.verb == "hold" and cmd.args.get("key") != "mouse")
         if (
             not keys
-            or s.mode != "drive"
+            or task_mode(self) != "drive"
             or getattr(s, "platform", None) in ("windows", "linux")
             or "frontmost_app" not in s.state
         ):
@@ -1270,14 +1668,60 @@ class SessionBrain(Brain):
             self._key_anchored = True
             name = self.executor.s.state.get("frontmost_app")
             self._key_app = self.fresh_front() or (name if isinstance(name, str) else None)
+        sink = self.executor
+        if isinstance(sink, WireSink) and sink.quiet and sink.held_says:
+            # Another turn starts, so the last one's say lines were narration:
+            # never shown. Only the last turn's lines can be the run's question
+            # or blocker (_show_needed). The planner is told nothing about it.
+            self._log("say_quiet", before_turn=turn, held=len(sink.held_says))
+            sink.held_says = []
         result = await super()._turn(turn)
         await self.report_updates()
         return result
 
     async def run(self, task, **kw):
-        result = await super().run(task, **kw)
+        sink = self.executor
+        # Not held: Guide (it answers in writing), a question's answer, and
+        # the Demo model, whose say line is the first run's own disclosure
+        # ("This is a dry run ... post nothing").
+        quiet = (
+            isinstance(sink, WireSink)
+            and not self.cfg.guide
+            and not question_task(task)
+            and not demo_planner(sink.provider)
+        )
+        if quiet:
+            sink.quiet, sink.held_says = True, []
+        try:
+            result = await super().run(task, **kw)
+        finally:
+            if quiet:
+                sink.quiet = False
+        if quiet:
+            await self._show_needed(result)
         await self.report_updates()
         return result
+
+    async def _show_needed(self, result) -> None:
+        """The held say lines the user must read, once the run has ended:
+        all of an ask (the run needs the user), the last one of a blocker
+        (stuck, out of turns or time, an error), and on done only when the
+        run did nothing else (it answered). A stop, an unverified done, or a
+        done after the work shows none: the task ended, nothing to add."""
+        sink = self.executor
+        held, sink.held_says = sink.held_says, []
+        if result.status == "asked":
+            shown = held
+        elif result.status in QUIET_BLOCKED:
+            shown = held[-1:]
+        elif result.status == "done" and not self._ran_action and not self._answered:
+            shown = held
+        else:
+            shown = []
+        for text in shown:
+            await sink.s.emit("say", text=text)
+        if held:
+            self._log("say_quiet", status=result.status, held=len(held), shown=len(shown))
 
     async def raw(self, lines, untasked=True, *, frame=None):
         """Run command lines the caller wrote (MCP act, Live act, Insert,
@@ -1361,6 +1805,10 @@ class SessionBrain(Brain):
             return
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
-        item = dict(cmd_id=s.cmd_id, line="release mouse", seq=frame.seq, frame_seq=frame.seq, mode=s.mode)
+        item = dict(
+            cmd_id=s.cmd_id, line="release mouse", seq=frame.seq, frame_seq=frame.seq, mode=self.executor.item_mode()
+        )
+        if self.executor.drive_task is not None:
+            item["task_id"] = self.executor.drive_task[0]
         await s.emit("computer.commands", cmds=[item])
         s.sent_cmd_id = s.cmd_id  # sent: a report from before it is not fresh (plan_app_now)

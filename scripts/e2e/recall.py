@@ -70,10 +70,20 @@ def _element(spec, i: int) -> dict:
     return el
 
 
-def _frame() -> Frame:
+def _frame(spec: dict | None = None) -> Frame:
+    """The item's frame: the whole main display by default. `spec`: `w`, `h`
+    (a window crop in Private mode), `region` [x, y, w, h] in global points
+    (where that crop sits), `display` [id, x, y, scale] (another display)."""
+    spec = spec or {}
+    w, h = spec.get("w", W), spec.get("h", H)
+    d = spec.get("display")
+    display = DisplayGeometry(d[0], d[1], d[2], w, h, d[3]) if d else DISPLAY
+    meta = {"backend": "recall", "display": display.display_id}
+    if spec.get("region"):
+        meta["region"] = list(spec["region"])
     buf = io.BytesIO()
-    Image.new("RGB", (W, H), (236, 236, 236)).save(buf, "JPEG", quality=60)
-    return Frame(buf.getvalue(), W, H, time.monotonic(), display=DISPLAY, meta={"backend": "recall"})
+    Image.new("RGB", (w, h), (236, 236, 236)).save(buf, "JPEG", quality=60)
+    return Frame(buf.getvalue(), w, h, time.monotonic(), display=display, meta=meta)
 
 
 @dataclass
@@ -204,10 +214,10 @@ async def run_item(item: dict, decider, platform: str, ax_focus: str, cfg) -> Ou
     answered here: yes for set-up lines, no for the judged one."""
     from freefall.brain.loop import moves_focus
 
-    frame = _frame()
+    frame = _frame(item.get("frame"))
     els = [{"n": i + 1, **_element(s, i)} for i, s in enumerate(item["table"])]
     store = ElementStore()
-    store.receive({"table": "recall", "frame_seq": 1, "frame": [W, H], "elements": els})
+    store.receive({"table": "recall", "frame_seq": 1, "frame": [frame.width, frame.height], "elements": els})
     table = store.latest
     answers: list[bool] = []
 
@@ -218,6 +228,9 @@ async def run_item(item: dict, decider, platform: str, ax_focus: str, cfg) -> Ou
     # The app the session aims input at (session.create): whose element the
     # table holds, such as the Start menu's host or a prompt agent.
     s.target_app = item.get("target_app")
+    if item.get("private"):
+        # Private mode: frames show only the target app's windows.
+        s.target_app, s.capture_mode = item.get("app"), "app"
     s.ring.push(frame)
     table.frame_seq = frame.seq
     gate = product_gate(s, decider, ask)

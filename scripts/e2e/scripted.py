@@ -111,10 +111,18 @@ def lines_for(steps: list[dict], case_id: str = "") -> list[str]:
     return replies
 
 
-def plan(case: dict, n_tasks: int) -> list[list[str]]:
-    """The planner replies for each of the case's `n_tasks` tasks, in order."""
+def plan(case: dict, n_tasks: int, first_part: bool = False) -> list[list[str]]:
+    """The planner replies for each of the case's `n_tasks` tasks, in order.
+
+    `first_part` (`--agent first-part`): a planner that does only the first
+    thing each task asks and then says done, the way a model often answers a
+    request of several parts. A compound request passes with it only when
+    the request was split into one task per part (the task list), so the
+    split can be checked offline."""
     oracle = list(case["oracle"])
     cid = case.get("id", "")
+    if first_part and len(oracle) != n_tasks:
+        return [lines_for(oracle[:1], cid)] + [['done "done"'] for _ in range(n_tasks - 1)]
     if n_tasks <= 1:
         return [lines_for(oracle, cid)]
     if len(oracle) == n_tasks:

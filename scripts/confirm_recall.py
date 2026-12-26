@@ -83,6 +83,19 @@ def commit(where: Path) -> str:
         return "unknown"
 
 
+def dirty(where: Path) -> bool | None:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(where), "status", "--porcelain", "--untracked-files=no", "--", "."],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return bool(out.strip())
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
@@ -154,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     src = Path(args.src) if args.src else ROOT
     meta = {
         "commit": commit(src if src.is_dir() else ROOT),
+        # Local changes in that tree (a stated commit is only what ran when clean).
+        "dirty": dirty(src if src.is_dir() else ROOT),
         "command": "python3 scripts/confirm_recall.py " + " ".join(argv),
     }
     out = Path(args.out) if args.out else ROOT / ".scratch" / "recall" / (time.strftime("%Y%m%d-%H%M%S") + ".json")

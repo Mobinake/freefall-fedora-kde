@@ -165,6 +165,7 @@ fn client_payloads_fit_the_spec() {
                 title: "Text editor".into(),
                 context: None,
                 after_cmd: Some("c_1".into()),
+                bundle: None,
             }),
         },
     );

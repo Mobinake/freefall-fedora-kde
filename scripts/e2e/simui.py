@@ -103,6 +103,8 @@ class _Page(html.parser.HTMLParser):
             self._in_label, self._label = True, ""
         elif tag in ("input", "textarea"):
             kind = a.get("type", "text") if tag == "input" else "textarea"
+            if kind == "hidden":
+                return  # not on screen: no accessibility element
             role = {"password": "AXSecureTextField", "textarea": "AXTextArea"}.get(kind, "AXTextField")
             name = (a.get("aria-label") or self._label).strip()
             self.items.append({"role": role, "name": name, "field": a.get("name", ""), "form": self._form})
@@ -152,9 +154,16 @@ def elements(world) -> list[tuple[str, dict]]:
     (an open sheet or menu first)."""
     ui, app = world.ui, world.front
     out: list[tuple[str, str, dict]] = []  # (key, role, extra)
+    seen: dict[str, int] = {}
 
     def add(role: str, name: str, **extra) -> None:
-        out.append((key(app or "-", role, name), role, {"title": name, **extra}))
+        k = key(app or "-", role, name)
+        seen[k] = seen.get(k, 0) + 1
+        if seen[k] > 1:
+            # A page with the same button twice (one "Add to cart" per
+            # product): the second is "<name> 2", so each n stays unique.
+            k = key(app or "-", role, f"{name} {seen[k]}")
+        out.append((k, role, {"title": name, **extra}))
 
     if ui["sheet"] == "spotlight":
         add("AXTextField", "Spotlight Search", value=ui["buffer"], layer="popover")

@@ -129,24 +129,28 @@ class Hub:
         # The task path loads once session.created is out (Session.create).
         s = Session(self.cfg, ws, task_ids=self.task_ids, defer_task_path=True)
         try:
-            async with asyncio.timeout(10):
-                raw = await ws.recv()
-            if not isinstance(raw, str):
-                raise ValueError
-            first = json.loads(raw)
-            if not isinstance(first["data"], dict):
-                raise ValueError
-            if first["type"] != "session.create":
-                raise ValueError
-            proof = self.owner_proof(first["data"])  # pops the owner fields before anything sees the data
-            if proof is None and self.owner_only:
-                # The app's brain: another local process or user gets no
-                # session, so no planning on the user's keys and no notes.
-                await ws.close(1008, "this brain serves only the app that started it")
+            try:
+                async with asyncio.timeout(10):
+                    raw = await ws.recv()
+                if not isinstance(raw, str):
+                    raise ValueError
+                first = json.loads(raw)
+                if not isinstance(first["data"], dict):
+                    raise ValueError
+                if first["type"] != "session.create":
+                    raise ValueError
+                proof = self.owner_proof(first["data"])  # pops the owner fields before anything sees the data
+                if proof is None and self.owner_only:
+                    # The app's brain: another local process or user gets no
+                    # session, so no planning on the user's keys and no notes.
+                    await ws.close(1008, "this brain serves only the app that started it")
+                    return
+                s.owner = proof is not None
+                s.owner_proof = proof
+                await s.create(first["data"])
+            except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
+                await ws.close(1008, "invalid session.create or missing consent")
                 return
-            s.owner = proof is not None
-            s.owner_proof = proof
-            await s.create(first["data"])
             self.sessions.add(s)
             async for msg in ws:
                 try:
@@ -159,10 +163,15 @@ class Hub:
                     # A model spec no request can use (public #2487): say what to
                     # fix, instead of the bad_event below and a client timeout.
                     await s.emit("error", code="bad_config", message=redact(str(exc)))
+                except TimeoutError as exc:
+                    # TimeoutError is an OSError: without this it read as bad_event
+                    # (public #3292). The session stays open, as session.py's timeouts do.
+                    await s.emit("error", code="timeout", message=redact(str(exc)) or "Request timed out")
                 except (
                     ValueError,
                     TypeError,
                     KeyError,
+                    IndexError,
                     AttributeError,
                     RecursionError,
                     OverflowError,
@@ -175,8 +184,6 @@ class Hub:
                         code="bad_event",
                         message="Invalid event or busy session",
                     )
-        except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
-            await ws.close(1008, "invalid session.create or missing consent")
         except ConnectionClosed:
             pass
         finally:
@@ -371,6 +378,11 @@ async def serve(host, port, cfg, on_listening=None, allow_remote=False):
     path = socket_path(port)
     # close_timeout: an app that stops reading never answers the close frame;
     # waiting 10 s (the default) for it ran the shutdown into its hard stop.
+    # On loopback, disable WebSocket keepalive pings: macOS App Nap can pause a
+    # menu-bar app's timers and pongs while idle, causing false disconnects, and
+    # loopback TCP resets immediately if the app actually exits. Keep pings on
+    # --allow-remote hosts to detect dead network peers.
+    ws_keepalive = {"ping_interval": None, "ping_timeout": None} if _is_loopback(host) else {}
     async with listen(
         hub.websocket,
         host,
@@ -379,6 +391,7 @@ async def serve(host, port, cfg, on_listening=None, allow_remote=False):
         origins=[None],
         logger=ws_logger(),
         close_timeout=CLOSE_HANDSHAKE_S,
+        **ws_keepalive,
     ):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)

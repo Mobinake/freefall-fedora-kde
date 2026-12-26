@@ -20,7 +20,7 @@ public struct ExecOutcome: Sendable {
     public var cursor: CGPoint?
     /// For the user only (client log, pill), never sent to the brain: may
     /// name other apps, e.g. "Blocked by Slack".
-    public var localNote: String?
+    public var localNote: LogLine?
     /// `point #N`: the element's frame now (global points), for the overlay.
     /// Local only, never sent.
     public var area: CGRect?
@@ -234,13 +234,13 @@ public final class Executor {
     /// error says just "blocked by another app's window", and the owner's name
     /// (kCGWindowOwnerName; "Window Server" for the menu bar) goes into the
     /// local note for the client log and the pill.
-    static func offTarget(app: String, blocker: StackedWindow?) -> (error: String, localNote: String?) {
+    static func offTarget(app: String, blocker: StackedWindow?) -> (error: String, localNote: LogLine?) {
         guard let blocker else {
             return ("off_target_window: that point is not on a visible part of \(app)'s windows (a gap or the border "
                 + "around them); aim inside a visible part of the app", nil)
         }
         let name = blocker.owner.flatMap { $0.isEmpty ? nil : $0 }
-        return ("off_target_window: blocked by another app's window", name.map { "Blocked by \($0)" } ?? "Blocked by another window")
+        return ("off_target_window: blocked by another app's window", name.map { "Blocked by \($0)" as LogLine } ?? "Blocked by another window")
     }
 
     /// The real pointer (Quartz points), where a press without a point lands.
@@ -380,7 +380,9 @@ public final class Executor {
 
     /// `confirmed`: the user said yes to this line (`WireCommand.confirmed`).
     /// Without it, typing into a password field is refused (`secure_field`).
-    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false) -> ExecOutcome {
+    /// `activate` (`WireCommand.activate`): a Background `open` brings the
+    /// app or folder forward; ignored for every other line and mode.
+    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false, activate: Bool = false) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -407,7 +409,7 @@ public final class Executor {
         if !confirmed, mode == .background || mode == .drive, Self.goesToFocusedField(cmd), typesIntoSecureField() {
             return Self.secureFieldRefusal
         }
-        if case .open(let name) = cmd { return open(name) }
+        if case .open(let name) = cmd { return open(name, activate: activate) }
         // The picture travels with the wire command; the session calls copyPicture.
         if case .copyRegion = cmd { return copyPicture(nil) }
         var planHeld = held
@@ -1295,7 +1297,8 @@ public final class Executor {
     /// Background opens without bringing anything forward; drive brings it
     /// forward. A session with a target app opens only that app. Drive
     /// reports only the opened app's display name for verification.
-    func open(_ name: String) -> ExecOutcome {
+    /// `activate`: Background brings an app or folder forward too (never a link).
+    func open(_ name: String, activate: Bool = false) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
@@ -1334,7 +1337,8 @@ public final class Executor {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
         let t = clock.now()
-        if let err = performOpen(target, mode == .drive) { return fail(err) }
+        let forward = mode == .drive || (mode == .background && activate && kind != "url" && kind != "draft")
+        if let err = performOpen(target, forward) { return fail(err) }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -1362,7 +1366,9 @@ public final class Executor {
             }
         }
         var observed = ["open": kind]
-        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
+        // Brought forward (Drive, or a Background `activate`): name the app,
+        // so the brain can check it is in front under a translated name.
+        if forward, case .app(let path) = target, let pid = runningPID(path),
            let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
             observed["opened_app"] = app.localizedName
         }

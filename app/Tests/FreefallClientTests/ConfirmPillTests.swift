@@ -25,7 +25,7 @@ import FreefallCore
         m.clock = { b.t }
         m.injectedReason = { b.injected }
         m.onConfirm = { id, ok in b.answers.append((id, ok)) }
-        m.onLog = { b.log.append($0) }
+        m.onLog = { b.log.append($0.text) }
         m.requestConfirm(id: "c1", summary: "Press Send", countdown: 10)
         return (m, b)
     }

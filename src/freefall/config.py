@@ -2,8 +2,8 @@
 
 Lookup order (later wins): defaults, ~/.config/freefall/config.toml,
 ./freefall.toml, environment (FREEFALL_*), CLI flags. The
-working-directory file may not set keys, endpoints or safety settings
-(CWD_CONFIG_UNTRUSTED).
+working-directory file may set only a few settings that cannot loosen
+safety, limits or where data goes (CWD_CONFIG_ALLOWED).
 
 API keys are never stored in config. Config only names the environment
 variable that holds each key, so a tool that injects keys into the environment
@@ -74,14 +74,57 @@ CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
     CWD_CONFIG,
 ]
-# A config file in the working directory can ride along with a cloned repo.
-# It may not reroute API traffic, screen frames or voice (provider, stt,
-# live_provider, grounder, decider), pick which env vars are
-# read as keys, weaken the safety check, or choose a program to run (codex_bin).
-# The user config and an explicit --config path keep full trust; environment
-# variables still apply.
-CWD_CONFIG_UNTRUSTED = frozenset(
+# A config file in the working directory can ride along with a cloned repo,
+# so it may set only the settings in CWD_CONFIG_ALLOWED, and
+# exclude_bundle_ids only adds to the user's list (_only_adds_exclusions).
+# Every other key is ignored there with a warning: a cloned repo may not
+# reroute API traffic, screen frames or voice, pick which env vars are read
+# as keys, turn off dry run, raise the turn, time or token limits, weaken the
+# safety check, bill more per turn, make the brain act on older frames, or
+# choose a program to run. A setting added to Config later is ignored there
+# too until it is reviewed and listed here (public #3204: dry_run and the
+# limits were missing from the old list of refused keys). The user config
+# and an explicit --config path keep full trust; environment variables and
+# flags still apply.
+CWD_CONFIG_ALLOWED = frozenset(
     {
+        # Hides more apps from capture, never fewer.
+        "exclude_bundle_ids",
+        # How speech is heard and when the live model answers.
+        "stt_language",
+        "live_silence_ms",
+        # Frames kept in memory and how a kept frame is encoded: neither
+        # changes what is sent per turn or which frame a step reads.
+        "ring_size",
+        "jpeg_quality",
+    }
+)
+# Settings known to be refused from the working directory, with the reason
+# each one matters. Anything not in CWD_CONFIG_ALLOWED is refused as well
+# (CWD_CONFIG_UNTRUSTED below is every other key).
+_CWD_CONFIG_REFUSED = frozenset(
+    {
+        # Dry run, and how far one task may go (public #3204).
+        "dry_run",
+        "max_turns",
+        "max_seconds",
+        "max_tokens",
+        "pointer_max_seconds",
+        "pointer_max_presses",
+        # More frames or larger frames per turn send more of the screen and
+        # bill more; a shorter wait or a slower or deafer capture makes a step
+        # act on an older frame.
+        "frames_per_turn",
+        "max_edge",
+        "fps",
+        "change_threshold",
+        "heartbeat_s",
+        "app_response_timeout_s",
+        "coordinate_space",
+        # More reasoning or more transcription calls bill more.
+        "codex_effort",
+        "ollama",
+        "partial_every_s",
         "base_urls",
         "keys",
         "key_envs",
@@ -456,6 +499,10 @@ def _checked_ollama(value: Any) -> dict[str, Any]:
 
 
 INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note"})
+# Every key a config file can set that the working-directory file may not.
+CWD_CONFIG_UNTRUSTED = (
+    frozenset({f.name for f in fields(Config)} - INTERNAL_FIELDS) | {"keys"} | _CWD_CONFIG_REFUSED
+) - CWD_CONFIG_ALLOWED
 
 
 def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
@@ -519,12 +566,15 @@ class ConfigError(ValueError):
 
 
 def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
-    """Drop keys a working-directory config may not set, and say which."""
-    dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED]
+    """Keep only the keys a working-directory config may set
+    (CWD_CONFIG_ALLOWED), and say which were dropped. Unknown keys are
+    dropped too, as the other config files ignore them."""
+    dropped = [k for k in data if str(k).replace("-", "_") not in CWD_CONFIG_ALLOWED]
     if dropped:
         print(
             f"warning: ignoring {', '.join(dropped)} from ./freefall.toml (a working-directory "
-            "config may not change keys, endpoints or safety checks; use the user config or --config)",
+            "config may not change keys, endpoints, dry run, limits or safety checks; use the user "
+            "config or --config)",
             file=sys.stderr,
             flush=True,
         )

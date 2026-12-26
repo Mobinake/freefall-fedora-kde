@@ -27,6 +27,8 @@ pub mod ev {
     pub const TASK_DISMISS: &str = "task.dismiss";
     pub const TASK_FINISH: &str = "task.finish";
     pub const CONFIRM_REPLY: &str = "confirm.reply";
+    /// The answer to drive.request. This client sends no drive.ask capability, so never gets one.
+    pub const DRIVE_REPLY: &str = "drive.reply";
     pub const CLIENT_STATE: &str = "client.state";
     pub const FRAME_META: &str = "media.frame.meta";
     pub const LIVE_START: &str = "live.start";
@@ -47,6 +49,11 @@ pub mod ev {
     pub const SAFETY_STARTED: &str = "computer.safety.started";
     pub const SAFETY_FINISHED: &str = "computer.safety.finished";
     pub const CONFIRM_REQUEST: &str = "confirm.request";
+    /// Drive for one task (docs/PROTOCOL.md): sent only to clients with the
+    /// drive.ask capability, so this client ignores them.
+    pub const DRIVE_REQUEST: &str = "drive.request";
+    pub const DRIVE_ANSWERED: &str = "drive.answered";
+    pub const DRIVE_TASK: &str = "drive.task";
     pub const INK_DRAW: &str = "ink.draw";
     pub const SAY: &str = "say";
     /// The words so far of a say line still streaming: display only, and
@@ -66,7 +73,7 @@ pub mod ev {
     pub const AX_QUERY: &str = "ax.query";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 20] = [
+pub const CLIENT_TO_BRAIN: [&str; 21] = [
     ev::SESSION_CREATE,
     ev::INPUT_TEXT_APPEND,
     ev::INPUT_STEER,
@@ -77,6 +84,7 @@ pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::TASK_DISMISS,
     ev::TASK_FINISH,
     ev::CONFIRM_REPLY,
+    ev::DRIVE_REPLY,
     ev::CLIENT_STATE,
     ev::FRAME_META,
     ev::LIVE_START,
@@ -88,13 +96,16 @@ pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 18] = [
+pub const BRAIN_TO_CLIENT: [&str; 21] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
     ev::SAFETY_STARTED,
     ev::SAFETY_FINISHED,
     ev::CONFIRM_REQUEST,
+    ev::DRIVE_REQUEST,
+    ev::DRIVE_ANSWERED,
+    ev::DRIVE_TASK,
     ev::INK_DRAW,
     ev::SAY,
     ev::SAY_PARTIAL,
@@ -410,6 +421,10 @@ pub struct WireCommand {
     /// types into a password field only with it (`secure_field` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<bool>,
+    /// Background `open` of an app or folder only: bring it forward (the one
+    /// line of an open-only task). Clients that cannot activate ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activate: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -563,10 +578,29 @@ mod tests {
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
         );
+        for kind in [ev::DRIVE_REQUEST, ev::DRIVE_ANSWERED, ev::DRIVE_TASK] {
+            let text = format!(r#"{{"type":"{kind}","data":{{}}}}"#);
+            assert_eq!(BrainEvent::parse(&text).unwrap(), BrainEvent::Other(kind.into()));
+        }
         // Known and ignored: a brain that sends it anyway never ends the session.
         assert_eq!(
             BrainEvent::parse(r#"{"type":"model.call","data":{"source":"planner","images":1}}"#).unwrap(),
             BrainEvent::Other("model.call".into())
         );
+    }
+
+    #[test]
+    fn open_items_carry_activate_and_others_leave_it_out() {
+        let text = r#"{"type":"computer.commands","id":"e","session":"s","ts":1,
+            "data":{"cmds":[{"cmd_id":"c1","line":"open \"Calendar\"","mode":"background","activate":true},
+            {"cmd_id":"c2","line":"scroll down 3","mode":"background"}]}}"#;
+        match BrainEvent::parse(text).unwrap() {
+            BrainEvent::Commands(c) => {
+                assert_eq!(c.cmds[0].activate, Some(true));
+                assert_eq!(c.cmds[1].activate, None);
+                assert!(!serde_json::to_string(&c.cmds[1]).unwrap().contains("activate"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

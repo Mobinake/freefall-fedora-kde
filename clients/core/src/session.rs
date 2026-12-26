@@ -20,7 +20,7 @@ use crate::privacy::{self, AxNode, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::brain::AxFocus;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
-use crate::transport::{Incoming, Transport};
+use crate::transport::{Incoming, Transport, deadline_after};
 use crate::typed::without_typed_text;
 
 #[derive(Debug, Clone)]
@@ -595,10 +595,14 @@ impl<T: Transport> Client<T> {
             create.owner_nonce = Some(nonce);
         }
         self.send(ev::SESSION_CREATE, &create)?;
-        let deadline = Instant::now() + timeout;
+        // No arithmetic that can panic (public #3210): a huge timeout does
+        // not overflow the deadline, and the time left is zero, not a panic,
+        // when the deadline passes between the check and the subtraction.
+        let deadline = deadline_after(timeout);
+        let left = || deadline.saturating_duration_since(Instant::now());
         let Some(expected) = expected else {
             while Instant::now() < deadline {
-                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
+                let event = self.pump(left()).map_err(another_freefall)?;
                 if let Some(BrainEvent::SessionCreated(c)) = event {
                     return Ok(c);
                 }
@@ -611,7 +615,7 @@ impl<T: Transport> Client<T> {
         // in the Mac app. A brain started with a token closes a session that
         // does not prove it; one that does not answer is no more ours.
         while Instant::now() < deadline {
-            let text = match self.t.recv(deadline - Instant::now()) {
+            let text = match self.t.recv(left()) {
                 Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
@@ -1411,6 +1415,7 @@ impl<T: Transport> Client<T> {
             title,
             context: None,
             after_cmd: self.last_ran.clone(),
+            bundle: None,
         });
         let settled = self.last_ran_at.is_none_or(|t| t.elapsed() >= FOCUS_SETTLE);
         let resend = !self.focus_settled && settled && focus.is_some();
@@ -1456,6 +1461,50 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    // Public #3210: Client::start never panics on its deadline arithmetic.
+    fn client(token: Option<&str>) -> (Client<crate::transport::MemTransport>, crate::transport::MemTransport) {
+        let (transport, brain) = crate::transport::mem_pair();
+        let (backends, _) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.owner_token = token.map(str::to_string);
+        (Client::new(cfg, transport, backends), brain)
+    }
+
+    fn created(brain: &mut crate::transport::MemTransport) {
+        let body = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &body))
+            .unwrap();
+    }
+
+    #[test]
+    fn start_with_the_longest_timeout_does_not_overflow() {
+        let (mut c, mut brain) = client(None);
+        created(&mut brain);
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.start(Duration::MAX)));
+        assert!(got.is_ok(), "start panicked on Duration::MAX");
+        assert_eq!(got.unwrap().unwrap().session, "s_1");
+    }
+
+    #[test]
+    fn start_with_a_passed_deadline_returns_an_error() {
+        for token in [None, Some("t0ken")] {
+            let (mut c, _brain) = client(token);
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.start(Duration::ZERO)));
+            let err = got.expect("start panicked").expect_err("no session.created arrived");
+            assert!(err.contains("no session.created"), "{err}");
+        }
+    }
+
+    #[test]
+    fn start_with_a_silent_brain_returns_an_error_after_its_timeout() {
+        let (mut c, _brain) = client(None);
+        let t0 = Instant::now();
+        let err = c.start(Duration::from_millis(30)).expect_err("nothing was sent");
+        assert!(err.contains("no session.created"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -1526,6 +1575,7 @@ mod tests {
             seq: None,
             element: None,
             confirmed: None,
+            activate: None,
         });
         c.wake = Some(Instant::now() + Duration::from_secs(5));
         c.results.push(CommandResult {
@@ -1675,6 +1725,7 @@ mod tests {
             target: None,
             confirmed,
             element: None,
+            activate: None,
         };
 
         // Not a password field: typing and submitting return work without secure_field.
@@ -1804,6 +1855,7 @@ mod tests {
                 target: None,
                 element: None,
                 confirmed: None,
+                activate: None,
             })
             .unwrap();
         assert_eq!(
@@ -1827,6 +1879,7 @@ mod tests {
                 target: None,
                 element: None,
                 confirmed: None,
+                activate: None,
             })
             .unwrap();
         assert_eq!(
@@ -1852,6 +1905,7 @@ mod tests {
                 target: None,
                 element: None,
                 confirmed: None,
+                activate: None,
             })
             .unwrap();
         assert_eq!(res_dry, json!({"via": "dry-run", "planned": ["open"]}));
@@ -1888,6 +1942,7 @@ mod tests {
                     target: None,
                     element: None,
                     confirmed: None,
+                    activate: None,
                 })
                 .is_err()
         );

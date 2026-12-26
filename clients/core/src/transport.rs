@@ -79,7 +79,7 @@ fn handshake_error<R: tungstenite::handshake::HandshakeRole>(
 const PIPE_CHUNKS: usize = 64;
 
 /// `timeout` from now, or a year from now when that would overflow.
-fn deadline_after(timeout: Duration) -> Instant {
+pub(crate) fn deadline_after(timeout: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(timeout)
         .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 3600)))
@@ -500,11 +500,19 @@ mod tests {
 
     #[test]
     fn ws_messages_survive_many_short_timeouts() {
-        let (url, brain) = brain(|mut ws| {
+        // Halfway, the brain waits until the client has timed out on an empty
+        // socket at least once (a signal, with a 10 s guard), so the timeouts
+        // this test is about always happen; the 30 ms pauses alone could all
+        // pass unseen while a busy runner kept the client off the CPU.
+        let (timed_out_tx, timed_out_rx) = std::sync::mpsc::channel::<()>();
+        let (url, brain) = brain(move |mut ws| {
             for n in 0..200 {
                 ws.send(Message::text(format!("m{n}"))).unwrap();
                 if n % 50 == 0 {
                     std::thread::sleep(Duration::from_millis(30));
+                }
+                if n == 100 {
+                    let _ = timed_out_rx.recv_timeout(Duration::from_secs(10));
                 }
             }
             ws.send(Message::binary(vec![9u8; 200_000])).unwrap();
@@ -524,7 +532,10 @@ mod tests {
                 Some(Incoming::Text(s)) => texts.push(s),
                 Some(Incoming::Binary(b)) => binary = Some(b),
                 Some(Incoming::Closed) => panic!("closed early"),
-                None => timeouts += 1,
+                None => {
+                    timeouts += 1;
+                    let _ = timed_out_tx.send(());
+                }
             }
         }
         assert_eq!(texts, (0..200).map(|n| format!("m{n}")).collect::<Vec<_>>());

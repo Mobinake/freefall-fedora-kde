@@ -895,3 +895,216 @@ def test_live_without_a_key_keeps_the_socket_and_says_which_key(monkeypatch):
         "Live needs a Gemini API key: add one in Settings > Models (GEMINI_API_KEY), then turn Live on again"
     )
     assert on["on"] is True
+
+
+def test_serve_disables_keepalive_pings_on_loopback(monkeypatch):
+    """Loopback sessions must survive a paused client (e.g. macOS App Nap) without ping timeouts (public #3291)."""
+    from pathlib import Path
+
+    from websockets.asyncio.client import connect
+
+    from freefall import server
+
+    monkeypatch.delenv("FREEFALL_OWNER_TOKEN", raising=False)
+    real_listen = server.listen
+    bound_port: list[int] = []
+    seen_kwargs: list[dict] = []
+
+    @asynccontextmanager
+    async def fast_ping_listen(*args, **kwargs):
+        seen_kwargs.append(dict(kwargs))
+        # websockets' default keepalive, with short timers so the test runs fast.
+        kwargs.setdefault("ping_interval", 0.05)
+        kwargs.setdefault("ping_timeout", 0.05)
+        async with real_listen(*args, **kwargs) as srv:
+            bound_port.append(srv.sockets[0].getsockname()[1])
+            yield srv
+
+    async def run(directory):
+        monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "t.sock")
+        monkeypatch.setattr(server, "listen", fast_ping_listen)
+        ready = asyncio.Event()
+        task = asyncio.create_task(
+            server.serve(
+                "127.0.0.1",
+                0,
+                Config(provider="fake", decider="fake", stt="fake:search"),
+                on_listening=ready.set,
+            )
+        )
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=5)
+            async with connect(
+                f"ws://127.0.0.1:{bound_port[0]}/v1/session",
+                ping_interval=None,
+                ping_timeout=None,
+                proxy=None,
+            ) as ws:
+                await send(ws, "session.create", mode="dry-run", modes=["dry-run"])
+                await until(ws, "session.created", brain="freefall/0.2")
+                await until(ws, "computer.label.updated", label="Listening")
+                await ws.send(frame())
+                await send(ws, "media.frame.meta", seq=17, display=7)
+                # The client stops reading, as App Nap stalls its pongs.
+                ws.transport.pause_reading()
+                try:
+                    await asyncio.sleep(0.25)
+                finally:
+                    ws.transport.resume_reading()
+                await ws.send(frame(18))
+                await send(ws, "media.frame.meta", seq=18, display=7)
+                await send(ws, "input.text.append", text="after pause")
+                cmds = await until(ws, "computer.commands")
+                assert ws.close_code is None
+                return cmds
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with socket_dir() as directory:
+        cmds = asyncio.run(run(directory))
+    assert seen_kwargs[0]["ping_interval"] is None
+    assert seen_kwargs[0]["ping_timeout"] is None
+    assert len(cmds["cmds"]) >= 1
+
+
+@pytest.mark.parametrize(
+    "host,loopback",
+    [
+        ("127.0.0.1", True),
+        ("::1", True),
+        ("localhost", True),
+        ("0.0.0.0", False),
+        ("192.168.1.5", False),
+    ],
+)
+def test_serve_keeps_keepalive_pings_off_loopback(monkeypatch, host, loopback):
+    """Only loopback turns keepalive pings off; --allow-remote hosts keep websockets' default ones
+    to notice a dead network peer (public #3291)."""
+    from pathlib import Path
+
+    from freefall import server
+
+    monkeypatch.delenv("FREEFALL_OWNER_TOKEN", raising=False)
+    # Off loopback, serve may also require the MCP token; a valid one keeps this test about pings.
+    monkeypatch.setenv("FREEFALL_MCP_TOKEN", "k" * 40)
+    seen_kwargs: list[dict] = []
+
+    @asynccontextmanager
+    async def stub_listen(*args, **kwargs):
+        seen_kwargs.append(dict(kwargs))
+        yield object()
+
+    @asynccontextmanager
+    async def noop_control():
+        yield
+
+    async def noop_start(*args, **kwargs):
+        return noop_control()
+
+    async def run(directory):
+        monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "t.sock")
+        monkeypatch.setattr(server, "listen", stub_listen)
+        monkeypatch.setattr(server.asyncio, "start_unix_server", noop_start, raising=False)
+        monkeypatch.setattr(server, "_start_windows_control", noop_start)
+        ready = asyncio.Event()
+        task = asyncio.create_task(server.serve(host, 0, Config(), on_listening=ready.set, allow_remote=True))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with socket_dir() as directory:
+        asyncio.run(run(directory))
+    if loopback:
+        assert seen_kwargs[0]["ping_interval"] is None
+        assert seen_kwargs[0]["ping_timeout"] is None
+    else:
+        assert "ping_interval" not in seen_kwargs[0]
+        assert "ping_timeout" not in seen_kwargs[0]
+
+
+def test_in_session_timeout_emits_timeout_error_and_keeps_session_connected(monkeypatch):
+    """In-session TimeoutError emits code='timeout' (redacted), not bad_event, and keeps the socket open
+    (public #3292)."""
+    fake_secret = "sk-" + "ant-" + "A1b2C3d4" * 5
+
+    async def run():
+        async with client() as (ws, s):
+            real_receive = s.receive
+            raised = False
+
+            async def flaky_receive(msg):
+                nonlocal raised
+                if not raised:
+                    raised = True
+                    raise TimeoutError(f"backend timed out ({fake_secret})")
+                await real_receive(msg)
+
+            monkeypatch.setattr(s, "receive", flaky_receive)
+            await send(ws, "input.text.append", text="slow")
+            err = await until(ws, "error")
+            assert err["code"] == "timeout", err
+            assert ws.close_code is None
+            await send(ws, "input.text.append", text="after timeout")
+            cmds = await until(ws, "computer.commands")
+            return err, cmds
+
+    err, cmds = asyncio.run(run())
+    assert "timed out" in err["message"]
+    assert fake_secret not in err["message"]
+    assert "sk-ant-" not in err["message"]
+    assert len(cmds["cmds"]) >= 1
+
+
+def test_in_session_index_error_emits_bad_event_without_closing_session(monkeypatch):
+    """An IndexError after session.create is a bad event, not the handshake's 1008 close (public #3292)."""
+
+    async def run():
+        async with client() as (ws, s):
+            real_receive = s.receive
+            raised = False
+
+            async def flaky_receive(msg):
+                nonlocal raised
+                if not raised:
+                    raised = True
+                    raise IndexError("empty payload")
+                await real_receive(msg)
+
+            monkeypatch.setattr(s, "receive", flaky_receive)
+            await send(ws, "input.text.append", text="bad index")
+            err = await until(ws, "error", code="bad_event")
+            assert ws.close_code is None
+            await send(ws, "input.text.append", text="after index error")
+            cmds = await until(ws, "computer.commands")
+            return err, cmds
+
+    err, cmds = asyncio.run(run())
+    assert err["message"] == "Invalid event or busy session"
+    assert len(cmds["cmds"]) >= 1
+
+
+@pytest.mark.parametrize("error", [TimeoutError, IndexError])
+def test_handshake_timeout_and_index_error_still_close_1008(monkeypatch, error):
+    """Inside session.create the same errors still refuse the session with 1008 (public #3292)."""
+    from websockets.exceptions import ConnectionClosedError
+
+    async def failing_create(self, data):
+        raise error("during session.create")
+
+    monkeypatch.setattr(Session, "create", failing_create)
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
+        with socket_dir() as tmp:
+            async with ws_connection(hub.websocket, tmp + "/ws") as ws:
+                await send(ws, "session.create", mode="dry-run", modes=["dry-run"])
+                with pytest.raises(ConnectionClosedError):
+                    await ws.recv()
+                assert ws.close_code == 1008
+                assert ws.close_reason == "invalid session.create or missing consent"
+        assert not hub.sessions
+
+    asyncio.run(run())

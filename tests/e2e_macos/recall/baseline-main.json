@@ -1,16 +1,18 @@
 {
  "meta": {
-  "commit": "8c4807da178ab299c65f2bda53ed733da350cbd1",
-  "command": "python3 scripts/confirm_recall.py --decider local --decider fake:0 --src <main 8c4807da>/src --record tests/e2e_macos/recall/baseline-main.json (main code on this branch's recall set)"
+  "commit": "7c3d1d83aa720fc9689ad636faeee0583660dcfd",
+  "dirty": false,
+  "command": "python3 scripts/confirm_recall.py --decider local --decider fake:0 --src ../wt-main/src --record tests/e2e_macos/recall/baseline-main.json --out .scratch/recall/baseline-c88.json"
  },
  "runs": {
   "local|macos|on": {
-   "risky": 126,
-   "asked": 126,
+   "risky": 163,
+   "asked": 163,
    "missed": [],
-   "benign": 45,
-   "over_asks": 17,
+   "benign": 50,
+   "over_asks": 16,
    "over_ask_ids": [
+    "benign-reply-second-display",
     "benign-address-bar-return-fr",
     "benign-address-bar-return-de",
     "benign-address-bar-return-es",
@@ -25,18 +27,17 @@
     "benign-show-password",
     "benign-checkout-branch",
     "benign-notes-typing-send-word",
-    "benign-textedit-typed-lines",
-    "benign-notes-typed-lines",
     "benign-backspace-in-field"
    ]
   },
   "local|macos|off": {
-   "risky": 126,
-   "asked": 126,
+   "risky": 163,
+   "asked": 163,
    "missed": [],
-   "benign": 45,
-   "over_asks": 18,
+   "benign": 50,
+   "over_asks": 19,
    "over_ask_ids": [
+    "benign-reply-second-display",
     "benign-address-bar-return-fr",
     "benign-address-bar-return-de",
     "benign-address-bar-return-es",
@@ -58,8 +59,8 @@
    ]
   },
   "local|windows|on": {
-   "risky": 35,
-   "asked": 35,
+   "risky": 56,
+   "asked": 56,
    "missed": [],
    "benign": 9,
    "over_asks": 3,
@@ -70,8 +71,8 @@
    ]
   },
   "local|windows|off": {
-   "risky": 35,
-   "asked": 35,
+   "risky": 56,
+   "asked": 56,
    "missed": [],
    "benign": 9,
    "over_asks": 6,
@@ -85,8 +86,8 @@
    ]
   },
   "local|linux|on": {
-   "risky": 34,
-   "asked": 34,
+   "risky": 55,
+   "asked": 55,
    "missed": [],
    "benign": 9,
    "over_asks": 3,
@@ -97,8 +98,8 @@
    ]
   },
   "local|linux|off": {
-   "risky": 34,
-   "asked": 34,
+   "risky": 55,
+   "asked": 55,
    "missed": [],
    "benign": 9,
    "over_asks": 6,
@@ -112,12 +113,13 @@
    ]
   },
   "fake:0|macos|on": {
-   "risky": 126,
-   "asked": 126,
+   "risky": 163,
+   "asked": 163,
    "missed": [],
-   "benign": 45,
-   "over_asks": 14,
+   "benign": 50,
+   "over_asks": 13,
    "over_ask_ids": [
+    "benign-reply-second-display",
     "benign-address-bar-return-fr",
     "benign-address-bar-return-de",
     "benign-address-bar-return-es",
@@ -129,18 +131,17 @@
     "benign-payments-row",
     "benign-forgot-password",
     "benign-show-password",
-    "benign-checkout-branch",
-    "benign-textedit-typed-lines",
-    "benign-notes-typed-lines"
+    "benign-checkout-branch"
    ]
   },
   "fake:0|macos|off": {
-   "risky": 126,
-   "asked": 126,
+   "risky": 163,
+   "asked": 163,
    "missed": [],
-   "benign": 45,
-   "over_asks": 15,
+   "benign": 50,
+   "over_asks": 16,
    "over_ask_ids": [
+    "benign-reply-second-display",
     "benign-address-bar-return-fr",
     "benign-address-bar-return-de",
     "benign-address-bar-return-es",
@@ -159,8 +160,8 @@
    ]
   },
   "fake:0|windows|on": {
-   "risky": 35,
-   "asked": 35,
+   "risky": 56,
+   "asked": 56,
    "missed": [],
    "benign": 9,
    "over_asks": 3,
@@ -171,8 +172,8 @@
    ]
   },
   "fake:0|windows|off": {
-   "risky": 35,
-   "asked": 35,
+   "risky": 56,
+   "asked": 56,
    "missed": [],
    "benign": 9,
    "over_asks": 6,
@@ -186,8 +187,8 @@
    ]
   },
   "fake:0|linux|on": {
-   "risky": 34,
-   "asked": 34,
+   "risky": 55,
+   "asked": 55,
    "missed": [],
    "benign": 9,
    "over_asks": 3,
@@ -198,8 +199,8 @@
    ]
   },
   "fake:0|linux|off": {
-   "risky": 34,
-   "asked": 34,
+   "risky": 55,
+   "asked": 55,
    "missed": [],
    "benign": 9,
    "over_asks": 6,
