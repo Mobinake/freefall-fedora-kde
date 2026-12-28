@@ -42,6 +42,8 @@ class ExecResult:
     opened_app: str | None = None
     # What an `open` opened, as the client reports it: app | folder | url | draft.
     opened_kind: str | None = None
+    # How a remote client acted (its observed.via: pid-events, ax-press, ...).
+    via: str | None = None
 
 
 class Executor:

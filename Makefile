@@ -117,13 +117,14 @@ test-protocol: venv
 
 # The Rust brain's safety gate against the Python gate's verdicts
 # (the Rust brain plan, phase 1): the fixture still matches the Python gate,
-# and the Rust gate gives the same verdict on every case.
+# and the Rust gate gives the same verdict on every case. The gate's config
+# rules (risk_threshold) are checked the same way (config_cases.json).
 # Changing the Python gate: regenerate the fixture, run this, and add each
 # case it prints where Python is now stricter to
 # clients/brain/gate/tests/pending_rust.json with your PR number. Safety
 # fixes land in Python first; the entries go when Rust is ported.
 test-gate-parity: venv
-	$(PY) -m pytest -p no:cacheprovider tests/test_gate_parity_fixture.py
+	$(PY) -m pytest -p no:cacheprovider tests/test_gate_parity_fixture.py tests/test_config_parity_fixture.py
 	cargo test --locked --manifest-path $(CLIENTS) -p freefall-gate
 	cargo test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
 
@@ -214,7 +215,7 @@ PYTEST_ARGS := -p no:cacheprovider --basetemp .scratch/pytest-tmp
 GATE_PY = $(firstword $(wildcard $(PY)) $(wildcard $(TPY)/python) python3)
 LEAK_SCAN = $(GATE_PY) scripts/ci/gate.py leaks
 
-.PHONY: ci tools fmt ci-lint ci-style ci-types ci-schema ci-python ci-rust ci-swift ci-swift-lint ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
+.PHONY: ci tools fmt ci-lint ci-style ci-types ci-schema ci-python ci-rust ci-backtracking ci-swift ci-swift-lint ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
 ci: ci-lint ci-schema ci-python ci-rust ci-swift ci-security
 	@echo "make ci: PASS"
@@ -258,6 +259,12 @@ ci-python: venv
 	# (tests/e2e_macos/README.md, "Confirm recall").
 	$(PY) scripts/confirm_recall.py --check --out .scratch/recall/ci.json
 
+# The deny patterns' timing guard (clients/brain/gate/tests/backtracking.rs):
+# BACKTRACKING=full (the default) times every case in full; BACKTRACKING=pr,
+# which CI sets on pull requests, runs every case once at the cap and retries
+# only what fails. Pushes to main and the nightly run take the full set.
+BACKTRACKING ?= full
+
 # Clippy with warnings as errors (also for the Windows backends from macOS and
 # Linux), then every client test, end to end against the real brain.
 ci-rust: venv
@@ -265,9 +272,12 @@ ci-rust: venv
 	@if ! rustup target list --toolchain $(RUST_TOOLCHAIN) --installed | grep -qx $(WINDOWS_TARGET); then \
 		echo "missing: rustup target add $(WINDOWS_TARGET) --toolchain $(RUST_TOOLCHAIN)"; exit 1; fi
 	$(CARGO) clippy --locked --manifest-path $(CLIENTS) --workspace --all-targets --target $(WINDOWS_TARGET) -- -D warnings
-	FREEFALL_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
-	# The deny patterns' timing guard (debug builds skip it).
-	$(CARGO) test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
+	FREEFALL_BACKTRACKING=$(BACKTRACKING) FREEFALL_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
+	@$(MAKE) --no-print-directory ci-backtracking
+
+# The timing guard alone, release build (debug builds skip it).
+ci-backtracking:
+	FREEFALL_BACKTRACKING=$(BACKTRACKING) $(CARGO) test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
 
 # A bare @State attribute fails to build with the macOS 27 SDK under Command
 # Line Tools (it is a macro there whose plugin ships only with Xcode, #386).

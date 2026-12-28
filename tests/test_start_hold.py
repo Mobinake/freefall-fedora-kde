@@ -18,6 +18,7 @@ import pytest
 from brain_host import as_brain_host
 from freefall.brain import loop
 from freefall.capture.ring import Frame
+from coarse_clock import TICK_S
 from test_brain import DISPLAY, _live
 
 LAUNCH = 'press win\ntype "Notepad"\npress return\n'
@@ -71,7 +72,7 @@ def test_typing_after_the_start_key_waits_for_a_changed_frame(monkeypatch):
     times = _launch(monkeypatch, start_opens_after=0.3)
     assert [e.text for e, _ in times if e.kind == "unicode"] == ["Notepad"]
     gap = _gap_after_win(times)
-    assert gap >= 0.29, f"typed {gap * 1000:.2f} ms after the Windows key"  # was 0.12 ms
+    assert gap >= 0.29 - TICK_S, f"typed {gap * 1000:.2f} ms after the Windows key"  # was 0.12 ms
 
 
 def test_typing_after_the_start_key_waits_for_searchhost_in_front(monkeypatch):

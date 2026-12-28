@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from coarse_clock import as_windows_clock
+from coarse_clock import TICK_S, as_windows_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "bench_speed.py"
@@ -234,7 +234,7 @@ def test_the_loop_tasks_take_their_steps_through_the_real_wire(bench, tmp_path, 
         assert loop["status"] == "done" and loop["decider_calls"] >= 1
         assert 0 <= loop["idle_ms"] <= loop["task_ms"]
         for s in loop["steps"]:
-            assert s["commands"] >= 1 and s["model_ms"] >= a.ttft_ms * 0.9, (name, s)
+            assert s["commands"] >= 1 and s["model_ms"] >= a.ttft_ms * 0.9 - TICK_S * 1000, (name, s)
             assert s["frame_age_ms"] >= 0 and s["verify_ms"] > 0, (name, s)
         assert r["capture_ms"] and len(r["capture_ms"]) == len(r["encode_ms"])
     row = bench.loop_table(results).splitlines()[2]

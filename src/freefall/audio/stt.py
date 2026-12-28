@@ -34,7 +34,7 @@ import httpx
 from ..config import Config, split_spec
 from ..platforms import THIS_COMPUTER
 from ..providers._http import _safe_error_text, client
-from ..providers.gemini import default_thinking, is_thinking_rejection
+from ..providers.gemini import default_thinking, is_thinking_rejection, supports_temperature
 from ..redact import redact
 
 # LANGUAGES and voice_stays_local are still imported from here; they live
@@ -187,7 +187,10 @@ class GeminiTranscription:
         rest_model = "gemini-transcribe-1" if "transcribe-live" in self.model.lower() else self.model
         while True:
             # Thinking counts toward maxOutputTokens: room for it and the words.
-            gen: dict = {"temperature": 0.0, "maxOutputTokens": 1024}
+            gen: dict = {"maxOutputTokens": 1024}
+            # Same rule as the planner: no temperature for models that deprecate it.
+            if supports_temperature(self.model):
+                gen["temperature"] = 0.0
             thinking = self._thinking
             if thinking:
                 gen["thinkingConfig"] = dict(thinking)

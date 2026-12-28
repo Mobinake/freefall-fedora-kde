@@ -436,7 +436,14 @@ pub struct Client<T: Transport> {
     /// What [`Client::keep_alive`] read and did not act on, oldest first;
     /// `pump` hands it over before reading the socket again.
     unread: VecDeque<Result<Incoming, String>>,
+    /// The hold reported in `client.state` while the Private-mode target has
+    /// no window on screen: the reason and since when (public #3401).
+    frames_held: Option<(String, f64)>,
 }
+
+/// `frames_held` while the Private-mode target has no window on screen. X11
+/// and Windows list a minimized window and one on another desktop alike.
+pub const WINDOW_AWAY: &str = "the window is minimized or on another desktop";
 
 /// Messages `keep_alive` holds at most; past that it stops reading (TCP holds
 /// the brain back) until `pump` catches up.
@@ -482,6 +489,7 @@ impl<T: Transport> Client<T> {
             focus_settled: true,
             reported_focus: None,
             unread: VecDeque::new(),
+            frames_held: None,
         }
     }
 
@@ -722,6 +730,15 @@ impl<T: Transport> Client<T> {
             Ok(p) => p,
             Err(why) => {
                 self.log.push(format!("no frame: {why:?}"));
+                // Tell the brain at once: its last picture is old now. Its
+                // settle waits 1.5 s after an action and the next turn
+                // starts right after, so a later report came too late for
+                // a window minimized just after a press (public #3401).
+                if self.frames_held.is_none() {
+                    self.frames_held = Some((WINDOW_AWAY.into(), self.now()));
+                    let held = self.b.input.held();
+                    self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
+                }
                 return Ok(false);
             }
         };
@@ -751,6 +768,12 @@ impl<T: Transport> Client<T> {
         }
         self.last_frame_hash = Some(hash);
         self.last_frame_sent_at = Some(Instant::now());
+        if self.frames_held.take().is_some() {
+            // The clear goes out before the frame: the brain counts only
+            // frames that arrive after it as fresh.
+            let held = self.b.input.held();
+            self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
+        }
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
@@ -800,6 +823,8 @@ impl<T: Transport> Client<T> {
                     table,
                     frame_seq: seq,
                     frame: size,
+                    app: None,
+                    covered: None,
                     elements: None,
                     truncated: None,
                     unchanged: Some(true),
@@ -820,6 +845,8 @@ impl<T: Transport> Client<T> {
                 table,
                 frame_seq: seq,
                 frame: size,
+                app: None,
+                covered: None,
                 elements: Some(elements),
                 truncated: truncated.then_some(true),
                 unchanged: None,
@@ -1391,6 +1418,8 @@ impl<T: Transport> Client<T> {
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             ax_focus: self.reported_focus.clone(),
+            frames_held: self.frames_held.as_ref().map(|(why, _)| why.clone()),
+            frames_held_since: self.frames_held.as_ref().map(|(_, since)| *since),
         };
         self.send(ev::CLIENT_STATE, &state)
     }

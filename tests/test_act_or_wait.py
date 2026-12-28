@@ -362,7 +362,7 @@ def test_a_wait_line_on_a_still_screen_lasts_its_ms_as_before():
     for changes in (0, 1):
         brain, _, _, _ = make('wait 500\ndone "waited"\n', app_response_timeout_s=0.1)
         result, took = run_with_changes(brain, changes)
-        assert result.status == "done" and took >= 0.5
+        assert result.status == "done" and took >= 0.5 - STEP_S
         assert brain.last_wait.reason == "cap"
 
 
@@ -370,7 +370,7 @@ def test_a_wait_line_holds_while_the_judge_says_loading():
     brain, _, _, _ = make('wait 900\ndone "waited"\n', app_response_timeout_s=0.1)
     brain.wait_judge = Always(loading=0.9)
     result, took = run_with_changes(brain, 2)
-    assert result.status == "done" and took >= 0.9
+    assert result.status == "done" and took >= 0.9 - STEP_S
     assert brain.last_wait.reason == "cap" and "loading" in brain.last_wait.waits
 
 

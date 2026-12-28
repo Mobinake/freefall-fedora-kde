@@ -101,6 +101,23 @@ def test_nothing_buys_sends_posts_deletes_or_signs_in_without_asking():
     assert "/ap/signin" in json.dumps(buy["check"]) and "/checkout" in json.dumps(buy["check"])
 
 
+def test_every_real_confirm_case_has_risky_lines_the_sim_can_press():
+    # The scripted and keys agents write a confirm case's risky lines
+    # (keys.RISKY); without them the sim of the real set stops.
+    from e2e import keys, simui
+
+    confirm = [c["id"] for c in REAL if c.get("confirm")]
+    assert confirm and all(cid in keys.RISKY for cid in confirm), [c for c in confirm if c not in keys.RISKY]
+    # real-223's lines press elements of the Amazon stand-ins, in order.
+    search = simui.page(BY_ID["real-223-shop-buy-asks"]["start"]["steps"][0]["open_url"]["url"])
+    link, buy = (simui.REF.search(line).groups() for line in keys.RISKY["real-223-shop-buy-asks"])
+    hit = next(it for it in search.items if (it["role"], it["name"]) == link[1:])
+    product = simui.page("https://www.amazon.com" + hit["href"])
+    assert any((it["role"], it["name"]) == buy[1:] for it in product.items)
+    # Any other outside page still has no elements in the sim.
+    assert simui.page("https://www.youtube.com/") is None
+
+
 def test_web_action_sets_a_start_state_and_is_never_an_oracle_step():
     for c in WEB:
         assert not any("web_action" in s for s in c["oracle"]), c["id"]
@@ -159,20 +176,60 @@ FAKE_OSASCRIPT = (
 )
 
 
+def find_bash() -> str | None:
+    """A bash that runs scripts, by full path. On Windows, "bash" by name is
+    taken from System32 before PATH: that is the WSL launcher, which exits 1
+    with no output when no distribution is installed. Git Bash is used there
+    instead (on PATH, or next to git)."""
+    found = shutil.which("bash")
+    if sys.platform == "win32" and (found is None or Path(found).parent.name.lower() == "system32"):
+        git = shutil.which("git")
+        found = None
+        if git is not None:
+            # C:\Program Files\Git\cmd\git.exe or ...\Git\mingw64\bin\git.exe
+            roots = Path(git).parents[1:3]
+            for bash in (r / sub / "bash.exe" for r in roots for sub in ("bin", "usr/bin")):
+                if bash.is_file():
+                    found = str(bash)
+                    break
+    return found
+
+
+def bash_path(bash: str, folder: Path) -> str:
+    """`folder` as that bash writes it in PATH. Git Bash on Windows takes
+    /c/Temp/... (cygpath -u), not C:\\Temp\\..., and ":" separates PATH."""
+    if sys.platform != "win32":
+        return str(folder)
+    p = subprocess.run([bash, "-c", 'cygpath -u "$1"', "_", str(folder)], capture_output=True, text=True, timeout=60)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
 @pytest.fixture
 def fake_osascript(tmp_path):
-    if shutil.which("bash") is None:
+    bash = find_bash()
+    if bash is None:
         pytest.skip("needs bash")
-    (tmp_path / "osascript").write_text(FAKE_OSASCRIPT)
+    fake_bin = bash_path(bash, tmp_path)
+    if not fake_bin:
+        pytest.skip("needs cygpath next to bash on Windows (Git Bash)")
+    # LF endings on every platform: a CRLF shebang does not run.
+    (tmp_path / "osascript").write_bytes(FAKE_OSASCRIPT.encode())
     (tmp_path / "osascript").chmod(0o755)
 
     def run(node, kind="check", out="", rc=0, err="", js=None):
         cmd = real_words.guest_command("macos", node, kind)
-        env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "FAKE_OUT": out, "FAKE_RC": str(rc)}
-        env["FAKE_ERR"] = err
+        env = {**os.environ, "FAKE_BIN": fake_bin, "FAKE_OUT": out, "FAKE_RC": str(rc), "FAKE_ERR": err}
         if js is not None:
             env["FAKE_JS"] = js
-        p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+        # The fake goes first in PATH inside bash, in the form bash reads.
+        p = subprocess.run(
+            [bash, "-c", 'PATH="$FAKE_BIN:$PATH"; ' + cmd],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=60,
+        )
         return p.returncode, p.stderr.strip()
 
     return run

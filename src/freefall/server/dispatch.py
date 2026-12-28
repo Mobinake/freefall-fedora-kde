@@ -529,6 +529,8 @@ class WireSink(Executor):
         )
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
+        if isinstance(observed, dict) and isinstance(observed.get("via"), str):
+            result.via = observed["via"][:32]
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
         if cmd.verb == "open":
@@ -583,6 +585,15 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; for a password field, click it, then type "
     '(type "text", not type #N); if it really needs focus, say so with say and ask the user to switch to Drive '
     "mode.",
+    # Mac, Background mode: an Open or Save window drawn by the panel service
+    # is over the app; nothing was sent.
+    "file_window_unreachable": "a file window (Open or Save) is open there and Background mode cannot click or "
+    "type in it, so nothing was sent. Do the rest of the task without it if you can; otherwise ask the user with "
+    "say to close or use that window, or to switch to Drive mode.",
+    # Mac, Background mode with the whole screen shared: another app's window
+    # is over the app at that point; nothing was clicked.
+    "covered_by_window": "another app's window is over that place, so nothing was clicked. Use a listed element "
+    "(press #N, type #N), which works behind other windows, or ask the user with say to move that window.",
     # Windows, Background mode: refused before anything was sent to the app.
     "element_no_press": "that control has no press action, so nothing was pressed. Click it by its position, use "
     "another listed element that leads to the same place, or say so with say.",
@@ -677,6 +688,9 @@ DRIVE_NEEDS = {
     "background_drag": "pointer",
     "background_focus": "keys",
 }
+# Background: a click or Return posted to the process that changed nothing on
+# screen this many times in one task asks Drive (reason pointer, SessionBrain._settle).
+NO_EFFECT_ASKS = 2
 DRIVE_ASK_TIMEOUT_S = 60  # no answer in time is a no, as with confirmations
 DRIVE_ASKS = {
     "keys": "This task needs control of your keyboard. Allow Drive for this task?",
@@ -871,6 +885,7 @@ class SessionBrain(Brain):
     _drive_asked = False
     drive_grant: tuple | None = None
     drive_end_why: str | None = None
+    _no_effect = 0  # Background lines posted to the process that changed nothing (NO_EFFECT_ASKS)
 
     def effective_mode(self) -> str:
         return task_mode(self)
@@ -995,6 +1010,26 @@ class SessionBrain(Brain):
         self.interrupt("drive asked")
         await self.ask_drive("keys", cmd)
         return True
+
+    async def _settle(self) -> bool:
+        """Background: a click or Return posted to the app's process that
+        changes nothing on screen, twice in one task, becomes the Drive ask
+        (reason pointer). The app may ignore input it gets in the background;
+        only the real pointer and keyboard can do that step. The same check
+        as the "No visible screen change" feedback; AX lines never count."""
+        cmd, via = self._last_mutating_cmd, self._last_mutating_via
+        no_change = await super()._settle()
+        if no_change and cmd is not None and via == "pid-events" and self.cfg.background:
+            self._no_effect += 1
+            if (
+                self._no_effect >= NO_EFFECT_ASKS
+                and self._turn_no < self.cfg.max_turns  # a yes needs a turn left to use it
+                and self.drive_can_ask()
+                and not self.killswitch.stopped
+            ):
+                self._log("drive_no_effect", count=self._no_effect, verb=cmd.verb)
+                await self.ask_drive("pointer", cmd)
+        return no_change
 
     def _posted_nothing(self, cmd, error):
         return posted_nothing(error, cmd, self.executor.s)
@@ -1724,13 +1759,16 @@ class SessionBrain(Brain):
         if held:
             self._log("say_quiet", status=result.status, held=len(held), shown=len(shown))
 
-    async def raw(self, lines, untasked=True, *, frame=None):
+    async def raw(self, lines, untasked=True, *, frame=None, check=None):
         """Run command lines the caller wrote (MCP act, Live act, Insert,
         Instant) through the gate and the client. `untasked`: no task text
         stands behind them, so a pixel line on no known element asks when the
         offline check scores it (gate.assess); Instant passes False, the
         user's own spoken command at their pointer. `frame`: the frame the
-        lines were mapped on (Instant's pointer), else the newest."""
+        lines were mapped on (Instant's pointer), else the newest. `check`:
+        called with the element table the lines were parsed with, before any
+        line runs; it raises to send none of them (an instant named press
+        whose control the table no longer names alone)."""
         if frame is None:
             frame = self.ring.newest()
         if not frame or not lines:
@@ -1750,6 +1788,8 @@ class SessionBrain(Brain):
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        if check is not None:
+            check(table)
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
@@ -1766,6 +1806,9 @@ class SessionBrain(Brain):
         # No task text stands behind these lines (gate.assess, `untasked`);
         # cleared when the batch ends.
         self.gate.untasked = untasked
+        # untasked=False is Instant: the user's own command at their pointer
+        # (UNNAMED_POINT does not ask it); cleared when the batch ends.
+        self._user_pointed = not untasked
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
@@ -1794,6 +1837,7 @@ class SessionBrain(Brain):
                 # back to Listening: never leave the mouse button down.
                 await self._let_go_bounded("direct commands ended")
                 self.gate.untasked = False
+                self._user_pointed = False
         return self.confirmed
 
     async def _release_after_stalled_move(self):

@@ -466,6 +466,7 @@ def test_steer_avoid_blocks_repeat_without_killswitch_preserves_on_zero_cmd_retr
         provider = ScriptedProvider()
         brain = s.brain(model=provider)
         brain.decider = FakeDecider({"risk": 0, "step_done": 0.9})
+        brain.cfg.whole_screen = False
         avoid_during_retry: list[str | None] = []
 
         async def no_sleep(_wait_s):
