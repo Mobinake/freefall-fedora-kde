@@ -40,3 +40,12 @@ Run all relevant checks before pushing commits to `fork fedora-kde-main`:
    - `python3 scripts/ci/gate.py conflicts`
 6. **AppImage rebuild and KDE desktop refresh** (when packaging, Rust client, GUI, or brain code changes):
    - Build via `clients/linux/packaging/build-appimage.sh` and reinstall via `./clients/linux/packaging/install-desktop.sh`.
+
+## Release Artifact (AppImage)
+
+Whenever `pyproject.toml` version bumps or significant changes (Rust client, GUI, brain, packaging) are ready for a new version:
+
+1. Rebuild locally via `clients/linux/packaging/build-appimage.sh`, refresh desktop via `./clients/linux/packaging/install-desktop.sh`, and run smoke test + local gates above.
+2. Verify version match, freshness (`mtime >= latest relevant commit`), and SHA-256 via the global `release-artifact` skill:
+   `python3 ~/.gemini/config/skills/release-artifact/scripts/verify_release_artifact.py --repo . --kind appimage --write-sums .scratch/release-assets`
+3. Never commit `.AppImage` binaries into Git. After explicit owner approval, publish `Freefall-linux-x86_64.AppImage` + `SHA256SUMS` to GitHub Releases on `fork` (`Mobinake/freefall-fedora-kde`) under tag `linux-vX.Y.Z` (`gh release create`).
