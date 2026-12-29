@@ -105,13 +105,13 @@ def test_main_is_unchanged():
 
 
 # ------------------------------------------- in the app: the planner reads it
-def refuse_clicks_at(monkeypatch, x):
-    """The gate refuses every `click X ...` (X from x to x + 9) as an unasked
-    sign-in (the gate side is tested above); other lines go through the real gate."""
+def refuse_clicks_at(monkeypatch, x, width=10):
+    """The gate refuses every `click X ...` (X from x to x + width - 1) as an
+    unasked sign-in (the gate side is tested above); other lines go through the real gate."""
     assess = SafetyGate.assess
 
     async def fake(self, cmd, *a, **kw):
-        if cmd.verb == "click" and x <= cmd.args.get("x", -1) < x + 10:
+        if cmd.verb == "click" and x <= cmd.args.get("x", -1) < x + width:
             return Verdict("deny", f'{FLOOR_UNASKED}: credentials: button "Sign in"', None, 0.0, "floor profile")
         return await assess(self, cmd, *a, **kw)
 
@@ -153,10 +153,10 @@ def test_refusals_in_a_row_still_stop_the_task(monkeypatch):
     from test_server import client, send, until
 
     as_brain_host(monkeypatch, "macos")
-    refuse_clicks_at(monkeypatch, 50)
+    refuse_clicks_at(monkeypatch, 50, 60)
     seen = []
     # Another refused line every turn (the same line again is the repeat guard's).
-    planner(monkeypatch, [[f"click {50 + i} 40 left"] for i in range(6)], seen)
+    planner(monkeypatch, [[f"click {50 + 10 * i} 40 left"] for i in range(6)], seen)
 
     async def run():
         async with client("background", platform="macos") as (ws, s):

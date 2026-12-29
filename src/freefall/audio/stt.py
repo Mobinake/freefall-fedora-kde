@@ -43,6 +43,10 @@ from .languages import LANGUAGES, language_name, normalize_language  # noqa: F40
 from .local_speech import LOCAL_VENDOR, LocalSpeechError, LocalTranscription, is_local, voice_stays_local  # noqa: F401
 
 
+def client(base_url: str = "") -> httpx.AsyncClient:
+    return _http.client(base_url)
+
+
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
 LOCAL_DEFAULT_MODEL = "whisper-1"  # whisper.cpp ignores the name; faster-whisper servers want a real one
 
@@ -144,7 +148,7 @@ class OpenAITranscription:
         t0 = time.perf_counter()
         data = self.form()
         self.last_request = data
-        resp = await _http.client(self.base_url).post(
+        resp = await client(self.base_url).post(
             f"{self.base_url}/audio/transcriptions",
             headers={"authorization": f"Bearer {self._key}"} if self._key else {},
             data=data,
@@ -209,7 +213,7 @@ class GeminiTranscription:
                 "generationConfig": gen,
             }
             t0 = time.perf_counter()
-            resp = await _http.client(self.base_url).post(
+            resp = await client(self.base_url).post(
                 f"{self.base_url}/models/{rest_model}:generateContent",
                 headers={"x-goog-api-key": self._key, "content-type": "application/json"},
                 json=payload,
@@ -446,7 +450,7 @@ class DeepSeekTranscription:
         if (seconds := pcm_seconds(pcm, rate)) > self.MAX_SECONDS:
             raise AudioTooLong("DeepSeek", seconds, self.MAX_SECONDS)
         t0 = time.perf_counter()
-        resp = await _http.client(self.base_url).post(
+        resp = await client(self.base_url).post(
             f"{self.base_url}/v1/tools/asr",
             headers={"authorization": f"Bearer {self._key}"},
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},

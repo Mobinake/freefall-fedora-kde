@@ -82,9 +82,9 @@ def test_the_real_submit_after_the_form_is_the_first_send_and_a_second_one_asks(
     """Field clicks no longer count, so the first Submit is the first send;
     clicking Submit again in a later turn still asks."""
     submit = "click 20 60\n"
-    asked, ks = _asks([NAME_EMAIL + MESSAGE + submit, 'type "Thanks"\n' + submit])
+    asked, ks = _asks([NAME_EMAIL, MESSAGE + submit, 'type "Thanks"\n' + submit])
     assert [line for line, _ in asked] == ["click 20 60"]
-    assert "sends again" in asked[0][1] and "turn 1" in asked[0][1]
+    assert "sends again" in asked[0][1] and "turn 2" in asked[0][1]
     assert "not sent again" in (ks.reason or "")
 
 
@@ -162,7 +162,7 @@ def test_a_form_that_resets_to_a_field_already_filled_still_counts():
         return _field(20) if y == 60 else _field(y)
 
     submit = "click 20 60\n"
-    asked, _ = _asks([NAME_EMAIL + MESSAGE + submit, 'type "Sam Lee"\n' + submit], after_click=after)
+    asked, _ = _asks([NAME_EMAIL, MESSAGE + submit, 'type "Sam Lee"\n' + submit], after_click=after)
     assert [line for line, _ in asked] == ["click 20 60"] and "sends again" in asked[0][1]
 
 

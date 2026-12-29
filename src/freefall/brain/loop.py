@@ -11039,7 +11039,9 @@ class Brain:
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
         if not settle.may_end_early(self._lines_after()):
             exec_task = asyncio.create_task(
-                self.executor.execute(_flagged(cmd, verdict, self._expect_focus.get(id(cmd)), task=self.task), frame)
+                self.executor.execute(
+                    _flagged(cmd, verdict, self._expect_focus.get(id(cmd)), task=getattr(self, "task", "")), frame
+                )
             )
             steer_task = asyncio.create_task(self._steer_event.wait())
             intr_task = asyncio.create_task(self.interrupted.wait())

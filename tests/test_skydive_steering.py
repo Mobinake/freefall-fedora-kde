@@ -28,6 +28,27 @@ SPEC = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
 VALIDATOR = Draft202012Validator(SPEC)
 
 
+def _screen_moves(brain):
+    """Every action changes the screen: a new changed frame arrives after it."""
+    run = brain.executor.execute
+
+    async def execute(cmd, frame):
+        res = await run(cmd, frame)
+        newest = brain.ring.newest()
+        brain.ring.push(
+            Frame(
+                b"\xff\xd8moved" + bytes([brain.ring.seq]),
+                newest.width,
+                newest.height,
+                newest.t,
+                display=newest.display,
+            )
+        )
+        return res
+
+    brain.executor.execute = execute
+
+
 def _schema_errors(env: dict) -> list[str]:
     return [f"{'/'.join(map(str, e.absolute_path))}: {e.message}" for e in VALIDATOR.iter_errors(env)]
 
@@ -469,6 +490,7 @@ def test_steer_avoid_blocks_repeat_without_killswitch_preserves_on_zero_cmd_retr
         provider = ScriptedProvider()
         brain = s.brain(model=provider)
         brain.decider = FakeDecider({"risk": 0, "step_done": 0.9})
+        _screen_moves(brain)
         brain.cfg.whole_screen = False
         avoid_during_retry: list[str | None] = []
 
@@ -589,6 +611,7 @@ def test_brain_run_races_early_done_against_steer_and_cancels_pre_steer_turn():
             early_cancelled = True
             raise
 
+    _screen_moves(brain)
     brain._early_done = slow_early_done
 
     async def run():
@@ -775,6 +798,7 @@ def test_steer_avoid_survives_skipped_only_and_wait_only_turns():
         return await orig_exec(cmd, frame)
 
     brain.executor.execute = record_exec
+    _screen_moves(brain)
     seen_epochs: list[tuple[int, int]] = []
     orig_settle = brain._settle
 
@@ -818,6 +842,7 @@ def test_steer_does_not_block_click_after_non_click_mutating_action():
         return await orig_exec(cmd, frame)
 
     brain.executor.execute = record_exec
+    _screen_moves(brain)
     orig_settle = brain._settle
 
     async def settle_and_steer():

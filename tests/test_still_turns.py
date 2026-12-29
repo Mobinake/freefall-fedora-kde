@@ -152,7 +152,7 @@ def test_a_spoken_correction_starts_the_count_over(monkeypatch):
 
     # Clicks at a new place every turn: recover.py would skip a copy of a
     # click that changed nothing, and a skipped line never reaches on_turn.
-    turns = [[f"click {10 + 5 * i} 10"] for i in range(10)]
+    turns = [[f"click {10 + 10 * i} 10"] for i in range(10)]
     result, _, seen = run_turns(monkeypatch, turns, max_turns=10, on_turn=correct)
     assert result.status == "stuck" and len(seen) == 2 + STILL_TURNS_LIMIT
 
@@ -163,7 +163,7 @@ def test_a_takeover_starts_the_count_over(monkeypatch):
         if turn == 3:
             brain.interrupt("user input")
 
-    turns = [[f"click {10 + 5 * i} 10"] for i in range(10)]  # as above: no copy for recover.py to skip
+    turns = [[f"click {10 + 10 * i} 10"] for i in range(10)]  # as above: no copy for recover.py to skip
     result, _, seen = run_turns(monkeypatch, turns, max_turns=10, on_turn=take_over)
     assert result.status == "stuck" and len(seen) == 3 + STILL_TURNS_LIMIT
 
