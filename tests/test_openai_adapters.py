@@ -29,9 +29,6 @@ def mock_http(handler):
     with (
         patch("httpx.AsyncClient", return_value=client),
         patch("freefall.providers._http.client", return_value=client),
-        patch("freefall.decide.openai_decisions.client", return_value=client),
-        patch("freefall.decide.nemotron.client", return_value=client),
-        patch("freefall.decide.jev.client", return_value=client),
     ):
         yield client
 

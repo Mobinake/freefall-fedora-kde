@@ -16,10 +16,9 @@ class DeepSeekProvider(OpenAICompatibleProvider):
     vendor = "deepseek"
 
     def __init__(self, model: str, api_key: str | None, base_url: str):
-        super().__init__(model, api_key, base_url)
         # Asked for pixels, deepseek-flash often misses vertically; on the
         # 0-1000 grid it lands on the target.
-        self.coordinate_space = NORM1000
+        super().__init__(model, api_key, base_url, coordinate_space=NORM1000)
 
     def headers(self) -> dict[str, str]:
         if not self._key:

@@ -204,8 +204,7 @@ def _make_hosted_decider(kind: str, base_url: str = "https://decisions-gateway.e
 def _mock_decider_reply(reply_fn):
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(reply_fn))
     with (
-        patch("freefall.decide.openai_decisions.client", return_value=mock_client),
-        patch("freefall.decide.jev.client", return_value=mock_client),
+        patch("freefall.providers._http.client", return_value=mock_client),
     ):
         try:
             yield

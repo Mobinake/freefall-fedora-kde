@@ -62,7 +62,7 @@ def _make_brain(script, decider=None, *, platform="linux", **cfg):
 @contextmanager
 def _mock_jev_http(handler):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    with patch("freefall.decide.jev.client", return_value=client):
+    with patch("freefall.providers._http.client", return_value=client):
         yield client
 
 

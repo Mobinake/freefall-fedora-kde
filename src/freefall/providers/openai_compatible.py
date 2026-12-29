@@ -60,6 +60,7 @@ class OpenAICompatibleProvider:
         vendor: str | None = None,
         think_off: bool = False,
         reasoning_effort: str = "",
+        coordinate_space: str | None = None,
     ):
         if vendor:
             self.vendor = vendor
@@ -74,7 +75,7 @@ class OpenAICompatibleProvider:
         self._key = api_key
         self.base_url = base_url
         self.timing = StreamTiming()
-        self.coordinate_space = model_space(model)
+        self.coordinate_space = coordinate_space or model_space(model)
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
