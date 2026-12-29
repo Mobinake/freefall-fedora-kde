@@ -142,7 +142,31 @@ FREEFALL_PII_REDACTION=on ./.scratch/appimage/Freefall-x86_64.AppImage --text "d
 
 ## Quick Start (Fedora 45 KDE Plasma)
 
-### Runtime package
+### Native Fedora 45 RPM / COPR Packaging
+
+Build native `.rpm` and self-contained `.src.rpm` packages cleanly inside a `fedora:45` container (no host `/usr/` or user config changes; outputs under `.scratch/rpm/`):
+
+```bash
+./clients/linux/packaging/rpm/build-rpm.sh
+```
+
+The RPM (`clients/linux/packaging/rpm/freefall-fedora-kde.spec`) compiles `freefall-linux` with `--locked --release --features pipewire` (including `eis`), installs `/usr/bin/freefall-linux`, `/usr/bin/freefall-gui`, `/usr/share/applications/ai.freefall.app.desktop` (`Exec=/usr/bin/freefall-gui`), hicolor icons (`32..512` + `scalable/apps/freefall.svg`), `/usr/share/freefall/pipewire/freefall-aec.conf`, the `freefall` Python package, and the PySide6 GUI modules, and declares native Fedora runtime dependencies (`pipewire-libs`, `xdg-desktop-portal-kde`, `at-spi2-core`, `qt6-qtwayland`, `layer-shell-qt`, `python3-pyside6`, `wl-clipboard`).
+
+```bash
+# Install the built RPM on Fedora 45
+sudo dnf install ./.scratch/rpm/freefall-fedora-kde-*.x86_64.rpm
+
+# Optional: copy the PipeWire WebRTC AEC template to your user PipeWire config
+mkdir -p ~/.config/pipewire/pipewire.conf.d
+cp /usr/share/freefall/pipewire/freefall-aec.conf ~/.config/pipewire/pipewire.conf.d/
+systemctl --user restart pipewire
+```
+
+For Fedora COPR or mock rebuilds, the generated `.src.rpm` bundles vendored Cargo crates (`--with vendor`, enabled by default) for offline builds; pass `--no-vendor` to `build-rpm.sh` (or `--without vendor` to `rpmbuild`) when building with network access.
+
+`build-appimage.sh` remains available as the portable secondary artifact.
+
+### Runtime package (AppImage)
 
 ```bash
 sudo dnf install pipewire-libs xdg-desktop-portal-kde at-spi2-core
