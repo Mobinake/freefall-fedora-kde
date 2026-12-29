@@ -85,7 +85,6 @@ from ..providers.base import (
 )
 from ..redact import error_text, redact, redact_value, safe_error, scrub_long_tokens
 from . import (
-    done_plan,
     done_proof,
     done_recheck,
     first_press,
@@ -96,8 +95,8 @@ from . import (
     settle,
     start_launch,
     table_proof,
+    zoom_grounding,
 )
-from . import tips as app_tips
 from .redraw import REDRAW_QUIET_S, REDRAW_WAIT_S, band_changed
 from ..safety.gate import (
     ALWAYS_ASK_NAMES,
@@ -619,7 +618,6 @@ DRIVE_OPENED = (
     "Do not call open again for the same target; wait briefly or continue once it is visible, or write "
     "done if opening it was the task."
 )
-OPEN_GUARD_TURNS = 2
 MAX_SAME_OPEN_PER_TASK = 2
 CLICK_JITTER_PX = 8
 CLICK_MOVED_REPEAT_WARN = 5
@@ -1774,70 +1772,6 @@ ADMITS_FAILURE_ERROR = "model said done, but its own summary says the task was n
 REWORDED_DONE_ERROR = (
     "model said done after its own summary said the task was not done, and nothing ran since, so the task was not done"
 )
-# A second done after the written done went back because an ad plays in the
-# player (done_proof.AD_PLAYING), while the newest table still shows the ad's
-# mark beside it (_still_sent_back): held, not ended, at most AD_HOLDS_MAX
-# times per run, with the way through (_ad_hold_note). Runs wrote done again
-# after a single short wait with the ad still on (0:02 of 0:06, "1 of 3") and
-# ended unverified. Past the cap, the same-reason end applies as before.
-AD_HOLDS_MAX = 3
-AD_WAIT_ALL_S = 30  # the waits suggested when the table shows no ad length
-AD_HOLD_SKIP = (
-    'You wrote done again, but the ad is still playing in the player. Press #{n} ("{name}") to skip it, then '
-    "write done once the ad mark beside the player is gone. Do not press play or pause: that only holds the ad."
-)
-AD_HOLD_WAIT = (
-    "You wrote done again, but the ad is still playing in the player{left}. Wait it out in steps: write wait 5000, "
-    "then look at the player again, for up to {total} s in all, and write done once the ad mark beside the player "
-    "is gone. Do not press play or pause: that only holds the ad."
-)
-# The ad is paused (the player's button reads Play): waiting never ends it.
-AD_HOLD_PAUSED = (
-    'You wrote done again, but the ad in the player is paused (its button #{n} reads "{name}"), so it will not '
-    "end by itself. Press #{n} once to let it run, then wait it out in steps (write wait 5000) and write done once "
-    "the ad mark beside the player is gone."
-)
-# A Skip control of an ad ("Skip", "Skip Ad", "Skip ads"), never the page's
-# "Skip navigation" link.
-_SKIP_AD = re.compile(r"^\s*skip(?:\s+ads?)?\b(?!\s*(?:navigation|to\b))", re.I)
-# The player's time: "0:02 / 0:15", or "0 Minutes 2 Seconds of 0 Minutes 6 Seconds".
-_CLOCK_PAIR = re.compile(r"\b(?:(\d+):)?(\d{1,2}):(\d{2})\s*/\s*(?:(\d+):)?(\d{1,2}):(\d{2})\b")
-_SPOKEN_PAIR = re.compile(
-    r"(?:(\d+) Hours? )?(\d+) Minutes? (\d+) Seconds? of (?:(\d+) Hours? )?(\d+) Minutes? (\d+) Seconds?", re.I
-)
-
-
-def _ad_skip_row(rows: dict) -> tuple[int, str] | None:
-    """The row number and name of an enabled Skip control of an ad
-    (_SKIP_AD), or None."""
-    for n, el in rows.items():
-        name = element_name(el) if isinstance(el, dict) else ""
-        if (
-            el.get("role") in ("AXButton", "button")
-            and name
-            and _SKIP_AD.match(name)
-            and el.get("enabled") is not False
-        ):
-            return n, name.strip()[:40]
-    return None
-
-
-def _ad_time_left(rows: Iterable[dict]) -> tuple[str, int] | None:
-    """The player's time as a row shows it, and the seconds left of it
-    (at least 1), or None when no row shows one."""
-    for el in rows:
-        texts = [*element_names(el), str(el.get("value") or "")] if isinstance(el, dict) else []
-        for name in texts:
-            m = _CLOCK_PAIR.search(name) or _SPOKEN_PAIR.search(name)
-            if not m:
-                continue
-            g = [int(x or 0) for x in m.groups()]
-            now, total = g[0] * 3600 + g[1] * 60 + g[2], g[3] * 3600 + g[4] * 60 + g[5]
-            if total <= 0 or now > total:
-                continue
-            shown = f"{now // 60}:{now % 60:02d} of {total // 60}:{total % 60:02d}"
-            return shown, max(1, total - now)
-    return None
 
 
 def admits_failure(summary: str, task: str) -> str | None:
@@ -2228,23 +2162,6 @@ NOT_CONTROLS = frozenset({"statictext", "text", "image", "group", "heading"})
 # (Calendar's calendar popup in a test run: pressed four turns running while it
 # already read Home). Its value is named, once per line and task.
 POPUP_ROLES = frozenset({"popupbutton", "menubutton"})
-# A press that would pause the ad in a play task (press k, or press #N on
-# the player's button, while that button reads Pause) when this turn's table
-# shows the ad's mark beside the player (done_proof.ad_playing), from the
-# first turn the mark shows, not only after the done send-back
-# (_ad_player_press). Pausing never skips the ad: runs paused it before
-# writing done (its timer then stood at 0:02 until max_turns) or pressed it
-# again and again after. A press while the button reads Play (the ad is paused
-# or has not started) runs: it lets the ad go on. Refused before the gate;
-# the lines after it run.
-AD_PLAYER_PRESS = (
-    "{line} was not run: an ad is playing in the player, and pausing it only holds it, so the video starts "
-    "later. Let it run: wait it out (write wait <ms>, from the time the player shows), or press its Skip button "
-    "when one is listed."
-)
-# After the ad send-back, the first turn whose table lists the ad's Skip
-# button (_ad_skip_note): runs pressed other rows while it was listed.
-AD_SKIP_LISTED = 'The ad\'s Skip button is listed now: press #{n} ("{name}") to skip the ad.'
 # A send task's first turn whose table lists Mail's Undo Send button after a
 # confirmed send line (_undo_send_note). mail-005: the message went out, the
 # Sent list did not show it yet, and the planner wrote a second message and
@@ -2981,7 +2898,6 @@ class Brain:
         self._not_found_refused = False  # reset by each run (not_found_unlooked)
         self._stale_done_seq: int | None = None  # reset by each run (_verify_done: sent back once per input)
         self._run_seq0: int | None = None  # the newest frame's seq when the run started (_frames_streaming)
-        self._reply_prose: list[list[str]] = []  # each planner reply's prose this run (done_plan)
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
@@ -3088,7 +3004,6 @@ class Brain:
         self._slider_drag: tuple[str, int, dict] | None = None  # (line, #N, row) of the last drag onto a slider
         self._reminders_noted: str | None = None  # the task REMINDERS_DATE_NOTE was given for
         self._quick_event_noted: str | None = None  # the task QUICK_EVENT_NOTE was given for
-        self._tips_given: set[tuple[str, str]] = set()  # (task, note module) pairs brain.tips gave
         self._sent_noted: str | None = None  # the task SENT_ONCE_NOTE was given for
         self._slider_told: set[str] = set()  # sliders (by name) whose drag note was given in this task
         self._help_search_told = False  # HELP_SEARCH_NOTE was given in this task
@@ -3216,11 +3131,13 @@ class Brain:
         self._held_confirm = False  # this turn holds a line the gate will ask about (_note_held_confirm)
         self._sent_claim_told = False  # a not-sent claim went back once (done_proof.sent_evidence)
         self._sent_back_why: str | None = None  # the reason it went back with
-        self._play_state_at_send_back = False  # done_proof.play_state held on the table it went back on
         self._headline_sent_back = False  # a done quoting the page name as its headline went back once
-        self._ad_sent_back = False  # that send-back was for an ad in the player (done_proof.AD_PLAYING)
-        self._ad_skip_told = False  # AD_SKIP_LISTED was given in this run
         self._undo_send_told = False  # UNDO_SEND_NOTE was given in this run
+        self._turn_zoom_candidate: Command | None = None
+        self._turn_zoom_low_confidence = False
+        self._zoom_consecutive = 0
+        self._zoom_target_attempts: dict[tuple[str, int, int], int] = {}
+        self._zoom_refining = False
         self._answered = False  # an answer line ran since the last refused draw-only done
         self._draw_refused = False  # a done after only drawings was refused in this run
         self._ran_action = False  # an action (click, type, press, ...) ran in this run
@@ -3281,12 +3198,7 @@ class Brain:
             return True
         if norm == self._last_turn_open:
             return True
-        return (
-            self._last_open_target == norm
-            and self._last_open_turn is not None
-            and self._turn_no - self._last_open_turn <= OPEN_GUARD_TURNS
-            and self._app_check() is None
-        )
+        return self._last_open_target == norm and self._app_check() is None
 
     def _matches_steered_avoid(self, cmd: Command) -> bool:
         avoid = self._steered_avoid_action
@@ -4509,43 +4421,6 @@ class Brain:
             return None
         return MAIL_BODY_CLICK.format(line=cmd.as_written, n=n)
 
-    def _ad_player_press(self, cmd: Command) -> str | None:
-        """AD_PLAYER_PRESS for a press that would pause the ad: press #N on
-        the player's button while it reads Pause, or press k while the
-        table's player button reads Pause, when this turn's table shows the
-        ad's mark beside the player in a play task (done_proof.ad_playing).
-        A press while the button reads Play runs. None otherwise (and always
-        once the mark is gone)."""
-        if self.table is None:
-            return None
-        rows = list(self.table.elements.values())
-        if cmd.verb == "el_press":
-            if table_proof.player_state(cmd.args.get("element")) != "pause":
-                return None
-        elif cmd.verb == "press" and [str(k).lower() for k in cmd.args.get("keys", ())] == ["k"]:
-            if not any(table_proof.player_state(el) == "pause" for el in rows):
-                return None
-        else:
-            return None
-        if done_proof.ad_playing(self.task or "", rows) is None:
-            return None
-        return AD_PLAYER_PRESS.format(line=cmd.as_written)
-
-    def _ad_skip_note(self, table: ElementTable | None) -> str | None:
-        """AD_SKIP_LISTED once per run: the first turn whose table lists the
-        ad's Skip button while the ad mark shows, before any send-back too
-        (real-202: Skip was listed from turn 5 with "Sponsored"
-        beside the player; the planner waited 3, 3 and 5 s and pressed the
-        title, the early done was refused for the ad, never a written one, so
-        the note never came and the run ran out of turns)."""
-        if self._ad_skip_told or table is None:
-            return None
-        skip = _ad_skip_row(table.elements)
-        if skip is None or done_proof.ad_playing(self.task or "", list(table.elements.values())) is None:
-            return None
-        self._ad_skip_told = True
-        return AD_SKIP_LISTED.format(n=skip[0], name=skip[1])
-
     def _undo_send_note(self, table: ElementTable | None) -> str | None:
         """UNDO_SEND_NOTE once per run: the first turn of a send task
         (_send_task_judged) whose table lists a button named Undo Send, after
@@ -4628,14 +4503,6 @@ class Brain:
         self._sent_noted = self.task
         when = f"turn {earlier[0]}" if earlier[0] >= 1 else "an earlier step"
         return SENT_ONCE_NOTE.format(when=when)
-
-    def _app_tips(self, table: ElementTable | None) -> list[str]:
-        """The built-in app notes this turn's table calls for (brain.tips),
-        each once per task. The lines they read are this task's only: none
-        when the record spans another task's text."""
-        rec = table_proof.record_for(self)
-        lines = list(rec.lines) if rec.same_task(self.task or "") else []
-        return app_tips.due(self.task, table, lines, self._tips_given)
 
     def _reminders_date_note(self, table: ElementTable | None) -> str | None:
         """REMINDERS_DATE_NOTE once per task, on the first turn whose table is
@@ -7747,23 +7614,6 @@ class Brain:
             self._log("refused_before_gate", line=cmd.as_written, why=why[:120])
             self._finish_timing(timing)
             return
-        if not self._releasing and (why := self._ad_player_press(cmd)) is not None:
-            # Refused before the gate; only this line: a wait or a Skip press
-            # after it is what the note asks for.
-            self._not_run(cmd)
-            if assessment is not None:
-                assessment.cancel()
-            await self.gate.finalize(cmd, Verdict("deny", "refused before the gate"))
-            timing.dispatched_t = self.clock.now()
-            timing.extra["verdict"] = "deny"
-            timing.extra["repeat_skipped"] = True
-            self._note_element(cmd, "skipped: an ad is playing; play or pause only holds it")
-            if why not in self.feedback:
-                self.feedback.append(why)
-            self.print(f"  SKIPPED {cmd.raw}: {why[:80]}")
-            self._log("refused_before_gate", line=cmd.as_written, why=why[:120])
-            self._finish_timing(timing)
-            return
         if not self._releasing and (why := await self._edge_press(cmd, frame)) is not None:
             # Refused before the gate with the lines after it: they were
             # planned on the page the press would have opened.
@@ -8595,6 +8445,20 @@ class Brain:
             sy = cmd.args.get("y", cmd.args.get("y1"))
             if isinstance(sx, (int, float)) and isinstance(sy, (int, float)):
                 self._turn_last_spatial_xy = (int(round(sx)), int(round(sy)))
+        if not self._zoom_refining and res.error is None:
+            if (
+                cmd.verb in zoom_grounding.ZOOM_ACTION_VERBS
+                and cmd.args.get("element") is None
+                and isinstance(cmd.args.get("x"), (int, float))
+                and isinstance(cmd.args.get("y"), (int, float))
+            ):
+                self._turn_zoom_candidate = cmd
+                self._turn_zoom_low_confidence = bool(
+                    isinstance(res.observed, dict) and res.observed.get("low_confidence")
+                )
+            elif cmd.verb in MUTATING:
+                self._turn_zoom_candidate = None
+                self._turn_zoom_low_confidence = False
         self._turn_hist_actions.append(self._safe_history_line(cmd))
         self._turn_hist_verbs.append(cmd.verb)
         if cmd.verb in OS_VERBS:
@@ -9090,8 +8954,6 @@ class Brain:
             # The page the run started on, from its first table (done_state.page_left);
             # "" when that table shows no address: never judged.
             self._start_url = done_state.page_url(list(table.elements.values())) or ""
-        if (skip_note := self._ad_skip_note(table)) is not None:
-            self.feedback.append(skip_note)
         if (undo_note := self._undo_send_note(table)) is not None:
             self.feedback.append(undo_note)
         if (slider_note := self._slider_drag_note(table)) is not None:
@@ -9100,7 +8962,6 @@ class Brain:
             self.feedback.append(reminders_note)
         if (quick_note := self._quick_event_note(table)) is not None:
             self.feedback.append(quick_note)
-        self.feedback.extend(self._app_tips(table))
         if (sent_note := self._sent_note()) is not None:
             self.feedback.append(sent_note)
         self._renumber_stale_hints(table)
@@ -9559,7 +9420,6 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
-        self._reply_prose.append(list(parser.prose[-5:]))
         if self.visual_ring is not None and not visual_recorded:
             visual_recorded = True
             req_start = getattr(pt, "request_start", None)
@@ -11918,15 +11778,12 @@ class Brain:
             self._log("done_sent_back_failed", error=type(exc).__name__)
             return None
 
-    async def _written_done_check(
-        self, answer: str = "", play_only: bool = False, *, early: bool = False
-    ) -> str | None:
+    async def _written_done_check(self, answer: str = "", *, early: bool = False) -> str | None:
         """done_proof.written_done_check on the newest frame's element table
         and the table the run's first line was planned on; None when there is
         nothing to say (or no frame). `answer`: the done's summary and what
-        this run answered or said. Never asks a model. `play_only`: only
-        the play-state reasons (done_proof.play_state), on the newest table.
-        `early`: before an early done (done_proof.written_done_check)."""
+        this run answered or said. Never asks a model. `early`: before an
+        early done (done_proof.written_done_check)."""
         frame = self.ring.newest()
         lines = list(table_proof.record_for(self).lines)
         if frame is None or not (lines or answer.strip()):
@@ -11963,84 +11820,22 @@ class Brain:
         rows_after = list(after.elements.values()) if after is not None and after.frame_seq >= frame.seq else None
         first = next((r.table for r in sorted(lines, key=lambda r: r.turn) if r.table is not None), None)
         rows_before = list(first.elements.values()) if first is not None else None
-        if rows_after is not None and table_proof.pause_proved(self.task or "", lines, rows_after):
-            return None  # the table proves it: _verify_done keeps it
-        if rows_after is None and not early and (stale := self._table_since_last_action(frame)) is not None:
-            # The newest frame's table has not come (a playing video outruns
-            # it: real-202 p1 and p3 passed an ad this way, every check
-            # skipped). The play-state reasons are read on the latest table
-            # taken after the last action; only to send back, never to keep.
-            try:
-                why = done_proof.play_state(self.task or "", list(stale.elements.values()))
-            except Exception as exc:  # a bug in a check never ends the run
-                self._log("done_sent_back_failed", error=type(exc).__name__)
-                why = None
-            if why is not None:
-                self._log("done_check_stale_table", seq=stale.frame_seq, newest=frame.seq, reason=why)
-                return why
-        if not play_only and (why := await self._typed_behind_at_done()) is not None:
+        if (why := await self._typed_behind_at_done()) is not None:
             # real-341: the text went into Untitled behind
             # Untitled 2 in front; the done said it was in the new document.
             self._log("done_check_typed_behind", reason=why)
             return why
         try:
-            if play_only:
-                return done_proof.play_state(self.task or "", rows_after) if rows_after is not None else None
             return done_proof.written_done_check(self.task or "", lines, rows_after, rows_before, answer, early=early)
         except Exception as exc:  # a bug in a check never ends the run: the done is judged as always
             self._log("done_sent_back_failed", error=type(exc).__name__)
             return None
 
-    def _table_since_last_action(self, frame: Frame) -> ElementTable | None:
-        """The latest element table when it is of `frame`'s size, read on a
-        frame newer than the ring's newest at the last action line (any, with
-        no action yet), and received or confirmed by an `unchanged` update at
-        most done_proof.STALE_TABLE_S ago; else None. Confirmed counts (real-202
-        p3): a playing ad's rows held for frames 48 to 55, sent as unchanged
-        updates, so the table's own time was over the limit while the client
-        had just read the same rows again; the ad check was skipped."""
-        t = self.elements.latest if self.elements is not None else None
-        if t is None or (t.width, t.height) != (frame.width, frame.height):
-            return None
-        if self._seq_at_mutation is not None and t.frame_seq <= self._seq_at_mutation:
-            return None
-        seen = t.confirmed_t if t.confirmed_t is not None else t.t
-        if time.monotonic() - seen > done_proof.STALE_TABLE_S:
-            return None
-        return t
-
-    def _ad_hold_note(self) -> str:
-        """AD_HOLD_SKIP when the newest table lists a Skip control of the ad,
-        else AD_HOLD_WAIT with the time left the player shows (up to
-        AD_WAIT_ALL_S), or AD_WAIT_ALL_S when it shows none."""
-        table = self.elements.latest if self.elements is not None else None
-        rows = table.elements if table is not None else {}
-        if (skip := _ad_skip_row(rows)) is not None:
-            return AD_HOLD_SKIP.format(n=skip[0], name=skip[1])
-        for n, el in rows.items():
-            if table_proof.player_state(el) == "play":
-                return AD_HOLD_PAUSED.format(n=n, name=element_name(el).strip()[:40])
-        left = _ad_time_left(rows.values())
-        if left is None:
-            return AD_HOLD_WAIT.format(left="", total=AD_WAIT_ALL_S)
-        shown, secs = left
-        return AD_HOLD_WAIT.format(left=f" (it shows {shown})", total=min(AD_WAIT_ALL_S, secs + 1))
-
     async def _still_sent_back(self) -> str | None:
         """The reason the written done was sent back with, when the newest
-        table still gives it; else None. For the player's state
-        (done_proof.PLAY_STATE_REASONS, or the play-state reasons held on the
-        send-back's table whatever reason came first) any ad or Play button
-        still shown counts: a probe found it not playing. For any other reason only the
-        same one, read as before an early done: without unpressed_commit,
-        which also fires on true dones, so step_done judges those. A
-        play-state reason the newest table gives is returned whatever came
-        first (real-202 p3: sent back for the play/pause presses, the second
-        done passed over an ad)."""
-        if self._sent_back_why in done_proof.PLAY_STATE_REASONS or self._play_state_at_send_back:
-            return await self._written_done_check(play_only=True)
-        if (why := await self._written_done_check(play_only=True)) is not None:
-            return why
+        table still gives it; else None. Read as before an early done: without
+        unpressed_commit, which also fires on true dones, so step_done judges
+        those."""
         why = await self._written_done_check(early=True)
         return why if why == self._sent_back_why else None
 
@@ -12094,53 +11889,6 @@ class Brain:
                 return 0.0
             else:
                 self._log("done_check_frame", after_input=False, seq=frame.seq)
-        rec = table_proof.record_for(self)
-        if (
-            self.elements is not None
-            and table_proof.pause_is_whole_task(self.task or "", list(rec.lines))
-            and table_proof.all_ran(self.confirmed)
-            and rec.same_task(self.task)
-            and not rec.decider_failed
-        ):
-            # A task that is only a pause, which the table proves (the player
-            # now offers Play where Pause was pressed): kept, whatever one
-            # look at the frame says (step_done answered 0.01 on a paused
-            # video). Not for a task with more to do than the pause, nor a
-            # run with a line refused, denied or asked about.
-            after = await self.elements.wait_for(frame.seq, frame.width, frame.height)
-            lines = list(rec.lines)
-            if (
-                after is not None
-                and after.frame_seq >= frame.seq
-                and table_proof.pause_proved(self.task, lines, list(after.elements.values()))
-            ):
-                self.print(f"step_done p={table_proof.PROOF_P:.2f} (the element table: the player now offers Play)")
-                self._log("done_check_table", ok=True, by="pause")
-                return table_proof.PROOF_P
-        if (
-            self.elements is not None
-            and table_proof.all_ran(self.confirmed)
-            and rec.same_task(self.task)
-            and (after := await self.elements.wait_for(frame.seq, frame.width, frame.height)) is not None
-            and after.frame_seq >= frame.seq
-            and table_proof.search_proved(
-                self.task or "",
-                list(rec.lines),
-                list(after.elements.values()),
-                # the table the run started on: its host and its address
-                next(
-                    (list(r.table.elements.values()) for r in sorted(rec.lines, key=lambda r: r.turn) if r.table),
-                    None,
-                ),
-            )
-        ):
-            # A search task whose results address holds the asked words: kept,
-            # though the page's own field may be empty (real-026: step_done
-            # 0.37 on a drawn results page). Only a reason to keep the done;
-            # a search the address does not prove goes to step_done as before.
-            self.print(f"step_done p={table_proof.PROOF_P:.2f} (the address field shows results for the search)")
-            self._log("done_check_table", ok=True, by="search")
-            return table_proof.PROOF_P
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self._judged_task()}\nExpected effect: {summary}"
@@ -12221,6 +11969,202 @@ class Brain:
             self._still_streak, self._prev_turn_lines = 0, None
         return None
 
+    @staticmethod
+    def _zoom_target_key(cmd: Command) -> tuple[str, int, int]:
+        x = int(round(float(cmd.args["x"])))
+        y = int(round(float(cmd.args["y"])))
+        step = max(1, CLICK_JITTER_PX * 2)
+        return (cmd.verb, x // step, y // step)
+
+    @staticmethod
+    def _format_zoom_command(verb: str, rx: int, ry: int, original: Command) -> str:
+        if verb == "click":
+            parts = ["click", str(rx), str(ry)]
+            button = original.args.get("button")
+            if button and button != "left":
+                parts.append(str(button))
+            count = original.args.get("count")
+            if isinstance(count, int) and count > 1:
+                parts.append(str(count))
+            return " ".join(parts)
+        return f"double {rx} {ry}"
+
+    async def _query_zoom_model(
+        self,
+        crop: zoom_grounding.ZoomCrop,
+        cmd: Command,
+        attempt_xy_zoom: tuple[int, int],
+    ) -> str:
+        """Run one compact stateless provider query on the 2x zoomed crop."""
+        if not getattr(self.provider, "supports_images", True):
+            return ""
+        messages = zoom_grounding.build_zoom_messages(
+            self.task or "",
+            cmd.as_written,
+            crop,
+            attempt_xy_zoom,
+        )
+        crop_frame = Frame(
+            jpeg=crop.jpeg,
+            width=crop.zoom_size[0],
+            height=crop.zoom_size[1],
+            t=self.clock.now(),
+            label="zoom 2x refinement crop",
+        )
+        parts: list[str] = []
+        stream = self.provider.stream(messages, images=[crop_frame], max_tokens=64)
+        try:
+            async with asyncio.timeout(zoom_grounding.ZOOM_QUERY_TIMEOUT_S):
+                async for chunk in stream:
+                    if self.killswitch.stopped or self._steer_event.is_set():
+                        break
+                    if chunk:
+                        parts.append(chunk)
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass  # why: closing a finished or aborted zoom stream must not mask the turn outcome
+        return "".join(parts)
+
+    async def _maybe_zoom_refine(self, turn: int, before_frame: Frame | None) -> bool:
+        """Perform at most one coarse-to-fine 2x zoom click refinement when a pixel click misses."""
+        cmd = self._turn_zoom_candidate
+        low_conf = self._turn_zoom_low_confidence
+        self._turn_zoom_candidate = None
+        self._turn_zoom_low_confidence = False
+        if cmd is None or self._zoom_refining:
+            return False
+
+        after_frame = self.ring.newest() if hasattr(self.ring, "newest") else None
+        changed_rect = (after_frame.meta or {}).get("changed_rect") if after_frame is not None else None
+        target_key = self._zoom_target_key(cmd)
+        attempts = max(self._zoom_consecutive, self._zoom_target_attempts.get(target_key, 0))
+
+        # why: reset consecutive miss counter once a pixel click visibly moves the screen.
+        if (
+            not low_conf
+            and isinstance(changed_rect, list)
+            and len(changed_rect) == 4
+            and all(isinstance(v, (int, float)) for v in changed_rect)
+            and changed_rect[2] > 0
+            and changed_rect[3] > 0
+        ):
+            self._zoom_consecutive = 0
+            self._zoom_target_attempts.clear()
+            return False
+
+        source_frame = after_frame if (after_frame is not None and after_frame.jpeg) else before_frame
+        if not zoom_grounding.should_zoom_refine(
+            verb=cmd.verb,
+            changed_rect=changed_rect,
+            low_confidence=low_conf,
+            attempts=attempts,
+            stopped=self.killswitch.stopped or self._steer_event.is_set(),
+            has_frame=source_frame is not None and bool(source_frame.jpeg),
+            is_pixel_action=cmd.args.get("element") is None,
+        ):
+            return False
+
+        assert source_frame is not None
+        fx = float(cmd.args["x"])
+        fy = float(cmd.args["y"])
+        frame_size = (source_frame.width, source_frame.height)
+        crop = zoom_grounding.make_zoom_crop(source_frame.jpeg, (fx, fy), frame_size)
+        if crop is None:
+            self._log("zoom_grounding", turn=turn, status="skipped", reason="crop_failed", original_xy=[fx, fy])
+            return False
+
+        # why: charge the 1-shot cap before querying so consecutive misses never loop.
+        self._zoom_consecutive += 1
+        self._zoom_target_attempts[target_key] = self._zoom_target_attempts.get(target_key, 0) + 1
+        attempt_xy_zoom = zoom_grounding.frame_to_zoom_point(fx, fy, crop)
+        reason = "low_confidence" if low_conf else "empty_changed_rect"
+
+        try:
+            reply = await self._query_zoom_model(crop, cmd, attempt_xy_zoom)
+        except Exception as exc:
+            self._log(
+                "zoom_grounding",
+                turn=turn,
+                status="error",
+                reason=reason,
+                error=type(exc).__name__,
+                original_xy=[int(round(fx)), int(round(fy))],
+                crop_rect=list(crop.crop_rect),
+                zoom_size=list(crop.zoom_size),
+                scale=crop.scale,
+            )
+            return False
+
+        if self.killswitch.stopped or self._steer_event.is_set():
+            self._log("zoom_grounding", turn=turn, status="skipped", reason="stopped")
+            return False
+
+        parsed = zoom_grounding.parse_zoom_action(reply, crop)
+        if parsed is None:
+            self._log(
+                "zoom_grounding",
+                turn=turn,
+                status="no_action",
+                reason=reason,
+                original_xy=[int(round(fx)), int(round(fy))],
+                crop_rect=list(crop.crop_rect),
+                zoom_size=list(crop.zoom_size),
+                scale=crop.scale,
+            )
+            return False
+
+        rverb, zx, zy = parsed
+        rx, ry = zoom_grounding.remap_zoom_point(zx, zy, crop, frame_size)
+        refined_line = self._format_zoom_command(rverb, rx, ry, cmd)
+        refined_cmd = parse_line(refined_line, width=frame_size[0], height=frame_size[1])
+        if not isinstance(refined_cmd, Command):
+            self._log("zoom_grounding", turn=turn, status="skipped", reason="parse_failed", refined_cmd=refined_line)
+            return False
+
+        # why: prevent a refined click from immediately re-triggering another zoom pass on the same miss.
+        self._zoom_target_attempts[self._zoom_target_key(refined_cmd)] = (
+            self._zoom_target_attempts.get(self._zoom_target_key(refined_cmd), 0) + 1
+        )
+        now = self.clock.now()
+        timing = ActionTiming(
+            turn=turn,
+            index=0,
+            command=refined_cmd.raw,
+            frame_t=source_frame.t,
+            request_t=now,
+            headers_t=now,
+            line_start_t=now,
+            line_done_t=now,
+        )
+        timing.extra["zoom_grounding"] = True
+        timing.extra["zoom_crop_rect"] = list(crop.crop_rect)
+        timing.extra["zoom_scale"] = crop.scale
+        timing.extra["zoom_reason"] = reason
+
+        self._log(
+            "zoom_grounding",
+            turn=turn,
+            status="refined",
+            reason=reason,
+            original_xy=[int(round(fx)), int(round(fy))],
+            refined_xy=[rx, ry],
+            refined_cmd=refined_cmd.as_written,
+            crop_rect=list(crop.crop_rect),
+            zoom_size=list(crop.zoom_size),
+            scale=crop.scale,
+        )
+        self._zoom_refining = True
+        try:
+            # why: route refined coordinates through the normal SafetyGate path inside _dispatch.
+            await self._dispatch(refined_cmd, timing, source_frame, None, None)
+        finally:
+            self._zoom_refining = False
+        return True
+
     # -------------------------------------------------------------------- run
     async def run(self, task: str, *, under_lock: Callable[[], None] | None = None) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
@@ -12272,19 +12216,19 @@ class Brain:
         first = self.ring.newest()
         self._run_seq0 = first.seq if first is not None else None  # per run (_frames_streaming)
         self._hold_point_refusals, self._forget_pointer = 0, False  # per run (HOLD_POINT_RECOVERIES)
-        self._reply_prose = []  # per run (done_plan)
         self._recover = recover.Recover(background=self.cfg.background)
         self._admit_sent_back, self._admit_mark = False, len(self.acted)  # per run, as the send-back
         self._done_sent_back, self._sent_back_why = False, None  # per run
         self._compose_told, self._sent_claim_told = set(), False  # per run
         self._answer_said = False  # per run
         self._claimed_done: str | None = None  # the planner's latest written done, per run
-        self._play_state_at_send_back = False
-        self._ad_holds = 0  # second dones held while the ad still played (AD_HOLDS_MAX)
         self._headline_sent_back = False  # per run (done_proof.headline_is_page_name)
-        self._ad_sent_back = False  # per run
-        self._ad_skip_told = False  # AD_SKIP_LISTED was given in this run
         self._undo_send_told = False  # UNDO_SEND_NOTE was given in this run
+        self._turn_zoom_candidate = None
+        self._turn_zoom_low_confidence = False
+        self._zoom_consecutive = 0
+        self._zoom_target_attempts = {}
+        self._zoom_refining = False
         self._event_closed_by_key = False  # per run (_calendar_escape): a past task's key refuses no done
         start = self.clock.now()
         if self.tasks.active() is None:
@@ -12452,6 +12396,8 @@ class Brain:
             self._model_failed = False
             self._turn_commands = 0
             self._turn_replanned = False
+            self._turn_zoom_candidate = None
+            self._turn_zoom_low_confidence = False
             self._held_confirm = False  # per turn (_note_held_confirm)
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
@@ -12575,19 +12521,6 @@ class Brain:
                     self.feedback.append(
                         SELECT_ALL_WIPE_FEEDBACK if why == SELECT_ALL_WIPE else MOVE_NEVER_RAN_FEEDBACK
                     )
-                if (
-                    done
-                    and not self.killswitch.stopped
-                    and table_proof.decided_by(self) != "table_proof"
-                    and (why := done_plan.pending_step(self._reply_prose))
-                ):
-                    # step_done alone said done while the planner's latest
-                    # words name a step it has not run (it will check the
-                    # result, or a part is not set yet). The turn already
-                    # planned runs instead (done_plan).
-                    done = False
-                    self.print(f"early done refused: {why}")
-                    self._log("early_done_refused", turn=turn, p=p, reason=why)
                 timed_out = self.clock.now() - start > self.cfg.max_seconds
                 if self.killswitch.stopped or done or timed_out:
                     # The turn's lines are still held: drop them unrun.
@@ -12942,13 +12875,6 @@ class Brain:
                     # Once per run: the planner hears why the done looks
                     # unfinished and goes on; a second done is judged as always.
                     self._done_sent_back, self._sent_back_why = True, why
-                    # Another reason may come first (an unbacked answer) while
-                    # an ad shows: note the player's state on that table too.
-                    self._play_state_at_send_back = (
-                        why in done_proof.PLAY_STATE_REASONS
-                        or await self._written_done_check(play_only=True) is not None
-                    )
-                    self._ad_sent_back = why == done_proof.AD_PLAYING
                     self.print(f"done sent back once: {why}")
                     self._log("done_sent_back", turn=turn, reason=why)
                     self.feedback.append(
@@ -12966,15 +12892,6 @@ class Brain:
                     # Sent back once, and the newest table still gives the
                     # reason: the second done is not taken on its word
                     # (_still_sent_back).
-                    if why == done_proof.AD_PLAYING and self._ad_holds < AD_HOLDS_MAX and turn < self.cfg.max_turns:
-                        # The ad is still on: held, with the way through, not
-                        # ended; the next done is judged the same way.
-                        self._ad_holds += 1
-                        self.print(f"done held ({self._ad_holds} of {AD_HOLDS_MAX}): {why}")
-                        self._log("done_held", turn=turn, reason=why, holds=self._ad_holds)
-                        self.feedback.append(self._ad_hold_note())
-                        self._done_summary = None
-                        continue
                     self.print(f"done refused: {why}")
                     self._log("done_check", ok=False, reason=why)
                     result.status, result.summary = "unverified", summary
@@ -13084,6 +13001,8 @@ class Brain:
             # Let the screen react before the next observation.
             await self._settle()
             hist_frame = getattr(self, "_turn_history_frame", None)
+            if await self._maybe_zoom_refine(turn, hist_frame):
+                await self._settle()
             if hist_frame is not None and not self._turn_history_finalized:
                 self._finalize_turn_history(turn, hist_frame)
             if self._after_repeat(changes0, result):

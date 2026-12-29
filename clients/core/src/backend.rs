@@ -71,6 +71,16 @@ pub trait Capture {
     fn set_last_click(&mut self, _click: Option<([f64; 2], std::time::Instant)>) {}
 }
 
+/// Bounded read-only element tree for the active foreground window.
+#[derive(Debug, Clone)]
+pub struct ActiveWindowTree {
+    pub binding: TargetBinding,
+    pub app_name: String,
+    pub nodes: Vec<AxNode>,
+    /// True when traversal stopped early due to budget, node, element, or depth cap.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AxAction {
     Press,
@@ -105,14 +115,33 @@ pub trait Accessibility {
         false
     }
     /// Best-effort read-only element tree for the currently active foreground
-    /// application in full-screen Drive mode (`Ok(Some((binding, app_name, roots)))`),
-    /// or `Ok(None)` when unavailable or the tight time budget elapsed.
-    fn active_window_tree(
+    /// application in full-screen Drive mode, or `Ok(None)` when unavailable
+    /// or no active window could be resolved.
+    fn active_window_tree(&mut self, _region: [f64; 4], _frame: [u32; 2]) -> Result<Option<ActiveWindowTree>, String> {
+        Ok(None)
+    }
+    /// Whether this backend can answer `ax.query` point hit-test requests
+    /// (advertised as the `ax.hit` capability).
+    fn supports_hit_test(&self) -> bool {
+        false
+    }
+    /// Best-effort accessibility hit test at frame pixel `point` within the
+    /// active/bound window. Must return `None` on PID or geometry mismatch and
+    /// redact password fields to `privacy::SECURE_ROLE` with no title/label/value.
+    fn hit_at(&mut self, _point: [i64; 2], _region: [f64; 4], _frame: [u32; 2]) -> Option<AxElement> {
+        None
+    }
+    /// Optional read-back gate for `run_element`: returns `true` when the
+    /// backend confirms (or cannot disconfirm) that `element` belongs to
+    /// `target` at its validated geometry.
+    fn verify_read_back(
         &mut self,
+        _target: TargetBinding,
+        _element: &AxElement,
         _region: [f64; 4],
         _frame: [u32; 2],
-    ) -> Result<Option<(TargetBinding, String, Vec<AxNode>)>, String> {
-        Ok(None)
+    ) -> bool {
+        true
     }
 }
 

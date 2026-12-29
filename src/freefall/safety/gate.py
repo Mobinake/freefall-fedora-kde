@@ -2131,7 +2131,14 @@ def browser_address_bar(el: object, marked: bool = True) -> bool:
 # A button whose name sends (Send, Submit, Post, Reply, in the languages the
 # brain's send check reads): with one on the screen, a Return never runs as
 # address-bar navigation under the floor profile (_send_screen).
-_SEND_BUTTON = re.compile(r"\b(?:send|submit|post|reply|envoyer|enviar|senden|invia)\b", re.IGNORECASE)
+_SEND_BUTTON = re.compile(
+    r"\b(?:send|submit|post|reply|envoyer|"
+    r"enviar|envía|enviá|envia|reenviar|reenvía|reenviá|reenvia|"
+    r"mandar|manda|mandá|publicar|publica|publicá|"
+    r"compartir|comparte|compartí|responder|responde|respondé|"
+    r"senden|invia)\b",
+    re.IGNORECASE,
+)
 
 
 # A file Save panel's own label (macOS): "Save As:" next to the name field.
@@ -2453,8 +2460,12 @@ _LINUX_SENSITIVE_RETURN_CONTEXT = re.compile(
     r"\b(?:password|passcode|pin|otp|2fa|sign[- ]?in|log[- ]?in|checkout|credit[- ]?card|"
     r"card[- ]?number|cvv|cvc|iban|billing|payment|pay|purchase|buy|wire|transfer|"
     r"sign(?:ature)?|initials|delete|remove|erase|trash|format|sudo|send|reply|submit|post|"
-    r"e-?mail|message|envoyer|enviar|mandar|mensaje|correo|senden|"
-    r"contrase[nñ]a|tarjeta|pagar|comprar|firma|borrar|eliminar)\b",
+    r"e-?mail|message|envoyer|enviar|env[ií]a|reenviar|reenv[ií]a|mandar|manda|mand[aá]|"
+    r"publicar|publica|public[aá]|compartir|comparte|compart[ií]|responder|responde|respond[eé]|"
+    r"mensaje|correo|senden|contrase[nñ]a|tarjeta|pagar|paga|pag[aá]|comprar|compra|compr[aá]|"
+    r"transferir|transfiere|transfer[ií]|suscribir(?:se)?|suscribe|suscrib[ií]|suscribite|pedido|"
+    r"firma|borrar|borra|borr[aá]|eliminar|elimina|elimin[aá]|formatear|formatea|formate[aá]|"
+    r"vaciar\s+(?:la\s+)?papelera|descartar|descarta|descart[aá])\b",
     re.IGNORECASE,
 )
 
@@ -2780,7 +2791,7 @@ _PAYMENT_NAMES = (
     # check. Reordering a list, tabs or rows is not a purchase.
     r"\bre-?order\b(?! (?:the |a |this |these |your |my )?(?:list|items?|columns?|rows?|tabs?|layers?|pages?|slides?|sections?|fields?|cards?|songs?|tracks?|photos?)\b)|"
     r"\border (?:it )?again\b|"
-    r"\babonnier|s'abonner|s’abonner|\babonne[rz]\b|\bsuscri(?:bir|be|ba)|\bassine\b|\babbonati\b|\babbonarsi\b|"
+    r"\babonnier|s'abonner|s’abonner|\babonne[rz]\b|\bsuscri(?:bir|be|b[ií]|ba)|\bassine\b|\babbonati\b|\babbonarsi\b|"
     r"\babonneren\b|\bsubskryb|\bprenumerera|\bpredplat|\belofizet|\bberlangganan|\babone ol|[dđ]ang ky goi|"
     r"подписаться|оформить подписку|اشترك|सदस्यता ल|订阅|訂閱|購読|구독|"
     r"\bmieten\b|\bausleihen\b|\blouer\b|\balquilar\b|\balugar\b|\bnoleggia|\bhuren\b|\bwypozycz|\bkirala\b|"
@@ -2811,7 +2822,7 @@ _PAYMENT_NAMES = (
     r"\badd (?:funds|money|credit|balance)\b|\btop[- ]?up\b|\brecharge\b|"
     r"\bpledge\b|\bsponsor\b|\b(?:add|leave|send|give) (?:a |an )?tip\b|\btip (?:the |your )?(?:creator|host|driver|author)\b|"
     r"\breview (?:your |my |the )?order\b|"
-    r"\bpagar\b|\bpago\b|\bcomprar|\bpayer\b|paiement|\bachet(?:er|ez)\b|\bachat|bezahl|zahlung|\bzahlen\b|\bkaufen|"
+    r"\bpag(?:ar|a|á|o|os|ue)\b|\bcompr(?:ar|a|á|e)\b|\btransfer(?:ir|í|i)\b|\btransfier[ea]\b|\bpayer\b|paiement|\bachet(?:er|ez)\b|\bachat|bezahl|zahlung|\bzahlen\b|\bkaufen|"
     r"\bbestellen|pagamento|оплат|купить|заказать|دفع|شراء|भुगतान|खरीद|"
     # The same in Hindi typed in Latin script: "Bhugtan karein", "Abhi
     # kharidein", "Order karo" (Pay, Buy now, Place order).
@@ -2824,7 +2835,7 @@ _PAYMENT_NAMES = (
     # hi, zh, ja.
     r"zur kasse|bestellung (?:abschicken|absenden|aufgeben|abschliessen)|kauf abschl|"
     r"\bcommandez\b|commander maintenant|(?:passer|valider|confirmer) (?:la |ma |votre )?commande|"
-    r"(?:finalizar|confirmar|completar|realizar|efetuar|concluir|tramitar) (?:la |a |tu |sua )?compra\b|(?:realizar|hacer|tramitar|confirmar|finalizar|fazer|efetuar|enviar) (?:el |o |mi |meu |seu )?pedido|"
+    r"(?:finaliz(?:ar|a|á)|confirm(?:ar|a|á)|complet(?:ar|a|á)|realiz(?:ar|a|á)|efetuar|concluir|tramitar) (?:la |a |tu |sua )?compra\b|(?:realiz(?:ar|a|á)|hac(?:er|e|é)|tramitar|confirm(?:ar|a|á)|finaliz(?:ar|a|á)|fazer|efetuar|enviar) (?:el |o |mi |meu |seu )?pedido|"
     r"\bacquist|\bpaga\b|alla cassa|(?:effettua|conferma|invia) (?:l'|l’|il )?ordine|"
     r"\bkopen\b|afreken|bestelling plaatsen|"
     r"\bkup (?:teraz|ter)\b|\bkupuj|zamawiam|\bzamow|"
@@ -3219,12 +3230,18 @@ def text_field(el: object) -> bool:
 _SEND_ACT = re.compile(
     r"\b(send|sends|sending|sent|reply|replies|respond|forward|forwards|post|posts|submit|submits|submitting|"
     r"share|shares|sharing|publish|publishes|upload|uploads|"
+    r"envía|enviá|enviar|envia|envíe|envie|reenvía|reenviá|reenviar|reenvia|reenvíe|reenvie|"
+    r"manda|mandá|mandar|mande|publica|publicá|publicar|publique|"
+    r"comparte|compartí|compartir|comparta|responde|respondé|responder|responda|"
     r"envoie|envoies|envoyer|envoyez|réponds|répondre|transfère|transférer|partage|partager|partagez|"
     r"publie|publier|soumets|soumettre|valide|valider)\b",
     re.I,
 )
 _DELETE_ACT = re.compile(
     r"\b(delete|deletes|deleting|remove|removes|erase|trash|wipe|discard|purge|empty (?:the )?(?:trash|bin)|"
+    r"elimina|eliminá|eliminar|elimine|borra|borrá|borrar|borre|"
+    r"formatea|formateá|formatear|formatee|vaciar (?:la )?papelera|vaci[aá] (?:la )?papelera|"
+    r"descarta|descartá|descartar|descarte|"
     r"supprime|supprimes|supprimer|supprimez|efface|effacer|effacez|jette|vide la corbeille)\b",
     re.I,
 )
@@ -3731,7 +3748,9 @@ _TASK_SIGNS_OR_PAYS = re.compile(
     r"buy|bought|purchas|pay|paid|payment|checkout|check out|cart|order|donat|subscri|membership|premium|"
     r"upgrade|trial|plan|book|reserv|rent|tip|ticket|invoice|bill|wallet|card|"
     r"connexion|connect|anmeld|einlogg|iniciar sesi|acceder|accedi|"
-    r"acheter|payer|kaufen|bezahlen|comprar|pagar|acquista|paga|abonn|suscri)\w*",
+    r"acheter|payer|kaufen|bezahlen|compr(?:ar|a|á)|pag(?:ar|a|á)|transfer(?:ir|i|í)|transfier[ea]|"
+    r"(?:confirm(?:ar|a|á)|finaliz(?:ar|a|á)) (?:la )?compra|realizar (?:el )?pedido|"
+    r"acquista|paga|abonn|suscri)\w*",
     re.I,
 )
 # Buttons that book, order or reserve on their own name, which main's
@@ -3801,7 +3820,9 @@ FLOOR_CHAT_APPS = frozenset(
 # gate cannot name still asks under the floor profile.
 _FLOOR_TASK = re.compile(
     r"\b(?:invit\w*|book(?:s|ing|ed)?|reserv\w*|order(?:s|ing)?|subscrib\w*|check\s*out|donat\w*|"
-    r"sign(?:s|ing)?[\s-]*up|register(?:s|ing)?|respond(?:s|ing)?|answer(?:s|ing)?|messag\w*|chat\w*)\b|"
+    r"sign(?:s|ing)?[\s-]*up|register(?:s|ing)?|respond(?:s|ing)?|answer(?:s|ing)?|messag\w*|chat\w*|"
+    r"suscrib\w*|transfer\w*|transfier\w*|formate\w*|descart\w*|vaci[aá]r?\s+(?:la\s+)?papelera|"
+    r"compart(?:ir|e|í|a)|public(?:ar|a|á|que)|reenv[ií](?:ar|a|á|e)|mand(?:ar|a|á|e))\b|"
     # "Say hi in the server", "say thanks to Bob": a message.
     r"\bsay\s+[^.]{1,40}?\s(?:in|to)\s",
     re.I,
@@ -3817,7 +3838,9 @@ UNKNOWN_UNTASKED = "the target is unknown and a direct command has no task to ch
 # nobody can name asks once something was typed, the press that may send it.
 _FLOOR_SEND_WORDS = re.compile(
     r"\b(?:send|sends|sending|sent|resend\w*|repl(?:y|ies|ying|ied)|forward\w*|submit\w*|post(?:s|ing|ed)?|"
-    r"publish\w*|tweet\w*|invit\w*|answer\w*|respond\w*|messag\w*|chat\w*|e-?mails?|mail)\b|"
+    r"publish\w*|tweet\w*|invit\w*|answer\w*|respond\w*|messag\w*|chat\w*|e-?mails?|mail|"
+    r"env[ií](?:ar|a|á|e)|reenv[ií](?:ar|a|á|e)|mand(?:ar|a|á|e)|public(?:ar|a|á|que)|"
+    r"respond(?:er|e|é|a))\b|"
     r"\bsay\s+[^.]{1,40}?\s(?:in|to)\s",
     re.I,
 )
@@ -5115,7 +5138,7 @@ class SafetyGate:
             # close shortcuts do: the deny rules see only what the agent
             # typed, not what the shell will run.
             unread = self._submits_unseen(cmd, under, targets, held, app, focus)
-            if unread == UNKNOWN_FOCUS and self._linux_unknown_return_allowed(cmd, frame, context, app, screen):
+            if unread == UNKNOWN_FOCUS and self._linux_unknown_return_allowed(cmd, frame, context, app, screen, held):
                 unread = ""
         if not unread and self.submits(cmd, held):
             els = self._elements(cmd, targets) or [e for e in focus if isinstance(e, dict)]
@@ -6001,21 +6024,24 @@ class SafetyGate:
         context: str,
         app: str | None,
         screen: Sequence[dict] = (),
+        held: Iterable[str] = (),
     ) -> bool:
         """why: on Linux Wayland, AT-SPI often reports no focused element during
         launcher/navigation flows; allow plain Return only with a real frame,
         non-empty context, a visual decider and no sensitive app, screen
         element, or context. The risk score and its backend are checked where
         the score is known (`_checked`)."""
-        if self.platform != "linux" or cmd.verb != "press" or set(cmd.args.get("keys") or ()) != {"return"}:
+        if self.platform != "linux" or cmd.verb != "press" or self.keys_down(cmd, held) != {"return"}:
             return False
         if frame is None or self.decider is None or getattr(self.decider, "text_only", False):
             return False
         if not (context and context.strip()):
             return False
-        active_app = self._front_app_name() or app or ""
-        if _LINUX_SENSITIVE_RETURN_APPS.search(active_app):
-            return False
+        # why: check both front_app and the caller-supplied app so a non-sensitive
+        # frontmost window cannot mask a sensitive target app (PRO-23).
+        for candidate in (self._front_app_name(), app):
+            if candidate and _LINUX_SENSITIVE_RETURN_APPS.search(candidate):
+                return False
         if _strong_categories(screen) & {"credentials", "payment", "signature"}:
             return False
         return not (always_ask_category(context) or _LINUX_SENSITIVE_RETURN_CONTEXT.search(context))
@@ -6039,7 +6065,8 @@ class SafetyGate:
             if not floor and (presses_focus(cmd) or returns) and not command_element(cmd) and not targets and not under:
                 decider_scored_visually = backend != "local" and not backend.startswith("local (")
                 if not (
-                    decider_scored_visually and self._linux_unknown_return_allowed(cmd, frame, context, app, screen)
+                    decider_scored_visually
+                    and self._linux_unknown_return_allowed(cmd, frame, context, app, screen, held)
                 ):
                     floor = UNKNOWN_FOCUS
             if not floor and cmd.verb in TEXT_VERBS and presses_focus(cmd):

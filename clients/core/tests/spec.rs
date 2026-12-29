@@ -71,7 +71,7 @@ fn same_events_media_header_and_modes() {
     for cap in CAPABILITIES {
         assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
     }
-    for cap in ["media", "window", "clipboard"] {
+    for cap in ["ax.hit", "media", "window", "clipboard"] {
         assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
     }
 }

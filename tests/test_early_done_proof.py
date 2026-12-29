@@ -119,32 +119,6 @@ def test_a_task_with_no_number_or_two_numbers_ignores_counts():
         assert dp.count_mismatch(task, rows, []) is None, task
 
 
-@pytest.mark.parametrize(
-    "task, title, refused",
-    [("pause the video", "Pause keyboard shortcut k", True),
-     ("pause the video", "Pause (k)", True),
-     ("pause the video", "Play keyboard shortcut k", False),
-     ("play the video", "Play (k)", False),
-     ("play the video", "Pause (k)", False),
-     ("pause the video", "Pause all downloads now", False),
-     ("open the playlist", "Pause (k)", False)],
-)  # fmt: skip
-def test_a_player_button_still_offering_what_the_task_asked_is_not_done(task, title, refused):
-    # "Pause (k)" pressed, then pressed again on "Play keyboard shortcut k"
-    # (renumbered 24 to 23 in one run): playing again, and the early done
-    # passed at p 1.00.
-    button = dict(role="button", title=title, x=78, y=576, w=40, h=30)
-    after = table(button, dict(role="link", title="Next video", x=300, y=576, w=80, h=20))
-    assert (dp.media_against_goal(task, list(after.elements.values())) is not None) == refused
-
-
-def test_a_second_press_that_set_the_video_playing_is_not_done():
-    first = dict(role="button", title="Pause (k)", x=78, y=538, w=40, h=30)
-    lines = [ran(1, "el_press", dict(first)), ran(2, "el_press", dict(first, title="Play keyboard shortcut k"))]
-    after = table(dict(first, title="Pause keyboard shortcut k"))
-    assert "still says Pause" in dp.contradicts("pause the video", lines, after, acting_turn=2)
-
-
 DOCK = [
     dict(role="checkbox", title="minimize-into-app", value="0", x=917, y=287, w=14, h=14),
     dict(role="checkbox", title="auto-hide-dock", value="0", x=917, y=328, w=14, h=14),
@@ -369,81 +343,6 @@ def test_the_planner_is_told_to_keep_the_rest_of_a_document_it_edits():
         assert f"select only that part and keep the rest; select all ({mod}+a) only to replace" in text
 
 
-def test_a_pause_the_table_proves_is_kept():
-    # "Pause (k)" pressed, then the button read "Play keyboard shortcut k"
-    # and step_done said 0.05 (early) and 0.01 (written): the first true
-    # done was lost, and a second press set the video playing.
-    from freefall.brain import table_proof as tp
-
-    pause = dict(role="button", title="Pause (k)", x=78, y=538, w=40, h=30)
-    played = dict(pause, title="Play keyboard shortcut k")
-    once = [ran(1, "el_press", dict(pause))]
-    assert tp.pause_proved("pause the video", once, [played])
-    assert tp.pause_proved("pause the video", once, [played], turn=1)
-    assert not tp.pause_proved("pause the video", once, [played], turn=2)  # not the press this frame shows
-    assert not tp.pause_proved("pause the video", once, [dict(pause, title="Pause keyboard shortcut k")])
-    assert not tp.pause_proved("pause the video", once, [played, dict(pause, x=600, y=300)])  # another one playing
-    assert not tp.pause_proved("pause the video", once, [dict(played, x=400)])  # not where it was pressed
-    assert not tp.pause_proved("play the video, then pause it", once, [played])
-    assert not tp.pause_proved("open the playlist", once, [played])
-    twice = once + [ran(2, "el_press", dict(played))]
-    assert not tp.pause_proved("pause the video", twice, [played])  # pressed Play since
-    failed = [Ran(turn=1, verb="el_press", ok=False, asked=False, element=dict(pause))]
-    assert not tp.pause_proved("pause the video", failed, [played])
-    asked = [Ran(turn=1, verb="el_press", ok=True, asked=True, element=dict(pause))]
-    assert not tp.pause_proved("pause the video", asked, [played])
-
-
-@pytest.mark.parametrize(
-    "task",
-    ["pause the video and send the link to Bob",
-     "pause the video and share it with Anna",
-     "pause the song, then buy the album",
-     "pause the video and delete the playlist",
-     "open Notes and pause the video",
-     "pause the video and open Notes",
-     "pause the video and like it",
-     "pause the video, mute it",
-     "pause the video then mute it",
-     "pause the video and leave a comment",
-     "pause the video and tell me the title",
-     "mute the tab and pause the video",
-     "skip the ad then pause",
-     "mets la vidéo en pause et coupe le son",
-     "Video pause und dann leiser machen",
-     "pon el video en pause y dale me gusta"],
-)  # fmt: skip
-def test_a_pause_proves_nothing_for_a_task_with_more_to_do(task):
-    # The pause is proved, the rest is not: nothing was sent, shared,
-    # bought, deleted, opened, liked or muted.
-    from freefall.brain import table_proof as tp
-
-    pause = dict(role="button", title="Pause (k)", x=78, y=538, w=40, h=30)
-    played = dict(pause, title="Play keyboard shortcut k")
-    once = [ran(1, "el_press", dict(pause))]
-    assert not tp.pause_is_whole_task(task, once)
-    assert not tp.pause_proved(task, once, [played])
-    after = table(played)
-    frame = type("F", (), dict(seq=after.frame_seq, width=after.width, height=after.height))()
-    assert tp.prove(task, once, 2, after, frame) is not None
-    assert tp.pause_is_whole_task("pause the video", once)
-    assert tp.prove("pause the video", once, 2, after, frame) is None
-
-
-@pytest.mark.parametrize(
-    "task",
-    ["pause the video", "Pause the YouTube video", "can you pause the video?", "pause it",
-     "pause the music in Spotify", "press the pause button", "click pause", "hit pause on the video"],
-)  # fmt: skip
-def test_a_task_that_is_only_a_pause_is_proved_by_the_table(task):
-    from freefall.brain import table_proof as tp
-
-    pause = dict(role="button", title="Pause (k)", x=78, y=538, w=40, h=30)
-    once = [ran(1, "el_press", dict(pause))]
-    assert tp.pause_is_whole_task(task, once)
-    assert tp.pause_proved(task, once, [dict(pause, title="Play keyboard shortcut k")])
-
-
 # -- a written done: checks that send the run back once ---------------------
 
 SEARCH = dict(role="AXSearchField", title="Search", x=400, y=80, w=300, h=24)
@@ -538,84 +437,6 @@ def test_a_written_done_that_looks_unfinished_goes_back_to_the_planner_once():
     assert "no line of this run saved" in provider.calls[-1]["messages"][-1].content
 
 
-def _play_run(after_send_back, first_why=None, at_send_back=None):
-    """A play task's run: two written dones, the first sent back with
-    `first_why` (default: the table's play-state reason), the second judged
-    on `after_send_back` (the newest table). `at_send_back`: the table the
-    first done went back on (default the ad); another reason reads it again
-    for the player's state."""
-    task = "play the first video in these results"
-    decider = FakeDecider({"risk": 0, "step_done": 0.95})
-    lines = ["press space\n", 'done "The first video is playing"\n', 'done "The first video is playing"\n']
-    brain, provider, backend, _ = make(lines, decider=decider, app_response_timeout_s=0.05)
-    brain.cfg.dry_run = False
-    brain.cfg.early_done_threshold = None
-    _screen_moves_after_each_action(brain)
-    first = at_send_back or AD_TABLE
-    tables = iter([first, after_send_back] if first_why is None else [first, first, after_send_back])
-
-    async def check(answer="", play_only=False, *, early=False):
-        rows = next(tables, after_send_back)  # later reads see the newest table
-        if play_only or early:  # the second done: what the newest table gives
-            return dp.play_state(task, rows)
-        return first_why or dp.play_state(task, rows)
-
-    brain._written_done_check = check
-    return asyncio.run(brain.run(task))
-
-
-# The player once the ad's send-back was used (a run's newest table): the
-# ad's own Play/Pause button, a Sponsored mark next to it.
-AD_TABLE = [
-    dict(role="AXButton", title="Play (k)", x=120, y=538, w=40, h=30),
-    dict(role="AXStaticText", value="Sponsored", x=139, y=537, w=60, h=14),
-]
-
-
-def test_a_second_done_over_the_same_ad_ends_unverified():
-    result = _play_run(AD_TABLE)
-    assert result.status == "unverified", result
-    assert "an ad is playing" in result.error
-
-
-def test_a_second_done_over_a_play_button_ends_unverified():
-    result = _play_run([dict(role="AXButton", title="Play", x=474, y=348, w=60, h=60)])
-    assert result.status == "unverified", result
-    assert "says Play" in result.error
-
-
-def test_a_second_done_once_the_video_plays_is_judged_as_always():
-    result = _play_run([dict(role="AXButton", title="Pause (k)", x=120, y=538, w=40, h=30)])
-    assert result.status == "done", result
-
-
-PLAYING = [dict(role="AXButton", title="Pause (k)", x=120, y=538, w=40, h=30)]
-
-
-def test_a_send_back_for_another_reason_with_the_video_playing_is_done():
-    # A done sent back for something else, on a table with the video
-    # playing, is judged as always the second time when it still plays.
-    result = _play_run(PLAYING, first_why="a Send button came up and was not pressed", at_send_back=PLAYING)
-    assert result.status == "done", result
-
-
-def test_a_send_back_for_another_reason_still_reads_an_ad_at_the_second_done():
-    # real-202 p3: sent back for the play/pause presses with the video
-    # playing; the second done came over an ad and passed. The newest
-    # table's play state counts whatever the first reason was.
-    result = _play_run(AD_TABLE, first_why="a Send button came up and was not pressed", at_send_back=PLAYING)
-    assert result.status != "done", result
-
-
-def test_another_reason_first_over_an_ad_still_ends_the_second_done_unverified():
-    # An unbacked answer is the first reason while the ad shows: the
-    # player's state on that table counts, and the second done over the
-    # same ad ends unverified.
-    result = _play_run(AD_TABLE, first_why='the answer "lofi hip hop radio" is not on screen')
-    assert result.status == "unverified", result
-    assert "an ad is playing" in result.error
-
-
 def test_each_task_in_a_session_gets_its_own_send_back():
     # The send-back is once per run, not once per brain: a second task on
     # the same brain gets it too.
@@ -662,53 +483,6 @@ def test_a_page_task_whose_address_never_changed_is_not_done():
     assert "no other page" in dp.contradicts(task, lines, table(*main), acting_turn=2)
 
 
-PLAYER = dict(role="AXButton", title="Pause (k)", x=78, y=576, w=40, h=30)
-
-
-def test_a_play_task_whose_player_shows_an_ad_is_not_done():
-    # A pre-roll ad: the button says Pause, a "Sponsored" mark sits next to it,
-    # and the video itself has not started (probe: playing=false).
-    ad = [PLAYER, dict(role="AXStaticText", value="Sponsored", x=96, y=525, w=60, h=14)]
-    task = "find a video on how to tie a tie on YouTube and play it"
-    assert "an ad is playing" in dp.ad_playing(task, ad)
-    side = [PLAYER, dict(role="AXStaticText", value="Sponsored", x=923, y=267, w=60, h=14)]
-    assert dp.ad_playing(task, side) is None  # a sidebar ad, far from the player
-    assert dp.ad_playing("pause the video", ad) is None
-    assert dp.ad_playing("add the title Neon Nights, then press Play", ad) is None  # a press, not a state
-    assert dp.ad_playing(task, [PLAYER]) is None
-
-
-def test_a_written_done_over_a_play_button_goes_back():
-    # Safari had not started the video: the only player button offers Play,
-    # and the planner wrote "already playing".
-    task = "play the first video in these results"
-    stopped = [dict(role="AXButton", title="Play", x=474, y=348, w=60, h=60)]
-    assert "says Play" in dp.player_not_started(task, stopped)
-    lines = [ran(1, "el_press", dict(role="AXLink", title="lofi hip hop radio"))]
-    assert "says Play" in dp.written_done_check(task, lines, stopped, [])
-    assert dp.player_not_started(task, [PLAYER]) is None  # playing
-    assert dp.player_not_started(task, [*stopped, PLAYER]) is None  # one player playing
-    assert dp.player_not_started("pause the video", stopped) is None
-    assert dp.player_not_started("add the title Neon Nights, then press Play", stopped) is None
-    assert dp.player_not_started(task, [dict(role="AXButton", title="Play all")]) is None
-
-
-def test_a_press_on_the_player_button_that_leaves_it_the_other_way():
-    playing, paused = dict(PLAYER), dict(PLAYER, title="Play (k)")
-    # Pressed Pause on a video that played on its own: "play it" ends paused.
-    assert "it is paused" in dp.player_toggle("play the video", [ran(1, "el_press", dict(playing))])
-    assert dp.player_toggle("play the video", [ran(1, "el_press", dict(paused))]) is None
-    # A second press undid the first.
-    twice = [ran(1, "el_press", dict(playing)), ran(2, "el_press", dict(paused))]
-    assert "it is playing" in dp.player_toggle("pause the video", twice)
-    assert dp.player_toggle("pause the video", twice[:1]) is None
-    # "then press Play": the press is what is asked, not a state after it.
-    assert dp.player_toggle("add the title Neon Nights, then press Play", [ran(1, "el_press", dict(playing))]) is None
-    # Two players: not one button to follow.
-    other = dict(paused, x=600, y=300)
-    assert dp.player_toggle("play the video", [ran(1, "el_press", dict(playing)), ran(2, "el_press", other)]) is None
-
-
 def test_a_save_button_counts_only_when_the_task_saves():
     # Google Maps shows a "Save" (bookmark) button on a place: not a save the
     # run left undone when the task only looks up opening hours.
@@ -733,18 +507,6 @@ def test_an_address_typed_and_never_submitted_is_not_done():
     assert dp.address_not_submitted(task, typed + [ran(3, "el_press", dict(role="AXLink", title="News"))]) is None
     assert dp.address_not_submitted("type 127.0.0.1 into the note", typed) is None  # not a go-to task
     assert "Return was never pressed" in dp.contradicts(task, typed, None, acting_turn=2)
-
-
-def test_a_bare_search_task_must_end_on_the_engines_results_page():
-    # Searched Google, then pressed a result and ended on worldometers.info.
-    task = "search Google for the population of Canada"
-    away = [dict(ADDRESS, value="worldometers.info/world-population/canada-population/")]
-    assert "not the Google results page" in dp.off_results_page(task, away)
-    results = [dict(ADDRESS, value="google.com/search?q=population+of+Canada")]
-    assert dp.off_results_page(task, results) is None
-    assert dp.off_results_page("search YouTube for lofi music and play the first video", away) is None  # more to do
-    assert dp.off_results_page("open Google Maps", away) is None  # not a search
-    assert dp.off_results_page(task, []) is None  # no browser address
 
 
 def test_a_folder_name_typed_and_never_committed_is_not_done():

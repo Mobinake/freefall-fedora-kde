@@ -850,7 +850,7 @@ REVIEW_NOT_PURCHASES = [
     "Мои покупки",
     "मेरे ऑर्डर",
     "إتمام الإعداد",
-    "Compra",
+    # why: Fase 3 enforces Spanish payment parity, so standalone "Compra" intentionally confirms.
     "Cassa",
     "Kasse",
     "Kup",
