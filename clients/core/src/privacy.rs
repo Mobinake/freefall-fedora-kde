@@ -848,8 +848,15 @@ mod tests {
             }
         );
         let wire = serde_json::to_string(&table).unwrap();
-        for secret in ["hunter2", "Your password", "\"pw\"", "inner", "Other password"] {
-            assert!(!wire.contains(secret), "{secret} leaked: {wire}");
+        for (i, secret) in ["hunter2", "Your password", "\"pw\"", "inner", "Other password"]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                !wire.contains(secret),
+                "secret #{i} leaked in element wire ({} bytes)",
+                wire.len()
+            );
         }
         assert!(!truncated);
         let many: Vec<AxNode> = (0..200).map(|i| node("button", "b", APP, [i, 0, 1, 1])).collect();
