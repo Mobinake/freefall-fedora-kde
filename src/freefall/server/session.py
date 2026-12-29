@@ -21,7 +21,7 @@ from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
-from ..config import split_spec
+from ..config import _key_vendor, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -72,6 +72,11 @@ TASK_PATH = frozenset(
 _task_path_loaded = False
 
 
+def _task_modules_loaded() -> bool:
+    """True once load_task_modules imported the task path."""
+    return _task_path_loaded
+
+
 def load_task_modules() -> None:
     """Import the task path into this module, once; later calls cost a check.
     A name set before the load (a bench's or a test's stand-in, such as
@@ -80,7 +85,7 @@ def load_task_modules() -> None:
     global AudioTooLong, LocalURLError, MissingSTTKey, SpeechOff, make_stt, setting_detail
     global BrainConfig, _http, TypedLine, Recording
     global DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted, routines
-    if _task_path_loaded:
+    if _task_modules_loaded():
         return
     kept = {name: value for name, value in globals().items() if name in TASK_PATH}
     from PIL import Image
@@ -1804,8 +1809,6 @@ class Session:
 
     def require_key(self, spec):
         """Raise MissingKey when `spec` needs an API key that is not set."""
-        from ..cli import _key_vendor
-
         vendor = _key_vendor(spec)
         if vendor is not None and self.cfg.api_key(vendor) is None:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
@@ -3261,13 +3264,14 @@ class Session:
 
                 self.job = asyncio.create_task(act())
                 try:
-                    return await self.job
+                    result = await self.job
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         raise
                     raise ValueError("interrupted") from None
                 finally:
                     await self.label("Listening")
+                return result
             case "decide":
                 # The newest frames go to the decider's model: the menu bar
                 # shows Thinking meanwhile, not idle (#108). A running task

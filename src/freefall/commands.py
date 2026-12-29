@@ -42,6 +42,7 @@ from typing import Any, Union
 
 from . import draw
 from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .draw import GRID, Command, Rejected, _unquote, grid_len_to_px, grid_to_px, quote
 from .open_links import link_error
 from .typed_text import remember as remember_typed
 
@@ -125,12 +126,6 @@ MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
 
 
-def quote(text: str) -> str:
-    """Double-quoted, with the escapes `_unquote` (and the Swift parser) read."""
-    s = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
-    return f'"{s}"'
-
-
 NAME_KEYS = ("title", "label", "placeholder", "help", "id")
 
 
@@ -199,54 +194,11 @@ def describe_command(cmd: "Command") -> str:
     return f"{cmd.raw} ({what})" if what else cmd.raw
 
 
-@dataclass
-class Command:
-    verb: str
-    args: dict[str, Any]
-    raw: str
-    index: int = 0
-    # The line as the model wrote it, when `raw` was rewritten (coordinates
-    # converted from the model's grid). Shown back to that model.
-    source: str | None = None
-
-    def summary(self) -> str:
-        return self.raw
-
-    @property
-    def as_written(self) -> str:
-        return self.source or self.raw
-
-
-@dataclass
-class Rejected:
-    raw: str
-    reason: str
-    index: int = 0
-
-
 Parsed = Union[Command, Rejected]
 
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
-
-
-def _unquote(text: str) -> str:
-    s = text.strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
-        s = s[1:-1]
-        out, i = [], 0
-        while i < len(s):
-            ch = s[i]
-            if ch == "\\" and i + 1 < len(s):
-                nxt = s[i + 1]
-                out.append({"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\"}.get(nxt, "\\" + nxt))
-                i += 2
-                continue
-            out.append(ch)
-            i += 1
-        return "".join(out)
-    return s
 
 
 def _unterminated_quote(text: str) -> bool:
@@ -572,18 +524,6 @@ def parse_line(
 # safety gate, the logs and the client only ever see pixels.
 PIXELS, NORM1000 = "pixels", "norm1000"
 COORDINATE_SPACES = (PIXELS, NORM1000)
-GRID = 1000
-
-
-def grid_to_px(value: int, size: int) -> int:
-    """0-1000 grid -> [0, size - 1] pixels (same rule as Gemini computer use)."""
-    v = max(0, min(GRID - 1, value))
-    return max(0, min(size - 1, int(v / GRID * size)))
-
-
-def grid_len_to_px(value: int, size: int) -> int:
-    """A width or height on the grid -> pixels, at least 1."""
-    return max(1, round(max(0, min(GRID, value)) / GRID * size))
 
 
 def format_command(cmd: Command) -> str:

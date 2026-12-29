@@ -38,6 +38,73 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+# Line primitives shared with commands.py. They live here because commands
+# imports the draw verb tables at module scope, so this module cannot import
+# commands back: a draw line's quoting, its Command/Rejected values and its
+# 0-1000 grid conversion are the same ones every other command line uses.
+GRID = 1000
+
+
+def quote(text: str) -> str:
+    """Double-quoted, with the escapes `_unquote` (and the Swift parser) read."""
+    s = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+    return f'"{s}"'
+
+
+def _unquote(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        s = s[1:-1]
+        out, i = [], 0
+        while i < len(s):
+            ch = s[i]
+            if ch == "\\" and i + 1 < len(s):
+                nxt = s[i + 1]
+                out.append({"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\"}.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    return s
+
+
+@dataclass
+class Command:
+    verb: str
+    args: dict[str, Any]
+    raw: str
+    index: int = 0
+    # The line as the model wrote it, when `raw` was rewritten (coordinates
+    # converted from the model's grid). Shown back to that model.
+    source: str | None = None
+
+    def summary(self) -> str:
+        return self.raw
+
+    @property
+    def as_written(self) -> str:
+        return self.source or self.raw
+
+
+@dataclass
+class Rejected:
+    raw: str
+    reason: str
+    index: int = 0
+
+
+def grid_to_px(value: int, size: int) -> int:
+    """0-1000 grid -> [0, size - 1] pixels (same rule as Gemini computer use)."""
+    v = max(0, min(GRID - 1, value))
+    return max(0, min(size - 1, int(v / GRID * size)))
+
+
+def grid_len_to_px(value: int, size: int) -> int:
+    """A width or height on the grid -> pixels, at least 1."""
+    return max(1, round(max(0, min(GRID, value)) / GRID * size))
+
+
 # Verbs the model writes. `highlight` stays its own verb (an older client
 # draws it); `box` is the same shape.
 SHAPES = (
@@ -182,8 +249,6 @@ class Bad:
 
 
 def unquote(text: str) -> str:
-    from .commands import _unquote
-
     return _unquote(text)
 
 
@@ -290,8 +355,6 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
     `in_bounds(x, y)`: the point is inside the screenshot. `size`: (width,
     height) or (None, None). Returns a Command, a Rejected or None.
     """
-    from .commands import Rejected
-
     prose_ok = verb_word[:1].isupper()
 
     def bad(reason: str):
@@ -451,8 +514,6 @@ def base_verb(verb: str) -> str:
 
 def format_line(cmd) -> str:
     """Canonical text of a draw line (what the client parses)."""
-    from .commands import quote
-
     a = cmd.args
     verb = base_verb(cmd.verb)
     parts = [verb]
@@ -497,8 +558,6 @@ def to_frame(cmd, width: int, height: int):
     scaled like clicks, sizes like inspect and a radius by the mean side.
     Reject lines whose endpoints, or ink whose whole path, collapse to a
     single pixel."""
-    from .commands import Command, Rejected, grid_len_to_px, grid_to_px
-
     if cmd.verb not in DRAW_VERBS:
         return cmd  # element shapes carry no coordinates
     a = dict(cmd.args)
