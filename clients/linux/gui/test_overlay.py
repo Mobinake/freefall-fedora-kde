@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
-import unittest
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, main, mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("FREEFALL_DISABLE_GLOBAL_HOTKEY", "1")
@@ -23,7 +22,7 @@ import freefall_gui  # noqa: E402
 import overlay  # noqa: E402
 
 
-class OverlayProjectionTests(unittest.TestCase):
+class OverlayProjectionTests(TestCase):
     def test_logical_from_frame_at_dpr_1_0_1_25_and_1_5(self) -> None:
         # 1.0 DPR: 1920x1080 frame on 1920x1080 logical display.
         self.assertEqual(
@@ -96,7 +95,7 @@ class OverlayProjectionTests(unittest.TestCase):
         self.assertAlmostEqual(lh, 72.0)
 
 
-class OverlayStateAndRenderingTests(unittest.TestCase):
+class OverlayStateAndRenderingTests(TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])
@@ -213,7 +212,7 @@ class OverlayStateAndRenderingTests(unittest.TestCase):
             ov.close()
 
 
-class PlatformSelectionTests(unittest.TestCase):
+class PlatformSelectionTests(TestCase):
     def test_configure_qt_platform_prefers_wayland_with_layer_shell_without_forcing_global_shell_integration(
         self,
     ) -> None:
@@ -244,7 +243,7 @@ class PlatformSelectionTests(unittest.TestCase):
         self.assertFalse(parsed_wayland.xcb)
 
 
-class OverlayBridgeIntegrationTests(unittest.TestCase):
+class OverlayBridgeIntegrationTests(TestCase):
     def test_window_dispatch_routes_draw_events_and_passes_enable_draw(self) -> None:
         import tempfile  # noqa: PLC0415
 
@@ -300,4 +299,4 @@ class OverlayBridgeIntegrationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()

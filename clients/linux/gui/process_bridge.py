@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer
 
@@ -25,9 +25,6 @@ import config_store
 import doctor_parser
 import icons
 import live_voice
-
-if TYPE_CHECKING:
-    from window import FreefallWindow
 
 _GUI_DIR = Path(__file__).resolve().parent
 
@@ -61,26 +58,6 @@ _KV_SECRET_RE = re.compile(
 _TYPED_LINE_RE = re.compile(r"^(\s*(?:type|write)\b\s*)(.+)$", re.IGNORECASE)
 _QUOTED_TEXT_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
 _PLAIN_CMD_RE = re.compile(r"^(\S+)\s+ok=(true|false)(?:\s+(.*))?$")
-
-_DOCTOR_SECTION_ORDER: dict[str, int] = {
-    "To fix": 0,
-    "Permissions": 1,
-    "Configured": 2,
-    "Voice": 3,
-    "Data folder": 4,
-    "Displays": 5,
-    "Ping": 6,
-    "Summary": 7,
-    "Notes": 8,
-    "Local servers": 9,
-    "Provider keys": 10,
-    "Agent CLIs": 11,
-    "Overview": 12,
-}
-
-_DOCTOR_SECTION_DISPLAY: dict[str, str] = {
-    "Configured": "Active Setup",
-}
 
 
 def _facade_attr(name: str, default: Any) -> Any:
@@ -181,7 +158,7 @@ class _GuiSessionLog:
                 if len(s) >= 6:
                     secrets.append(s)
         except (OSError, ValueError):
-            pass
+            pass  # why: the secrets file is missing or unreadable — environment variables are still collected below
         for name in _SECRET_ENV_NAMES:
             val = os.environ.get(name, "").strip()
             if len(val) >= 6:
@@ -214,7 +191,7 @@ class _GuiSessionLog:
             try:
                 os.chmod(parent, 0o700)
             except OSError:
-                pass
+                pass  # why: chmod on the log directory is best effort — the write below still proceeds
             if self._path.is_symlink():
                 return False
             return True
@@ -250,9 +227,9 @@ class _GuiSessionLog:
                 try:
                     os.chmod(self._path, 0o600)
                 except OSError:
-                    pass
+                    pass  # why: chmod on the log file is best effort — the write already completed
             except OSError:
-                pass
+                pass  # why: session logging must never break the GUI — the caller keeps running
 
 
 def _find_owned_brain_pids(uid: int | None = None) -> list[int]:
@@ -336,7 +313,7 @@ def _reset_stale_brain(backend: tuple[str, list[str], bool] | None) -> tuple[boo
             os.kill(pid, signal.SIGTERM)
             signalled.append(pid)
         except OSError:
-            pass
+            pass  # why: the process already exited — there is nothing left to signal
     if signalled:
         notes.append(f"Sent SIGTERM to freefall-brain PID(s): {', '.join(map(str, signalled))}")
 
@@ -373,7 +350,7 @@ def _touch_stop_file() -> None:
         stop_path.parent.mkdir(parents=True, exist_ok=True)
         stop_path.touch(exist_ok=True)
     except OSError:
-        pass
+        pass  # why: the stop file is a best-effort signal — the brain is stopped through the process bridge
 
 
 def _parse_plain_line(line: str) -> dict[str, Any] | None:
@@ -441,7 +418,7 @@ def _sample_doctor_report() -> doctor_parser.DoctorReport:
 class ProcessBridge:
     """Owns QProcess lifecycle, JSONL parsing/dispatch, and stale-brain recovery."""
 
-    def __init__(self, window: FreefallWindow) -> None:
+    def __init__(self, window: Any) -> None:
         self._win = window
 
     def submit_prompt(self) -> None:
@@ -666,14 +643,14 @@ class ProcessBridge:
             data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
             proc.write(data)
         except RuntimeError:
-            pass
+            pass  # why: the process was already deleted — the run is shutting down
 
     def terminate_if_current(self, proc: QProcess) -> None:
         try:
             if proc is self._win._process and proc.state() == QProcess.ProcessState.Running:
                 proc.terminate()
         except RuntimeError:
-            pass
+            pass  # why: the process was already deleted — no termination is needed
 
     def stop_run(self) -> None:
         win = self._win
@@ -694,7 +671,7 @@ class ProcessBridge:
                 if proc.state() == QProcess.ProcessState.Running:
                     QTimer.singleShot(1800, lambda p=proc: self.terminate_if_current(p))
             except RuntimeError:
-                pass
+                pass  # why: the process was already deleted — no timer is scheduled
 
     def start_brain_reset(
         self,
@@ -723,7 +700,7 @@ class ProcessBridge:
             try:
                 win._stale_brain_done_sig.emit(ok, msg)
             except RuntimeError:
-                pass
+                pass  # why: the window was already deleted — the reset result cannot be delivered
 
         threading.Thread(target=_worker, name="freefall-reset-brain", daemon=True).start()
         return True
@@ -1335,10 +1312,10 @@ class ProcessBridge:
                         proc.kill()
                         proc.waitForFinished(500)
         except RuntimeError:
-            pass
+            pass  # why: the process was already deleted — the cleanup continues below
         try:
             proc.deleteLater()
         except RuntimeError:
-            pass
+            pass  # why: the process was already deleted — nothing is left to release
         win._process = None
         win._running = False
