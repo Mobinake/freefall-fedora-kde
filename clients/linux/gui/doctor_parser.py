@@ -21,7 +21,7 @@ _BANNER_RE = re.compile(r"^freefall\s+\S+\s+doctor\b", re.IGNORECASE)
 _FIX_HEADER_RE = re.compile(r"^To fix(?:\s*\((\d+)\))?:\s*$", re.IGNORECASE)
 _FIX_ITEM_RE = re.compile(r"^\s*(\d+)\.\s+(.*)$")
 _PERM_ROW_RE = re.compile(
-    r"^\s{1,6}([A-Za-z][A-Za-z0-9 _/-]{1,22}?)\s+(ok|MISSING|DENIED|limited|not determined|error|fail(?:ed)?|warn(?:ing)?)\b\s*(.*)$",
+    r"^\s{1,6}([A-Za-z][A-Za-z0-9 _/-]{1,22}?)\s+(ok|optional|MISSING|DENIED|limited|not determined|error|fail(?:ed)?|warn(?:ing)?)\b\s*(.*)$",
     re.IGNORECASE,
 )
 _KV_ROW_RE = re.compile(r"^\s{1,4}([a-z][a-z0-9_-]*)\s{2,}(.+)$")
@@ -78,6 +78,8 @@ def _classify_permission(status_token: str, detail: str) -> str:
     tok = status_token.strip().lower()
     if tok == "ok":
         return STATUS_OK
+    if tok == "optional":
+        return STATUS_OPTIONAL
     if tok == "limited":
         return STATUS_WARN
     if tok in ("missing", "denied", "error", "fail", "failed"):

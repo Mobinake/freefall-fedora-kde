@@ -22,6 +22,7 @@ import wave
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import ten_vad_backend
 import tts_engine
 
 SAMPLE_RATE = 16000
@@ -410,6 +411,8 @@ class VadConfig:
     zcr_max: float = 0.45
     zcr_gate_enabled: bool = True
     frame_ms: int = FRAME_MS
+    vad_backend: str = "energy"
+    ten_vad_threshold: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -431,8 +434,19 @@ class VadEvent:
 class VadStateMachine:
     """Adaptive high-pass + ZCR-gated VAD with pre-roll, steady-noise escape, echo tail, and streaming hooks."""
 
-    def __init__(self, config: VadConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: VadConfig | None = None,
+        *,
+        backend: ten_vad_backend.VadBackend | None = None,
+    ) -> None:
         self.config = config if config is not None else VadConfig()
+        if backend is not None:
+            self._backend: ten_vad_backend.VadBackend | None = backend
+        elif self.config.vad_backend in ("auto", "ten-vad"):
+            _, self._backend = ten_vad_backend.select_vad_backend(self.config.vad_backend)
+        else:
+            self._backend = None
         self.noise_floor = max(
             self.config.noise_floor_min,
             min(self.config.noise_floor_max, self.config.noise_floor_init),
@@ -461,6 +475,8 @@ class VadStateMachine:
         self._flat_frames = 0
         self._flat_lo_db = 0.0
         self._flat_hi_db = 0.0
+        if self._backend is not None:
+            self._backend.reset()
 
     @property
     def muted(self) -> bool:
@@ -473,6 +489,20 @@ class VadStateMachine:
     @property
     def speaking(self) -> bool:
         return self._speaking
+
+    @property
+    def uses_neural_backend(self) -> bool:
+        return self._backend is not None
+
+    def _effective_silence_frames(self) -> int:
+        cfg = self.config
+        if self._backend is not None and cfg.silence_frames == 22:
+            # why: TEN-VAD classifies speech per 16 ms hop without energy hangover,
+            # so ~128-160 ms (8-10 hops) closes turns cleanly without clipping words.
+            if cfg.frame_ms <= 20:
+                return 9
+            return max(1, round(144 / max(1, cfg.frame_ms)))
+        return cfg.silence_frames
 
     def threshold(self) -> float:
         cfg = self.config
@@ -503,6 +533,8 @@ class VadStateMachine:
         self._flat_frames = 0
         self._flat_lo_db = 0.0
         self._flat_hi_db = 0.0
+        if self._backend is not None:
+            self._backend.reset()
 
     def set_muted(self, muted: bool) -> None:
         flag = bool(muted)
@@ -584,6 +616,8 @@ class VadStateMachine:
         self._flat_frames = 0
         self._flat_lo_db = 0.0
         self._flat_hi_db = 0.0
+        if self._backend is not None:
+            self._backend.reset()
         return pcm, peak, speech_ms
 
     def _should_emit_interim(self) -> bool:
@@ -679,7 +713,20 @@ class VadStateMachine:
 
         level = 0.0 if blanked else ac_rms
         speech_band = (not cfg.zcr_gate_enabled) or (cfg.zcr_min <= zcr <= cfg.zcr_max)
-        active = (level >= self.threshold()) and speech_band
+        if blanked:
+            active = False
+        elif self._backend is not None:
+            try:
+                prob = float(self._backend.feed_frame(frame))
+            except Exception:
+                active = (level >= self.threshold()) and speech_band
+            else:
+                if self.echo_suppressed:
+                    active = (prob >= cfg.ten_vad_threshold) and (level >= cfg.echo_min_rms)
+                else:
+                    active = prob >= cfg.ten_vad_threshold
+        else:
+            active = (level >= self.threshold()) and speech_band
         speech_started = False
         utterance_pcm: bytes | None = None
         interim_pcm: bytes | None = None
@@ -748,7 +795,7 @@ class VadStateMachine:
                 )
 
             if (
-                self._silence_frames >= cfg.silence_frames
+                self._silence_frames >= self._effective_silence_frames()
                 or escaped
                 or len(self._utterance) >= cfg.max_utterance_frames
             ):
@@ -1015,10 +1062,77 @@ def is_voice_stop_command(text: str) -> bool:
     return norm in _STOP_COMMANDS
 
 
-def find_live_capture_cmd() -> list[str] | None:
+def detect_aec_source(timeout: float = 0.6) -> bool:
+    """Return True if the PipeWire `freefall_aec_source` echo-cancel node is active."""
+    checks: tuple[tuple[str, list[str]], ...] = (
+        ("pactl", ["pactl", "list", "short", "sources"]),
+        ("pw-cli", ["pw-cli", "ls", "Node"]),
+    )
+    for exe, cmd in checks:
+        if not shutil.which(exe):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and "freefall_aec_source" in (proc.stdout or ""):
+            return True
+    return False
+
+
+def build_live_vad_config(
+    *,
+    vad_backend: str = ten_vad_backend.DEFAULT_VAD_BACKEND,
+    aec_active: bool = False,
+    model_path: str | None = None,
+) -> tuple[VadConfig, str, ten_vad_backend.VadBackend | None]:
+    """Build tuned `VadConfig` + resolved backend for Live voice capture."""
+    backend_name, backend = ten_vad_backend.select_vad_backend(vad_backend, model_path=model_path)
+    echo_min_rms = 0.04 if aec_active else 0.22
+    echo_cooldown_frames = 2 if aec_active else 12
+    if backend is not None:
+        cfg = VadConfig(
+            echo_min_rms=echo_min_rms,
+            echo_cooldown_frames=echo_cooldown_frames,
+            frame_ms=16,
+            pre_roll_frames=12,
+            onset_frames=3,
+            silence_frames=9,
+            min_speech_frames=10,
+            warmup_frames=20,
+            vad_backend="ten-vad",
+        )
+        return cfg, backend_name, backend
+    cfg = VadConfig(
+        echo_min_rms=echo_min_rms,
+        echo_cooldown_frames=echo_cooldown_frames,
+        vad_backend="energy",
+    )
+    return cfg, "energy", None
+
+
+def find_live_capture_cmd(*, aec_active: bool | None = None) -> list[str] | None:
     """Return preferred raw 16 kHz mono PCM16 capture command, or None."""
     if shutil.which("pw-record"):
+        use_aec = detect_aec_source() if aec_active is None else bool(aec_active)
         # why: without --raw, pw-record writes Sun .au headers to stdout, producing static rms=0.50.
+        if use_aec:
+            return [
+                "pw-record",
+                "--target",
+                "freefall_aec_source",
+                "--raw",
+                "--format=s16",
+                "--rate=16000",
+                "--channels=1",
+                "-",
+            ]
         return ["pw-record", "--raw", "--format=s16", "--rate=16000", "--channels=1", "-"]
     if shutil.which("arecord"):
         return ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"]
@@ -1062,6 +1176,7 @@ class LiveMicStream:
         on_utterance: Callable[[bytes, float, int], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         vad_config: VadConfig | None = None,
+        vad_backend: ten_vad_backend.VadBackend | None = None,
         capture_cmd: list[str] | None = None,
     ) -> None:
         self._on_level = on_level
@@ -1072,7 +1187,7 @@ class LiveMicStream:
         self._on_interim = on_interim
         self._on_utterance = on_utterance
         self._on_error = on_error
-        self._vad = VadStateMachine(vad_config)
+        self._vad = VadStateMachine(vad_config, backend=vad_backend)
         self._capture_cmd = list(capture_cmd) if capture_cmd is not None else None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1090,6 +1205,23 @@ class LiveMicStream:
     def noise_floor(self) -> float:
         with self._lock:
             return self._vad.noise_floor
+
+    @property
+    def vad_backend_name(self) -> str:
+        with self._lock:
+            return "ten-vad" if self._vad.uses_neural_backend else "energy"
+
+    def reconfigure(
+        self,
+        *,
+        vad_config: VadConfig | None = None,
+        vad_backend: ten_vad_backend.VadBackend | None = None,
+        capture_cmd: list[str] | None = None,
+    ) -> None:
+        """Update VAD configuration/backend and capture command when idle."""
+        with self._lock:
+            self._vad = VadStateMachine(vad_config, backend=vad_backend)
+            self._capture_cmd = list(capture_cmd) if capture_cmd is not None else None
 
     def set_muted(self, muted: bool) -> None:
         with self._lock:
@@ -1203,10 +1335,11 @@ class LiveMicStream:
             self._emit_error("Audio capture process did not provide stdout.")
             return
 
+        frame_bytes = max(SAMPLE_WIDTH, (SAMPLE_RATE * self._vad.config.frame_ms) // 1000 * SAMPLE_WIDTH)
         buf = bytearray()
         try:
             while not self._stop_event.is_set():
-                chunk = stdout.read(FRAME_BYTES)
+                chunk = stdout.read(frame_bytes)
                 if not chunk:
                     if not self._stop_event.is_set():
                         rc = proc.poll()
@@ -1219,9 +1352,9 @@ class LiveMicStream:
                             self._emit_error(f"Live audio capture stopped unexpectedly (exit {rc}).")
                     break
                 buf.extend(chunk)
-                while len(buf) >= FRAME_BYTES and not self._stop_event.is_set():
-                    frame = bytes(buf[:FRAME_BYTES])
-                    del buf[:FRAME_BYTES]
+                while len(buf) >= frame_bytes and not self._stop_event.is_set():
+                    frame = bytes(buf[:frame_bytes])
+                    del buf[:frame_bytes]
                     with self._lock:
                         event = self._vad.feed(frame)
                         # why: zero continuous PCM during mute or TTS playback to prevent self-transcription,

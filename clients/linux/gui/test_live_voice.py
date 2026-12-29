@@ -23,6 +23,7 @@ if str(GUI_DIR) not in sys.path:
 
 import config_store  # noqa: E402
 import live_voice  # noqa: E402
+import ten_vad_backend  # noqa: E402
 import voice_stt  # noqa: E402
 
 
@@ -1088,6 +1089,299 @@ class RawFrameBargeInGatingTests(unittest.TestCase):
         self.assertTrue(all(gated and pcm == b"\x00" * live_voice.FRAME_BYTES for pcm, gated in echo_frames))
         barge_frames = captured[20:]
         self.assertTrue(any(not gated and pcm == barge_in for pcm, gated in barge_frames))
+
+
+class TenVadAndPipeWireAecTests(unittest.TestCase):
+    def test_missing_onnxruntime_falls_back_to_energy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = Path(tmp) / "ten-vad.onnx"
+            model_path.write_bytes(b"fake-onnx")
+            real_import = __import__
+
+            def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == "onnxruntime":
+                    raise ImportError("No module named 'onnxruntime'")
+                return real_import(name, globals, locals, fromlist, level)
+
+            with (
+                mock.patch("builtins.__import__", side_effect=fake_import),
+                mock.patch.dict(sys.modules, {"onnxruntime": None}),
+            ):
+                with self.assertRaises(ten_vad_backend.TenVadUnavailable):
+                    ten_vad_backend.TenVadBackend(model_path=model_path)
+                self.assertEqual(
+                    ten_vad_backend.select_vad_backend("auto", model_path=model_path),
+                    ("energy", None),
+                )
+                self.assertEqual(
+                    ten_vad_backend.select_vad_backend("ten-vad", model_path=model_path),
+                    ("energy", None),
+                )
+
+    def test_missing_model_falls_back_to_energy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"FREEFALL_TEN_VAD_MODEL": "", "XDG_DATA_HOME": tmp},
+                    clear=False,
+                ),
+                mock.patch("ten_vad_backend.find_ten_vad_model", return_value=None),
+            ):
+                with self.assertRaises(ten_vad_backend.TenVadUnavailable):
+                    ten_vad_backend.TenVadBackend()
+                self.assertEqual(ten_vad_backend.select_vad_backend("auto"), ("energy", None))
+                self.assertEqual(ten_vad_backend.select_vad_backend("energy"), ("energy", None))
+
+    def test_mocked_onnx_session_processes_hops_carries_state_and_resets(self) -> None:
+        class _Node:
+            def __init__(self, name: str, shape: tuple[int, ...], node_type: str) -> None:
+                self.name = name
+                self.shape = shape
+                self.type = node_type
+
+        class _FakeSession:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+                self.next_prob = 0.82
+
+            def get_inputs(self):
+                return [
+                    _Node("input", (1, 256), "tensor(float)"),
+                    _Node("sr", (), "tensor(int64)"),
+                    _Node("h", (2, 1, 64), "tensor(float)"),
+                ]
+
+            def get_outputs(self):
+                return [_Node("prob", (1, 1), "tensor(float)"), _Node("hn", (2, 1, 64), "tensor(float)")]
+
+            def run(self, _output_names, feed):
+                self.calls.append(dict(feed))
+                step = len(self.calls)
+                return [self.next_prob, f"state_{step}"]
+
+        class _FakeSessionOptions:
+            def __init__(self) -> None:
+                self.intra_op_num_threads = 0
+                self.inter_op_num_threads = 0
+
+        fake_sess = _FakeSession()
+        fake_ort = mock.MagicMock()
+        fake_ort.SessionOptions = _FakeSessionOptions
+        fake_ort.InferenceSession.return_value = fake_sess
+
+        class _FakeArray:
+            def __init__(self, data) -> None:
+                self._data = data
+
+            def __truediv__(self, denom: float) -> _FakeArray:
+                return _FakeArray([v / denom for v in self._data])
+
+            def reshape(self, *shape: int):
+                if shape == (-1,):
+                    if isinstance(self._data, list):
+                        return self._data
+                    return [self._data]
+                return [list(self._data)]
+
+        fake_np = mock.MagicMock()
+        fake_np.float32 = "float32"
+        fake_np.int64 = "int64"
+        fake_np.int16 = "int16"
+        fake_np.asarray.side_effect = lambda data, dtype=None: _FakeArray(data)
+        fake_np.zeros.side_effect = lambda shape, dtype=None: [[0.0] * shape[-1]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = Path(tmp) / "ten-vad.onnx"
+            model_path.write_bytes(b"fake-onnx")
+            real_import = __import__
+
+            def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == "onnxruntime":
+                    return fake_ort
+                if name == "numpy":
+                    return fake_np
+                return real_import(name, globals, locals, fromlist, level)
+
+            with (
+                mock.patch("builtins.__import__", side_effect=fake_import),
+                mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "numpy": fake_np}),
+            ):
+                backend = ten_vad_backend.TenVadBackend(model_path=model_path)
+                # Ensure select_vad_backend picks up the mocked ONNX runtime.
+                name, selected = ten_vad_backend.select_vad_backend("auto", model_path=model_path)
+                self.assertEqual(name, "ten-vad")
+                self.assertIsNotNone(selected)
+
+        # Feed a 16 ms hop (256 samples = 512 bytes) and a 30 ms frame (480 samples).
+        hop_16ms = _make_tone_frame(2000, samples=256)
+        p1 = backend.feed_frame(hop_16ms)
+        self.assertAlmostEqual(p1, 0.82, places=3)
+        self.assertEqual(len(fake_sess.calls), 1)
+        self.assertIsInstance(fake_sess.calls[0]["sr"], _FakeArray)
+
+        # 30 ms frame (480 samples): 1 full hop now, 224 samples buffered; next 30 ms runs 2 more hops.
+        fake_sess.next_prob = 1.4  # clamped to 1.0
+        p2 = backend.feed_frame(_make_tone_frame(2000, samples=480))
+        self.assertAlmostEqual(p2, 1.0, places=3)
+        self.assertEqual(len(fake_sess.calls), 2)
+        self.assertEqual(fake_sess.calls[1]["h"], "state_1")
+
+        p3 = backend.feed_frame(_make_tone_frame(2000, samples=480))
+        self.assertAlmostEqual(p3, 1.0, places=3)
+        self.assertEqual(len(fake_sess.calls), 4)
+        self.assertEqual(fake_sess.calls[2]["h"], "state_2")
+        self.assertEqual(fake_sess.calls[3]["h"], "state_3")
+
+        # reset() clears buffered samples and restores zeroed initial state.
+        backend.reset()
+        p4 = backend.feed_frame(hop_16ms)
+        self.assertAlmostEqual(p4, 1.0, places=3)
+        self.assertEqual(len(fake_sess.calls), 5)
+        self.assertIsInstance(fake_sess.calls[4]["h"], list)
+
+        # Also verify direct session injection without numpy available.
+        fake_sess.calls.clear()
+        fake_sess.next_prob = 0.65
+        with mock.patch("builtins.__import__", side_effect=ImportError("no numpy")):
+            direct = ten_vad_backend.TenVadBackend(session=fake_sess)
+            self.assertAlmostEqual(direct.feed_frame(hop_16ms), 0.65, places=3)
+            self.assertEqual(fake_sess.calls[0]["sr"], 16000)
+
+    def test_vad_state_machine_with_ten_vad_backend_and_relaxed_aec_barge_in(self) -> None:
+        class _StubBackend:
+            def __init__(self) -> None:
+                self.resets = 0
+                self.prob = 0.05
+
+            def feed_frame(self, _pcm: bytes) -> float:
+                return self.prob
+
+            def reset(self) -> None:
+                self.resets += 1
+
+        stub = _StubBackend()
+        cfg = live_voice.VadConfig(
+            echo_min_rms=0.04,
+            echo_cooldown_frames=2,
+            frame_ms=16,
+            pre_roll_frames=4,
+            onset_frames=3,
+            min_speech_frames=4,
+            warmup_frames=0,
+            dc_cooldown_frames=0,
+            vad_backend="ten-vad",
+        )
+        vad = live_voice.VadStateMachine(cfg, backend=stub)
+        self.assertTrue(vad.uses_neural_backend)
+
+        quiet = _make_tone_frame(120, samples=256)
+        speech = _make_tone_frame(3000, samples=256)  # ~0.06 RMS (> 0.04 AEC echo_min_rms)
+
+        for _ in range(4):
+            vad.feed(quiet)
+
+        stub.prob = 0.9
+        for _ in range(2):
+            ev = vad.feed(speech)
+            self.assertFalse(ev.speaking)
+        ev = vad.feed(speech)
+        self.assertTrue(ev.speaking)
+        self.assertTrue(ev.speech_started)
+
+        for _ in range(2):
+            vad.feed(speech)
+
+        # Closes after 9 hops of 16 ms (~144 ms) instead of 22 * 30 ms (660 ms).
+        stub.prob = 0.05
+        for _ in range(8):
+            ev = vad.feed(quiet)
+            self.assertTrue(ev.speaking)
+            self.assertIsNone(ev.utterance_pcm)
+        ev = vad.feed(quiet)
+        self.assertFalse(ev.speaking)
+        self.assertIsNotNone(ev.utterance_pcm)
+
+        # With echo suppression & relaxed AEC gate (0.04), quiet echo is blocked but 0.06 barge-in passes.
+        vad.set_echo_suppressed(True)
+        stub.prob = 0.95
+        low_echo = _make_tone_frame(700, samples=256)  # ~0.015 RMS (< 0.04)
+        for _ in range(4):
+            self.assertFalse(vad.feed(low_echo).speaking)
+        for _ in range(3):
+            ev = vad.feed(speech)
+        self.assertTrue(ev.speaking)
+        vad.reset()
+        self.assertGreaterEqual(stub.resets, 1)
+
+    def test_detect_aec_source_and_capture_cmd_targeting(self) -> None:
+        with (
+            mock.patch("live_voice.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pactl", "pw-record") else None),
+            mock.patch(
+                "live_voice.subprocess.run",
+                return_value=mock.MagicMock(returncode=0, stdout="42\tfreefall_aec_source\tPipeWire\n"),
+            ),
+        ):
+            self.assertTrue(live_voice.detect_aec_source())
+            cmd = live_voice.find_live_capture_cmd()
+            self.assertEqual(
+                cmd,
+                [
+                    "pw-record",
+                    "--target",
+                    "freefall_aec_source",
+                    "--raw",
+                    "--format=s16",
+                    "--rate=16000",
+                    "--channels=1",
+                    "-",
+                ],
+            )
+
+        with (
+            mock.patch("live_voice.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-cli", "pw-record") else None),
+            mock.patch(
+                "live_voice.subprocess.run",
+                return_value=mock.MagicMock(returncode=0, stdout='id 55, type PipeWire:Interface:Node\n\tnode.name = "freefall_aec_source"\n'),
+            ),
+        ):
+            self.assertTrue(live_voice.detect_aec_source())
+
+        with (
+            mock.patch("live_voice.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pactl", "pw-record") else None),
+            mock.patch("live_voice.subprocess.run", side_effect=OSError("no pulse")),
+        ):
+            self.assertFalse(live_voice.detect_aec_source())
+            cmd = live_voice.find_live_capture_cmd()
+            self.assertEqual(
+                cmd,
+                ["pw-record", "--raw", "--format=s16", "--rate=16000", "--channels=1", "-"],
+            )
+
+    def test_build_live_vad_config_and_config_store_roundtrip(self) -> None:
+        with mock.patch("ten_vad_backend.select_vad_backend", return_value=("energy", None)):
+            cfg, name, backend = live_voice.build_live_vad_config(vad_backend="auto", aec_active=True)
+            self.assertEqual(name, "energy")
+            self.assertIsNone(backend)
+            self.assertAlmostEqual(cfg.echo_min_rms, 0.04, places=3)
+            self.assertEqual(cfg.echo_cooldown_frames, 2)
+
+        fake_backend = mock.MagicMock()
+        with mock.patch("ten_vad_backend.select_vad_backend", return_value=("ten-vad", fake_backend)):
+            cfg, name, backend = live_voice.build_live_vad_config(vad_backend="ten-vad", aec_active=True)
+            self.assertEqual(name, "ten-vad")
+            self.assertIs(backend, fake_backend)
+            self.assertEqual(cfg.frame_ms, 16)
+            self.assertEqual(cfg.silence_frames, 9)
+            self.assertAlmostEqual(cfg.echo_min_rms, 0.04, places=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            self.assertEqual(config_store.read_config(cfg_path)["vad_backend"], "auto")
+            config_store.write_config("fake:demo", "local", 1280, cfg_path, vad_backend="ten-vad")
+            self.assertEqual(config_store.read_config(cfg_path)["vad_backend"], "ten-vad")
+            config_store.write_config("fake:demo", "local", 1280, cfg_path, vad_backend="bogus")
+            self.assertEqual(config_store.read_config(cfg_path)["vad_backend"], "auto")
 
 
 if __name__ == "__main__":

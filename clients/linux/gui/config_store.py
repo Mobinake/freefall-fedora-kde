@@ -23,6 +23,8 @@ DEFAULT_CONFIRMATIONS = True
 DEFAULT_CONFIRM_CLOSE = True
 DEFAULT_STT = "openrouter:openai/whisper-large-v3-turbo"
 DEFAULT_STT_LANGUAGE = ""
+DEFAULT_VAD_BACKEND = "auto"
+VAD_BACKEND_CHOICES: tuple[str, ...] = ("auto", "ten-vad", "energy")
 DEFAULT_TTS = "piper"
 DEFAULT_TTS_ENABLED = True
 DEFAULT_TTS_RATE = 1.1
@@ -297,6 +299,14 @@ def _toml_float(value: float) -> str:
     return text
 
 
+def normalize_vad_backend(value: Any) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in VAD_BACKEND_CHOICES:
+            return cleaned
+    return DEFAULT_VAD_BACKEND
+
+
 def normalize_pii_redaction(value: Any) -> str:
     if isinstance(value, bool):
         return "on" if value else "off"
@@ -385,6 +395,7 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "max_width": DEFAULT_MAX_WIDTH,
         "stt": DEFAULT_STT,
         "stt_language": DEFAULT_STT_LANGUAGE,
+        "vad_backend": DEFAULT_VAD_BACKEND,
         "tts": DEFAULT_TTS,
         "tts_enabled": DEFAULT_TTS_ENABLED,
         "tts_rate": DEFAULT_TTS_RATE,
@@ -415,6 +426,8 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["stt"] = data["stt"].strip()
     if isinstance(data.get("stt_language"), str):
         result["stt_language"] = data["stt_language"].strip()
+    if "vad_backend" in data:
+        result["vad_backend"] = normalize_vad_backend(data["vad_backend"])
     if isinstance(data.get("tts"), str) and data["tts"].strip():
         result["tts"] = data["tts"].strip()
     if isinstance(data.get("tts_enabled"), bool):
@@ -450,6 +463,7 @@ def write_config(
     confirm_close: bool | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
+    vad_backend: str | None = None,
     tts: str | None = None,
     tts_enabled: bool | None = None,
     tts_rate: float | None = None,
@@ -477,6 +491,8 @@ def write_config(
         updates["stt"] = _toml_string(stt.strip() or "off")
     if stt_language is not None:
         updates["stt_language"] = _toml_string(stt_language.strip())
+    if vad_backend is not None:
+        updates["vad_backend"] = _toml_string(normalize_vad_backend(vad_backend))
     if tts is not None:
         updates["tts"] = _toml_string(tts.strip() or DEFAULT_TTS)
     if tts_enabled is not None:

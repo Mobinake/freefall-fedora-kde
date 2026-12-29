@@ -10,6 +10,7 @@ import math
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import textwrap
 import time
@@ -287,6 +288,30 @@ def _perm_checks_macos() -> list[tuple[str, str, str]]:
     return rows
 
 
+def _detect_pipewire_aec_linux(timeout: float = 0.6) -> bool:
+    """Return True if the `freefall_aec_source` PipeWire echo-cancel node is active."""
+    checks: tuple[tuple[str, list[str]], ...] = (
+        ("pactl", ["pactl", "list", "short", "sources"]),
+        ("pw-cli", ["pw-cli", "ls", "Node"]),
+    )
+    for exe, cmd in checks:
+        if not shutil.which(exe):
+            continue
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode == 0 and "freefall_aec_source" in (res.stdout or ""):
+            return True
+    return False
+
+
 def _perm_checks_linux() -> list[tuple[str, str, str]]:
     """Report the Linux desktop prerequisites that the native client relies on."""
     import ctypes
@@ -361,6 +386,16 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
                 "Accessibility bus",
                 "limited",
                 "DBUS_SESSION_BUS_ADDRESS is not set (run from a desktop session for AT-SPI)",
+            )
+        )
+    if _detect_pipewire_aec_linux():
+        rows.append(("PipeWire AEC", "ok", "freefall_aec_source active for echo-canceled voice"))
+    else:
+        rows.append(
+            (
+                "PipeWire AEC",
+                "optional",
+                "freefall_aec_source not loaded (install via install-desktop.sh --install-aec)",
             )
         )
     return rows

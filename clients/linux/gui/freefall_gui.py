@@ -1789,6 +1789,27 @@ class SettingsDialog(QDialog):
         lang_row.addWidget(self.stt_lang_box)
         voice_body.addLayout(lang_row)
 
+        vad_row = QHBoxLayout()
+        vad_lbl = QLabel("Voice Activity (VAD)")
+        vad_lbl.setObjectName("fieldLabel")
+        self.vad_backend_box = QComboBox()
+        for code, label in (
+            ("auto", "Auto (TEN-VAD if available)"),
+            ("ten-vad", "TEN-VAD (ONNX)"),
+            ("energy", "Energy + ZCR"),
+        ):
+            self.vad_backend_box.addItem(label, code)
+        cur_vad = config_store.normalize_vad_backend(
+            cfg.get("vad_backend", config_store.DEFAULT_VAD_BACKEND)
+        )
+        vad_idx = self.vad_backend_box.findData(cur_vad)
+        self.vad_backend_box.setCurrentIndex(vad_idx if vad_idx >= 0 else 0)
+        self.vad_backend_box.setMinimumWidth(175)
+        vad_row.addWidget(vad_lbl)
+        vad_row.addStretch()
+        vad_row.addWidget(self.vad_backend_box)
+        voice_body.addLayout(vad_row)
+
         tts_lbl = QLabel("Spoken Replies (TTS Engine)")
         tts_lbl.setObjectName("fieldLabel")
         self.tts_box = QComboBox()
@@ -2017,6 +2038,7 @@ class SettingsDialog(QDialog):
         self.confirm_actions_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
         self.stt_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.stt_lang_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
+        self.vad_backend_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
         self.tts_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.key_input.textChanged.connect(lambda _t: self._refresh_section_summaries())
         self.remove_key_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
@@ -2313,6 +2335,7 @@ class SettingsDialog(QDialog):
         confirm_active = bool(self.confirm_actions_cb.isChecked())
         stt = self.stt_box.currentText().strip() or "off"
         stt_language = str(self.stt_lang_box.currentData() or "").strip()
+        vad_backend = config_store.normalize_vad_backend(self.vad_backend_box.currentData())
         tts = self.tts_box.currentText().strip() or config_store.DEFAULT_TTS
         tts_enabled = bool(self.tts_enabled_cb.isChecked())
         tts_rate = config_store.clamp_tts_rate(self.tts_rate_spin.value())
@@ -2340,6 +2363,7 @@ class SettingsDialog(QDialog):
                 confirm_close=confirm_active,
                 stt=stt,
                 stt_language=stt_language,
+                vad_backend=vad_backend,
                 tts=tts,
                 tts_enabled=tts_enabled,
                 tts_rate=tts_rate,
@@ -2363,6 +2387,7 @@ class SettingsDialog(QDialog):
             "max_width": max_width,
             "stt": stt,
             "stt_language": stt_language,
+            "vad_backend": vad_backend,
             "tts": tts,
             "tts_enabled": tts_enabled,
             "tts_rate": tts_rate,
@@ -2632,6 +2657,7 @@ class FreefallWindow(QWidget):
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
+                "vad_backend": config_store.DEFAULT_VAD_BACKEND,
                 "tts": config_store.DEFAULT_TTS,
                 "tts_enabled": config_store.DEFAULT_TTS_ENABLED,
                 "tts_rate": config_store.DEFAULT_TTS_RATE,
@@ -2665,6 +2691,11 @@ class FreefallWindow(QWidget):
 
     def _active_stt_language(self) -> str:
         return str(self._cfg.get("stt_language", config_store.DEFAULT_STT_LANGUAGE)).strip()
+
+    def _active_vad_backend(self) -> str:
+        return config_store.normalize_vad_backend(
+            self._cfg.get("vad_backend", config_store.DEFAULT_VAD_BACKEND)
+        )
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -4742,7 +4773,8 @@ class FreefallWindow(QWidget):
                 self.open_settings(focus_key=True, focus_key_env=stt_key)
                 return
 
-        capture_cmd = live_voice.find_live_capture_cmd()
+        aec_active = live_voice.detect_aec_source()
+        capture_cmd = live_voice.find_live_capture_cmd(aec_active=aec_active)
         if capture_cmd is None:
             self._set_state("error", "No mic recorder")
             self._show_answer(
@@ -4751,6 +4783,17 @@ class FreefallWindow(QWidget):
                 is_error=True,
             )
             return
+
+        vad_cfg, vad_name, vad_backend_obj = live_voice.build_live_vad_config(
+            vad_backend=self._active_vad_backend(),
+            aec_active=aec_active,
+        )
+        if hasattr(self._live_mic, "reconfigure"):
+            self._live_mic.reconfigure(
+                vad_config=vad_cfg,
+                vad_backend=vad_backend_obj,
+                capture_cmd=capture_cmd,
+            )
 
         backend = _find_freefall_backend()
         if backend is None:
@@ -4870,7 +4913,8 @@ class FreefallWindow(QWidget):
         self._set_state("live", "Listening (starting Drive)..." if capture_cmd is not None else "Starting Live...")
         self._log.write(
             "live",
-            f"Starting Live session (mode={self._mode}, effective_mode={effective_mode})",
+            f"Starting Live session (mode={self._mode}, effective_mode={effective_mode}, "
+            f"aec={aec_active}, vad={vad_name})",
         )
         self._start_process(program, args, child_env)
 
@@ -6772,6 +6816,7 @@ def main(argv: list[str] | None = None) -> int:
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
+                "vad_backend": config_store.DEFAULT_VAD_BACKEND,
                 "tts": config_store.DEFAULT_TTS,
                 "tts_enabled": config_store.DEFAULT_TTS_ENABLED,
                 "tts_rate": config_store.DEFAULT_TTS_RATE,

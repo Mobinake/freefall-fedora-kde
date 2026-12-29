@@ -4,21 +4,25 @@
 # Plasma icon and sycoca caches.
 #
 # Usage:
-#   clients/linux/packaging/install-desktop.sh [--appimage PATH]
+#   clients/linux/packaging/install-desktop.sh [--appimage PATH] [--install-aec]
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 APPIMAGE="$ROOT/.scratch/appimage/Freefall-x86_64.AppImage"
 ICON_SVG="$ROOT/clients/linux/packaging/freefall.svg"
+AEC_CONF="$ROOT/clients/linux/packaging/freefall-aec.conf"
 ICON_SIZES=(32 48 64 128 256 512)
+INSTALL_AEC=0
 
 usage() {
   cat <<'EOF'
-Usage: install-desktop.sh [--appimage PATH]
+Usage: install-desktop.sh [--appimage PATH] [--install-aec]
 
 Options:
   --appimage PATH  Path to Freefall-x86_64.AppImage
                    (default: <repo>/.scratch/appimage/Freefall-x86_64.AppImage)
+  --install-aec    Install PipeWire WebRTC echo-cancellation config into
+                   ~/.config/pipewire/pipewire.conf.d/freefall-aec.conf
   -h, --help       Show this help message
 EOF
 }
@@ -35,6 +39,10 @@ while [ $# -gt 0 ]; do
       ;;
     --appimage=*)
       APPIMAGE="${1#--appimage=}"
+      shift
+      ;;
+    --install-aec)
+      INSTALL_AEC=1
       shift
       ;;
     -h|--help)
@@ -248,6 +256,20 @@ if command -v kbuildsycoca6 >/dev/null 2>&1; then
       echo "   refreshed KDE sycoca cache for locale: $lang_tag ($matched_locale)"
     fi
   done
+fi
+
+if [ "$INSTALL_AEC" -eq 1 ]; then
+  if [ ! -f "$AEC_CONF" ]; then
+    echo "error: PipeWire AEC config not found: $AEC_CONF" >&2
+    exit 1
+  fi
+  CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+  PW_CONF_DEST="$CONFIG_HOME/pipewire/pipewire.conf.d/freefall-aec.conf"
+  echo "Installing PipeWire WebRTC AEC config: $PW_CONF_DEST"
+  install -Dm 0644 "$AEC_CONF" "$PW_CONF_DEST"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user restart pipewire >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "Done: Freefall desktop entry and icons installed."
