@@ -271,6 +271,9 @@ pub enum TaskSignal {
     Task(String),
     TaskQueued(String),
     Steer(String),
+    LiveStart { provider: Option<String>, speak: bool },
+    LiveStop,
+    AudioChunk { pcm_b64: String },
     Cancel,
     Quit,
     Eof,
@@ -299,6 +302,9 @@ pub enum StdinCommand {
     Confirm { confirm_id: String, approved: bool },
     Task { text: String, queue: bool },
     Steer { text: String },
+    LiveStart { provider: Option<String>, speak: bool },
+    LiveStop,
+    AudioChunk { pcm_b64: String },
     Cancel,
     Quit,
     Stop,
@@ -351,6 +357,38 @@ pub fn parse_stdin_command(line: &str) -> Result<StdinCommand, String> {
                 .ok_or("steer requires non-empty text")?
                 .to_string();
             Ok(StdinCommand::Steer { text })
+        }
+        "live.start" => {
+            let provider = match v.get("provider") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return Err("live.start provider cannot be empty".into());
+                    }
+                    Some(trimmed.to_string())
+                }
+                _ => return Err("live.start provider must be a string or null".into()),
+            };
+            let speak = match v.get("speak") {
+                None => false,
+                Some(b) => b.as_bool().ok_or("live.start speak must be a boolean")?,
+            };
+            Ok(StdinCommand::LiveStart { provider, speak })
+        }
+        "live.stop" => Ok(StdinCommand::LiveStop),
+        "audio.chunk" => {
+            let pcm_b64 = v
+                .get("pcm_b64")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or("audio.chunk requires non-empty pcm_b64")?
+                .to_string();
+            let decoded = crate::session::base64_decode(&pcm_b64)?;
+            if decoded.len() % 2 != 0 {
+                return Err("audio.chunk pcm_b64 must decode to an even number of PCM16 bytes".into());
+            }
+            Ok(StdinCommand::AudioChunk { pcm_b64 })
         }
         "cancel" => Ok(StdinCommand::Cancel),
         "quit" => Ok(StdinCommand::Quit),
@@ -716,6 +754,8 @@ fn run_live_loop<T: Transport>(
 ) -> Result<(), String> {
     let mut pending_task: Option<String> = None;
     let mut queued: VecDeque<String> = VecDeque::new();
+    let mut live_multimodal_active = false;
+    let mut last_idle_frame = Instant::now();
     loop {
         let text = if let Some(next) = pending_task.take().or_else(|| queued.pop_front()) {
             next
@@ -731,25 +771,50 @@ fn run_live_loop<T: Transport>(
                 let _ = c.release_input();
                 return Ok(());
             }
-            match task_source() {
-                TaskSignal::Task(text) | TaskSignal::TaskQueued(text) | TaskSignal::Steer(text) => text,
-                TaskSignal::Quit | TaskSignal::Eof => {
-                    queued.clear();
-                    let released = c.release_input();
-                    if !released.is_empty() {
-                        output(format!("released: {}", released.join(", ")));
+            let mut next_text: Option<String> = None;
+            for _ in 0..64 {
+                match task_source() {
+                    TaskSignal::Task(text) | TaskSignal::TaskQueued(text) | TaskSignal::Steer(text) => {
+                        next_text = Some(text);
+                        break;
                     }
-                    for line in log_lines("log", c.log.drain(..)) {
-                        output(line);
+                    TaskSignal::LiveStart { provider, speak } => {
+                        c.send_live_start(provider.as_deref(), speak)?;
+                        live_multimodal_active = true;
+                        last_idle_frame = Instant::now();
                     }
-                    return Ok(());
+                    TaskSignal::LiveStop => {
+                        c.send_live_stop()?;
+                        live_multimodal_active = false;
+                    }
+                    TaskSignal::AudioChunk { pcm_b64 } => {
+                        c.send_audio_chunk(&pcm_b64)?;
+                    }
+                    TaskSignal::Quit | TaskSignal::Eof => {
+                        if live_multimodal_active {
+                            let _ = c.send_live_stop();
+                        }
+                        queued.clear();
+                        let released = c.release_input();
+                        if !released.is_empty() {
+                            output(format!("released: {}", released.join(", ")));
+                        }
+                        for line in log_lines("log", c.log.drain(..)) {
+                            output(line);
+                        }
+                        return Ok(());
+                    }
+                    TaskSignal::Cancel => {
+                        queued.clear();
+                    }
+                    TaskSignal::None => break,
                 }
-                TaskSignal::Cancel => {
-                    queued.clear();
-                    continue;
-                }
-                TaskSignal::None => {
-                    let _ = c.pump(Duration::from_millis(50))?;
+            }
+            match next_text {
+                Some(text) => text,
+                None => {
+                    let poll_ms = if live_multimodal_active { 15 } else { 50 };
+                    let _ = c.pump(Duration::from_millis(poll_ms))?;
                     if c.stopped() {
                         queued.clear();
                         let reason = stop_reason.map_or("Esc pressed twice", |f| f());
@@ -759,6 +824,12 @@ fn run_live_loop<T: Transport>(
                         output(format!("stopped: {reason}"));
                         let _ = c.release_input();
                         return Ok(());
+                    }
+                    if live_multimodal_active
+                        && last_idle_frame.elapsed() >= live_frame_interval(c.last_action_elapsed())
+                    {
+                        c.capture_if_changed(LIVE_FRAME_HEARTBEAT)?;
+                        last_idle_frame = Instant::now();
                     }
                     continue;
                 }
@@ -834,37 +905,48 @@ fn wait_for_live_task<T: Transport>(
         if c.stopped() {
             return Ok((false, Some("stopped".into()), NextLive::ExitOk));
         }
-        match task_source() {
-            TaskSignal::None => {}
-            TaskSignal::Steer(steer_text) => {
-                // Mid-flight steering adapts the active task without cancelling or clearing queued clauses.
-                if !steer_text.trim().is_empty() {
-                    c.send_steer(&steer_text)?;
+        for _ in 0..32 {
+            match task_source() {
+                TaskSignal::None => break,
+                TaskSignal::Steer(steer_text) => {
+                    // Mid-flight steering adapts the active task without cancelling or clearing queued clauses.
+                    if !steer_text.trim().is_empty() {
+                        c.send_steer(&steer_text)?;
+                    }
                 }
-            }
-            TaskSignal::TaskQueued(next_text) => {
-                if let Some(ev) = enqueue_live_task(queued, next_text) {
-                    c.emit_event(ev);
+                TaskSignal::LiveStart { provider, speak } => {
+                    c.send_live_start(provider.as_deref(), speak)?;
                 }
-            }
-            TaskSignal::Cancel => {
-                // Cancel clears pending clauses so stale work never runs afterward.
-                queued.clear();
-                c.cancel_current_task()?;
-                drain_after_cancel(c)?;
-                let next = if c.stopped() { NextLive::Stopped } else { NextLive::Idle };
-                return Ok((false, Some("cancelled".into()), next));
-            }
-            TaskSignal::Task(next_text) => {
-                // Explicit interrupting task supersedes queued clauses.
-                queued.clear();
-                c.cancel_current_task()?;
-                return Ok((false, Some("interrupted".into()), NextLive::RunTask(next_text)));
-            }
-            TaskSignal::Quit | TaskSignal::Eof => {
-                queued.clear();
-                c.cancel_current_task()?;
-                return Ok((false, Some("quit".into()), NextLive::ExitOk));
+                TaskSignal::LiveStop => {
+                    c.send_live_stop()?;
+                }
+                TaskSignal::AudioChunk { pcm_b64 } => {
+                    c.send_audio_chunk(&pcm_b64)?;
+                }
+                TaskSignal::TaskQueued(next_text) => {
+                    if let Some(ev) = enqueue_live_task(queued, next_text) {
+                        c.emit_event(ev);
+                    }
+                }
+                TaskSignal::Cancel => {
+                    // Cancel clears pending clauses so stale work never runs afterward.
+                    queued.clear();
+                    c.cancel_current_task()?;
+                    drain_after_cancel(c)?;
+                    let next = if c.stopped() { NextLive::Stopped } else { NextLive::Idle };
+                    return Ok((false, Some("cancelled".into()), next));
+                }
+                TaskSignal::Task(next_text) => {
+                    // Explicit interrupting task supersedes queued clauses.
+                    queued.clear();
+                    c.cancel_current_task()?;
+                    return Ok((false, Some("interrupted".into()), NextLive::RunTask(next_text)));
+                }
+                TaskSignal::Quit | TaskSignal::Eof => {
+                    queued.clear();
+                    c.cancel_current_task()?;
+                    return Ok((false, Some("quit".into()), NextLive::ExitOk));
+                }
             }
         }
         let event = c.pump(remaining.min(Duration::from_millis(50)))?;
@@ -2932,5 +3014,168 @@ mod tests {
         assert!(events.borrow().iter().any(|ev| {
             matches!(ev, LiveEvent::TaskSteered { text, title } if text == "salgo de Madrid" && title == "Madrid")
         }));
+    }
+
+    #[test]
+    fn parse_stdin_command_handles_live_start_stop_and_audio_chunk() {
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"live.start","provider":"gemini-live:gemini-live-1","speak":true}"#).unwrap(),
+            StdinCommand::LiveStart {
+                provider: Some("gemini-live:gemini-live-1".into()),
+                speak: true,
+            }
+        );
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"live.start"}"#).unwrap(),
+            StdinCommand::LiveStart {
+                provider: None,
+                speak: false,
+            }
+        );
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"live.stop"}"#).unwrap(),
+            StdinCommand::LiveStop
+        );
+        assert_eq!(
+            parse_stdin_command(r#"{"op":"audio.chunk","pcm_b64":"AAECAw=="}"#).unwrap(),
+            StdinCommand::AudioChunk {
+                pcm_b64: "AAECAw==".into(),
+            }
+        );
+        for bad in [
+            r#"{"op":"live.start","provider":""}"#,
+            r#"{"op":"live.start","speak":"yes"}"#,
+            r#"{"op":"audio.chunk"}"#,
+            r#"{"op":"audio.chunk","pcm_b64":""}"#,
+            r#"{"op":"audio.chunk","pcm_b64":"not_base64!"}"#,
+            r#"{"op":"audio.chunk","pcm_b64":"AQ=="}"#,
+        ] {
+            assert!(parse_stdin_command(bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn stdin_tasks_live_multimodal_bridges_audio_in_and_voice_out() {
+        use crate::media::{MediaKind, decode, encode as media_encode};
+        use crate::protocol::{encode, ev};
+        use crate::transport::Incoming;
+        use serde_json::json;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let mut got_live_start = false;
+            let mut got_live_stop = false;
+            let mut audio_chunks = Vec::new();
+            loop {
+                match brain.recv(Duration::from_secs(2)).unwrap() {
+                    Some(Incoming::Text(t)) => {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        let kind = v["type"].as_str().unwrap_or("");
+                        if kind == ev::SESSION_CREATE {
+                            let body = json!({"session": "s_1", "brain": "test"});
+                            brain
+                                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &body))
+                                .unwrap();
+                        } else if kind == ev::LIVE_START {
+                            got_live_start = true;
+                            brain
+                                .send_text(encode(
+                                    ev::LIVE_STATE,
+                                    Some("s_1"),
+                                    0.1,
+                                    2,
+                                    &json!({"on": true, "provider": "gemini-live:gemini-live-1", "audio_rate": 24000}),
+                                ))
+                                .unwrap();
+                            brain
+                                .send_binary(media_encode(MediaKind::VoiceOut, 0.2, 1, &[0x10, 0x20, 0x30, 0x40]))
+                                .unwrap();
+                        } else if kind == ev::LIVE_STOP {
+                            got_live_stop = true;
+                            break;
+                        }
+                    }
+                    Some(Incoming::Binary(b)) => {
+                        if let Ok((MediaKind::AudioIn, _, _, payload)) = decode(&b) {
+                            audio_chunks.push(payload.to_vec());
+                        }
+                    }
+                    Some(Incoming::Closed) | None => break,
+                }
+            }
+            (got_live_start, got_live_stop, audio_chunks)
+        });
+
+        let mut a = parse_args(&s(&["--fake", "--seconds", "5"])).unwrap();
+        a.stdin_tasks = true;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_log = events.clone();
+        let saw_voice_out = Rc::new(RefCell::new(false));
+        let ev_voice = saw_voice_out.clone();
+        let src_voice = saw_voice_out.clone();
+        let mut phase = 0usize;
+        let io = RunIo {
+            events: Some(Box::new(move |ev| {
+                if matches!(ev, LiveEvent::VoiceOut { .. }) {
+                    *ev_voice.borrow_mut() = true;
+                }
+                ev_log.borrow_mut().push(ev);
+            })),
+            task_source: Some(Box::new(move || match phase {
+                0 => {
+                    phase = 1;
+                    TaskSignal::LiveStart {
+                        provider: Some("gemini-live:gemini-live-1".into()),
+                        speak: true,
+                    }
+                }
+                1 => {
+                    phase = 2;
+                    TaskSignal::AudioChunk {
+                        pcm_b64: crate::session::base64_encode(&[0x01, 0x02, 0x03, 0x04]),
+                    }
+                }
+                2 if *src_voice.borrow() => {
+                    phase = 3;
+                    TaskSignal::LiveStop
+                }
+                3 => {
+                    phase = 4;
+                    TaskSignal::Quit
+                }
+                _ => TaskSignal::None,
+            })),
+            ..RunIo::default()
+        };
+
+        let mut out = Vec::new();
+        run_with_transport(
+            "test",
+            &a,
+            transport,
+            fakes::backends(None).0,
+            RunHooks::fake(),
+            io,
+            |l| out.push(l),
+        )
+        .unwrap();
+        let (got_start, got_stop, audio_chunks) = brain_side.join().unwrap();
+        assert!(got_start);
+        assert!(got_stop);
+        assert_eq!(audio_chunks, vec![vec![0x01, 0x02, 0x03, 0x04]]);
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|ev| { matches!(ev, LiveEvent::VoiceOut { sample_rate: 24000, .. }) })
+        );
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|ev| { matches!(ev, LiveEvent::LiveState { on: true, .. }) })
+        );
     }
 }

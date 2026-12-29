@@ -1384,5 +1384,152 @@ class TenVadAndPipeWireAecTests(unittest.TestCase):
             self.assertEqual(config_store.read_config(cfg_path)["vad_backend"], "auto")
 
 
+class LiveMultimodalBridgeGuiTests(unittest.TestCase):
+    def test_resample_pcm16_mono_16k_and_48k_to_24k(self) -> None:
+        import voice_controller
+
+        # 30 ms at 16 kHz = 480 samples -> 720 samples at 24 kHz
+        src_16k = _make_tone_frame(8000, freq_hz=440.0, samples=480)
+        out_24k = voice_controller.resample_pcm16_mono(src_16k, 16000, 24000)
+        self.assertEqual(len(out_24k), 720 * 2)
+
+        # 20 ms at 48 kHz = 960 samples -> 480 samples at 24 kHz
+        src_48k = _make_tone_frame(8000, freq_hz=440.0, samples=960)
+        out_from_48k = voice_controller.resample_pcm16_mono(src_48k, 48000, 24000)
+        self.assertEqual(len(out_from_48k), 480 * 2)
+
+        # 24 kHz passthrough trims trailing odd byte safely
+        self.assertEqual(voice_controller.resample_pcm16_mono(b"\x01\x02\x03", 24000, 24000), b"\x01\x02")
+        self.assertEqual(voice_controller.resample_pcm16_mono(b"", 16000, 24000), b"")
+
+    def test_find_voice_out_cmd_prefers_pw_play_24k_and_player_writes_and_interrupts(self) -> None:
+        import voice_controller
+
+        with mock.patch("voice_controller.shutil.which", side_effect=lambda n: "/usr/bin/pw-play" if n == "pw-play" else None):
+            self.assertEqual(
+                voice_controller.find_voice_out_cmd(24000),
+                ["pw-play", "--raw", "--format=s16", "--rate=24000", "--channels=1", "-"],
+            )
+
+        written = bytearray()
+        terminated = []
+
+        class _FakeStdin:
+            def write(self, data: bytes) -> int:
+                written.extend(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = _FakeStdin()
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                terminated.append(True)
+
+        launched: list[list[str]] = []
+
+        def _fake_popen(cmd, **_kwargs):
+            launched.append(list(cmd))
+            return _FakeProc()
+
+        player = voice_controller.LiveVoiceOutPlayer(popen_fn=_fake_popen)
+        with mock.patch("voice_controller.shutil.which", side_effect=lambda n: "/usr/bin/pw-play" if n == "pw-play" else None):
+            player.play(b"\x10\x20\x30\x40", sample_rate=24000)
+            deadline = __import__("time").monotonic() + 1.0
+            while bytes(written) != b"\x10\x20\x30\x40" and __import__("time").monotonic() < deadline:
+                __import__("time").sleep(0.01)
+            self.assertEqual(bytes(written), b"\x10\x20\x30\x40")
+            self.assertEqual(
+                launched[0],
+                ["pw-play", "--raw", "--format=s16", "--rate=24000", "--channels=1", "-"],
+            )
+            player.close()
+            self.assertTrue(terminated)
+
+    def test_live_multimodal_streams_audio_chunks_and_plays_voice_out_without_stt(self) -> None:
+        import base64
+        from PySide6.QtWidgets import QApplication
+        import freefall_gui
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            secrets_path = Path(tmp) / "secrets.env"
+            config_store.write_config(
+                config_store.DEFAULT_PROVIDER,
+                config_store.DEFAULT_DECIDER,
+                1920,
+                path=cfg_path,
+                voice_engine="live_multimodal",
+                live_provider="gemini-live:gemini-live-1",
+            )
+            config_store.write_secrets({"GEMINI_API_KEY": "AIzaTestKey123456789012"}, path=secrets_path)
+            orig_cfg = config_store.default_config_path
+            orig_sec = config_store.default_secrets_path
+            try:
+                config_store.default_config_path = lambda: cfg_path
+                config_store.default_secrets_path = lambda: secrets_path
+                win = freefall_gui.FreefallWindow(warmup_tts=False)
+            finally:
+                config_store.default_config_path = orig_cfg
+                config_store.default_secrets_path = orig_sec
+
+            sent_stdin: list[dict] = []
+            played_voice: list[tuple[bytes, int]] = []
+            win._write_stdin_json = lambda payload: sent_stdin.append(dict(payload))
+            win._voice.play_voice_out = lambda pcm, sample_rate=24000: played_voice.append((pcm, sample_rate))
+
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_muted = False
+            win._live_tts_enabled = True
+
+            # live.ready triggers live.start with live_provider
+            win._dispatch_event({"event": "live.ready", "mode": "drive"})
+            self.assertEqual(
+                sent_stdin[0],
+                {"op": "live.start", "provider": "gemini-live:gemini-live-1", "speak": True},
+            )
+
+            # Raw 16 kHz AEC frame resamples to 24 kHz and emits audio.chunk
+            raw_16k = _make_tone_frame(6000, samples=480)
+            win._on_live_raw_frame(raw_16k, False)
+            app.processEvents()
+            audio_msgs = [m for m in sent_stdin if m.get("op") == "audio.chunk"]
+            self.assertEqual(len(audio_msgs), 1)
+            decoded = base64.b64decode(audio_msgs[0]["pcm_b64"])
+            self.assertEqual(len(decoded), 720 * 2)
+
+            # Local STT utterance callback is bypassed in live_multimodal mode
+            with mock.patch("voice_stt.transcribe_wav_bytes") as stt_mock:
+                win._on_live_utterance(b"RIFF...", 0.1, 300)
+                stt_mock.assert_not_called()
+
+            # Incoming voice.out plays PCM16 24 kHz audio
+            out_b64 = base64.b64encode(b"\x01\x02\x03\x04").decode("ascii")
+            win._dispatch_event({"event": "voice.out", "pcm_b64": out_b64, "sample_rate": 24000})
+            self.assertEqual(played_voice, [(b"\x01\x02\x03\x04", 24000)])
+
+            # live.transcript & live.state update UI cleanly
+            win._dispatch_event({"event": "live.state", "on": True, "provider": "gemini-live:gemini-live-1", "audio_rate": 24000})
+            win._dispatch_event({"event": "live.transcript", "role": "agent", "text": "Done!", "final": True})
+            self.assertEqual(win._live_last_transcript, "Freefall: Done!")
+
+            win._running = True
+            win._process = mock.MagicMock()
+            win.stop_live_mode(close_process=True)
+            self.assertTrue(any(m.get("op") == "live.stop" for m in sent_stdin))
+            win.close()
+
+
 if __name__ == "__main__":
     unittest.main()

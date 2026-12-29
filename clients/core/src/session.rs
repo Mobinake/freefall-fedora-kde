@@ -197,6 +197,27 @@ pub enum LiveEvent {
         text: String,
         title: String,
     },
+    LiveState {
+        on: bool,
+        provider: Option<String>,
+        fps: Option<f64>,
+        audio_rate: Option<u32>,
+        error: Option<String>,
+    },
+    LiveTranscript {
+        role: String,
+        text: String,
+        is_final: Option<bool>,
+    },
+    LiveActivity {
+        who: String,
+        active: bool,
+        interrupted: Option<bool>,
+    },
+    VoiceOut {
+        pcm_b64: String,
+        sample_rate: u32,
+    },
     TurnDone {
         ok: bool,
         error: Option<String>,
@@ -354,6 +375,62 @@ impl LiveEvent {
                 "event": "task.steered",
                 "text": text,
                 "title": title,
+            }),
+            LiveEvent::LiveState {
+                on,
+                provider,
+                fps,
+                audio_rate,
+                error,
+            } => {
+                let mut v = json!({
+                    "event": "live.state",
+                    "on": on,
+                });
+                if let Some(provider) = provider {
+                    v["provider"] = json!(provider);
+                }
+                if let Some(fps) = fps {
+                    v["fps"] = json!(fps);
+                }
+                if let Some(audio_rate) = audio_rate {
+                    v["audio_rate"] = json!(audio_rate);
+                }
+                if let Some(error) = error {
+                    v["error"] = json!(error);
+                }
+                v
+            }
+            LiveEvent::LiveTranscript { role, text, is_final } => {
+                let mut v = json!({
+                    "event": "live.transcript",
+                    "role": role,
+                    "text": text,
+                });
+                if let Some(is_final) = is_final {
+                    v["final"] = json!(is_final);
+                }
+                v
+            }
+            LiveEvent::LiveActivity {
+                who,
+                active,
+                interrupted,
+            } => {
+                let mut v = json!({
+                    "event": "live.activity",
+                    "who": who,
+                    "active": active,
+                });
+                if let Some(interrupted) = interrupted {
+                    v["interrupted"] = json!(interrupted);
+                }
+                v
+            }
+            LiveEvent::VoiceOut { pcm_b64, sample_rate } => json!({
+                "event": "voice.out",
+                "pcm_b64": pcm_b64,
+                "sample_rate": sample_rate,
             }),
             LiveEvent::TurnDone { ok, error, actions } => json!({
                 "event": "turn.done",
@@ -543,6 +620,8 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+type ActiveTableCache = (String, Vec<AxElement>, Vec<AxElement>, [u32; 2]);
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -551,12 +630,15 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     /// The last table sent, its gate-only rows (`privacy::gate_table`), and
     /// the frame size: the same again goes out as `unchanged`.
     last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
+    /// Last active-window table sent in full-screen Drive mode (includes app name).
+    last_active_table: Option<ActiveTableCache>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Successful Background actions not yet answered with a fresh frame (public #549).
@@ -631,10 +713,12 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
             last_table: None,
+            last_active_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             background_actions: 0,
@@ -736,9 +820,10 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
-        } else if self.b.input.supports_open() {
+        if target_app.is_some() || self.b.ax.supports_active_window_table() {
+            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target or active window
+        }
+        if target_app.is_none() && self.b.input.supports_open() {
             capabilities.push("open".to_string());
         }
         if self.cfg.enable_draw {
@@ -827,6 +912,35 @@ impl<T: Transport> Client<T> {
     pub fn send_steer(&mut self, text: &str) -> Result<(), String> {
         self.last_action_at = Some(Instant::now());
         self.send(ev::INPUT_STEER, &json!({ "text": text, "spoken": true }))
+    }
+
+    /// Start a direct Live Multimodal session on the brain.
+    pub fn send_live_start(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let mut data = serde_json::Map::new();
+        if let Some(p) = provider.map(str::trim).filter(|p| !p.is_empty()) {
+            data.insert("provider".into(), json!(p));
+        }
+        data.insert("speak".into(), json!(speak));
+        self.send(ev::LIVE_START, &Value::Object(data))
+    }
+
+    /// Stop the active direct Live Multimodal session on the brain.
+    pub fn send_live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Send one base64-encoded PCM16 24 kHz mono audio chunk over the binary media socket.
+    pub fn send_audio_chunk(&mut self, pcm_b64: &str) -> Result<(), String> {
+        let pcm = base64_decode(pcm_b64)?;
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        if pcm.len() % 2 != 0 {
+            return Err("audio chunk must have even byte count for PCM16".into());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, &pcm))
     }
 
     /// Elapsed time since the last task start, steer, or executed command.
@@ -978,8 +1092,58 @@ impl<T: Transport> Client<T> {
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
+        } else if self.b.ax.supports_active_window_table() {
+            self.send_active_window_table(seq, plan.region, size)?;
         }
         Ok(true)
+    }
+
+    fn send_active_window_table(&mut self, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
+        let Ok(Some((binding, app_name, tree))) = self.b.ax.active_window_tree(region, size) else {
+            return Ok(());
+        };
+        let (elements, truncated) = privacy::element_table(&tree, binding, size);
+        let offscreen = privacy::gate_table(&tree, binding, size, &elements);
+        if self.last_active_table.as_ref() == Some(&(app_name.clone(), elements.clone(), offscreen.clone(), size))
+            && let Some((table, _)) = self.tables.back()
+        {
+            let table = table.clone();
+            return self.send(
+                ev::AX_ELEMENTS,
+                &AxElements {
+                    table,
+                    frame_seq: seq,
+                    frame: size,
+                    app: Some(app_name),
+                    covered: None,
+                    elements: None,
+                    truncated: None,
+                    unchanged: Some(true),
+                    offscreen: None,
+                },
+            );
+        }
+        self.table_serial += 1;
+        let table = format!("t{}", self.table_serial);
+        self.tables.push_back((table.clone(), elements.clone()));
+        while self.tables.len() > KEEP_TABLES {
+            self.tables.pop_front();
+        }
+        self.last_active_table = Some((app_name.clone(), elements.clone(), offscreen.clone(), size));
+        self.send(
+            ev::AX_ELEMENTS,
+            &AxElements {
+                table,
+                frame_seq: seq,
+                frame: size,
+                app: Some(app_name),
+                covered: None,
+                elements: Some(elements),
+                truncated: truncated.then_some(true),
+                unchanged: None,
+                offscreen: (!offscreen.is_empty()).then_some(offscreen),
+            },
+        )
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
@@ -1041,7 +1205,17 @@ impl<T: Transport> Client<T> {
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                if let Ok((MediaKind::VoiceOut, _ts, _seq, payload)) = media::decode(&bytes)
+                    && !payload.is_empty()
+                {
+                    self.emit_event(LiveEvent::VoiceOut {
+                        pcm_b64: base64_encode(payload),
+                        sample_rate: 24000,
+                    });
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -1163,6 +1337,23 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskSteered(s) => self.emit_event(LiveEvent::TaskSteered {
                 text: s.text.clone(),
                 title: s.title.clone().unwrap_or_default(),
+            }),
+            BrainEvent::LiveState(ls) => self.emit_event(LiveEvent::LiveState {
+                on: ls.on,
+                provider: ls.provider.clone(),
+                fps: ls.fps,
+                audio_rate: ls.audio_rate,
+                error: ls.error.clone(),
+            }),
+            BrainEvent::LiveTranscript(lt) => self.emit_event(LiveEvent::LiveTranscript {
+                role: lt.role.clone(),
+                text: lt.text.clone(),
+                is_final: lt.is_final,
+            }),
+            BrainEvent::LiveActivity(la) => self.emit_event(LiveEvent::LiveActivity {
+                who: la.who.clone(),
+                active: la.active,
+                interrupted: la.interrupted,
             }),
             BrainEvent::Other(_) => {}
         }
@@ -1767,6 +1958,84 @@ impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
     }
+}
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHABET[(n >> 18) & 0x3f] as char);
+        out.push(B64_ALPHABET[(n >> 12) & 0x3f] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[(n >> 6) & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[n & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err("invalid base64 length".into());
+    }
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character".into()),
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let pad = match (chunk[2], chunk[3]) {
+            (b'=', b'=') => {
+                if !is_last {
+                    return Err("invalid base64 padding".into());
+                }
+                2
+            }
+            (_, b'=') => {
+                if !is_last || chunk[2] == b'=' {
+                    return Err("invalid base64 padding".into());
+                }
+                1
+            }
+            (b'=', _) => return Err("invalid base64 padding".into()),
+            _ => 0,
+        };
+        let a = val(chunk[0])? as u32;
+        let b = val(chunk[1])? as u32;
+        let c = if pad == 2 { 0 } else { val(chunk[2])? as u32 };
+        let d = if pad >= 1 { 0 } else { val(chunk[3])? as u32 };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if pad == 0 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2635,5 +2904,213 @@ mod tests {
         // Non-overlapping coordinates and clear are allowed.
         assert!(c.run(&cmd("circle 600 600 30", None)).is_ok());
         assert!(c.run(&cmd("clear", None)).is_ok());
+    }
+
+    #[test]
+    fn live_audio_bridge_encodes_audio_in_and_decodes_voice_out_and_live_events() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+        use std::sync::{Arc, Mutex};
+
+        let pcm = vec![0x11u8, 0x22, 0x33, 0x44];
+        let b64 = base64_encode(&pcm);
+        assert_eq!(base64_decode(&b64).unwrap(), pcm);
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("ab=d").is_err());
+
+        let (transport, mut brain) = mem_pair();
+        let backends = fakes::backends(None).0;
+        let mut cfg = ClientConfig::new("freefall-linux/0.3");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut c = Client::new(cfg, transport, backends);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        c.set_event_sink(Box::new(move |ev| sink.lock().unwrap().push(ev)));
+
+        c.send_live_start(Some("gemini-live:gemini-live-1"), true).unwrap();
+        let start_msg = match brain.recv(Duration::from_millis(50)).unwrap().unwrap() {
+            Incoming::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(start_msg["type"], ev::LIVE_START);
+        assert_eq!(start_msg["data"]["provider"], "gemini-live:gemini-live-1");
+        assert_eq!(start_msg["data"]["speak"], true);
+
+        c.send_audio_chunk(&b64).unwrap();
+        let audio_msg = match brain.recv(Duration::from_millis(50)).unwrap().unwrap() {
+            Incoming::Binary(b) => b,
+            other => panic!("expected binary, got {other:?}"),
+        };
+        let (kind, _ts, _seq, payload) = media::decode(&audio_msg).unwrap();
+        assert_eq!(kind, MediaKind::AudioIn);
+        assert_eq!(payload, pcm.as_slice());
+
+        assert!(c.send_audio_chunk(&base64_encode(&[1u8])).is_err());
+
+        c.send_live_stop().unwrap();
+        let stop_msg = match brain.recv(Duration::from_millis(50)).unwrap().unwrap() {
+            Incoming::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(stop_msg["type"], ev::LIVE_STOP);
+
+        // Brain sends VoiceOut binary frame + live.state / live.transcript / live.activity
+        let voice_bytes = vec![0x55u8, 0x66, 0x77, 0x88];
+        brain
+            .send_binary(media::encode(MediaKind::VoiceOut, 0.5, 1, &voice_bytes))
+            .unwrap();
+        assert!(c.pump(Duration::from_millis(50)).unwrap().is_none());
+
+        brain
+            .send_text(encode(
+                ev::LIVE_STATE,
+                Some("s_1"),
+                1.0,
+                1,
+                &json!({"on": true, "provider": "gemini-live:gemini-live-1", "audio_rate": 24000}),
+            ))
+            .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+
+        brain
+            .send_text(encode(
+                ev::LIVE_TRANSCRIPT,
+                Some("s_1"),
+                1.1,
+                2,
+                &json!({"role": "agent", "text": "Hello", "final": true}),
+            ))
+            .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+
+        brain
+            .send_text(encode(
+                ev::LIVE_ACTIVITY,
+                Some("s_1"),
+                1.2,
+                3,
+                &json!({"who": "user", "active": true}),
+            ))
+            .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+
+        let captured = events.lock().unwrap();
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            LiveEvent::VoiceOut { pcm_b64, sample_rate: 24000 } if pcm_b64 == &base64_encode(&voice_bytes)
+        )));
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            LiveEvent::LiveState {
+                on: true,
+                audio_rate: Some(24000),
+                ..
+            }
+        )));
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            LiveEvent::LiveTranscript { role, text, is_final: Some(true) } if role == "agent" && text == "Hello"
+        )));
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            LiveEvent::LiveActivity { who, active: true, .. } if who == "user"
+        )));
+    }
+
+    #[test]
+    fn active_window_table_advertises_ax_elements_in_fullscreen_but_run_element_refuses() {
+        use crate::backend::Accessibility;
+        use crate::fakes;
+        use crate::transport::mem_pair;
+
+        struct ActiveAx;
+        impl Accessibility for ActiveAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(&mut self, _t: TargetBinding, _e: &AxElement, _a: &AxAction) -> Result<&'static str, String> {
+                Err("no_target_app".into())
+            }
+            fn supports_active_window_table(&self) -> bool {
+                true
+            }
+            fn active_window_tree(
+                &mut self,
+                _region: [f64; 4],
+                _frame: [u32; 2],
+            ) -> Result<Option<(TargetBinding, String, Vec<AxNode>)>, String> {
+                let binding = TargetBinding {
+                    pid: 42,
+                    start_time: 99,
+                };
+                let root = AxNode {
+                    role: "window".into(),
+                    title: Some("Browser".into()),
+                    enabled: true,
+                    owner: Some(binding),
+                    rect: [0, 0, 1280, 800],
+                    children: vec![AxNode {
+                        role: "button".into(),
+                        title: Some("Settings".into()),
+                        enabled: true,
+                        owner: Some(binding),
+                        rect: [100, 100, 80, 32],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                Ok(Some((binding, "Firefox".into(), vec![root])))
+            }
+        }
+
+        let (transport, mut brain) = mem_pair();
+        let mut backends = fakes::backends(None).0;
+        backends.ax = Box::new(ActiveAx);
+        let mut cfg = ClientConfig::new("freefall-linux/0.3");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut c = Client::new(cfg, transport, backends);
+        created(&mut brain);
+        c.start(Duration::from_millis(50)).unwrap();
+
+        let create_msg = match brain.recv(Duration::from_millis(50)).unwrap().unwrap() {
+            Incoming::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("expected session.create, got {other:?}"),
+        };
+        let caps = create_msg["data"]["capabilities"].as_array().unwrap();
+        assert!(caps.contains(&json!("ax.elements")));
+
+        assert!(c.capture_once().unwrap());
+        // Drain binary frame + frame.meta, then verify ax.elements carries app name.
+        let mut saw_table = false;
+        while let Ok(Some(msg)) = brain.recv(Duration::from_millis(10)) {
+            if let Incoming::Text(t) = msg {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == ev::AX_ELEMENTS {
+                    assert_eq!(v["data"]["app"], "Firefox");
+                    assert_eq!(v["data"]["elements"].as_array().unwrap().len(), 1);
+                    saw_table = true;
+                }
+            }
+        }
+        assert!(saw_table);
+
+        // FullScreen mode MUST still refuse #N element lines with no_target_app.
+        let cmd = WireCommand {
+            cmd_id: "c1".into(),
+            line: "press #1".into(),
+            seq: Some(1),
+            frame_seq: Some(1),
+            mode: Some(Mode::Drive),
+            target: None,
+            element: Some(ElementRef {
+                table: "t1".into(),
+                n: 1,
+            }),
+            confirmed: None,
+            activate: None,
+        };
+        assert_eq!(c.run(&cmd).unwrap_err(), "no_target_app");
     }
 }

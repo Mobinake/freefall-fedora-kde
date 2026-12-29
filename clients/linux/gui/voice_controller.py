@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import array
+import base64
 import math
 import os
+import queue
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import wave
@@ -79,6 +85,160 @@ def _should_skip_ptt_audio(peak_rms: float, duration_ms: int) -> bool:
     return peak_rms < PTT_MIN_PEAK_RMS or duration_ms < PTT_MIN_DURATION_MS
 
 
+def resample_pcm16_mono(pcm: bytes, src_rate: int, dst_rate: int = 24000) -> bytes:
+    """Resample little-endian signed 16-bit mono PCM (e.g. 16/48 kHz -> 24 kHz)."""
+    if not pcm or src_rate <= 0 or dst_rate <= 0:
+        return b""
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return b""
+    if src_rate == dst_rate:
+        return pcm[:usable]
+    src = array.array("h")
+    src.frombytes(pcm[:usable])
+    if sys.byteorder != "little":
+        src.byteswap()
+    n_in = len(src)
+    if n_in == 0:
+        return b""
+    n_out = max(1, (n_in * dst_rate) // src_rate)
+    out = array.array("h")
+    step = src_rate / float(dst_rate)
+    last_idx = n_in - 1
+    for i in range(n_out):
+        pos = i * step
+        idx = int(pos)
+        if idx >= last_idx:
+            sample = src[last_idx]
+        else:
+            frac = pos - idx
+            s0 = src[idx]
+            s1 = src[idx + 1]
+            sample = int(round(s0 + frac * (s1 - s0)))
+        if sample > 32767:
+            sample = 32767
+        elif sample < -32768:
+            sample = -32768
+        out.append(sample)
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
+def find_voice_out_cmd(sample_rate: int = 24000) -> list[str] | None:
+    """Return PipeWire (or ALSA fallback) raw PCM16 mono playback command."""
+    rate = max(8000, int(sample_rate))
+    if shutil.which("pw-play"):
+        return ["pw-play", "--raw", "--format=s16", f"--rate={rate}", "--channels=1", "-"]
+    if shutil.which("aplay"):
+        return ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-"]
+    return None
+
+
+class LiveVoiceOutPlayer:
+    """Non-blocking streaming player for Live Multimodal `VoiceOut` 24 kHz PCM16 chunks."""
+
+    def __init__(self, popen_fn=subprocess.Popen) -> None:
+        self._popen = popen_fn
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[tuple[bytes, int] | None] = queue.Queue(maxsize=256)
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._rate: int = 24000
+        self._closed = False
+        self._thread: threading.Thread | None = None
+
+    def _ensure_worker(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._run, name="freefall-voice-out", daemon=True)
+        self._thread.start()
+
+    def play(self, pcm: bytes, sample_rate: int = 24000) -> None:
+        if not pcm or self._closed:
+            return
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen" and self._popen is subprocess.Popen:
+            return
+        self._ensure_worker()
+        try:
+            self._queue.put_nowait((pcm, int(sample_rate)))
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait((pcm, int(sample_rate)))
+            except queue.Full:
+                pass
+
+    def _stop_proc_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    def interrupt(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        with self._lock:
+            self._stop_proc_locked()
+
+    def close(self) -> None:
+        self._closed = True
+        self.interrupt()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _run(self) -> None:
+        while not self._closed:
+            item = self._queue.get()
+            if item is None:
+                break
+            pcm, rate = item
+            if not pcm:
+                continue
+            with self._lock:
+                if self._proc is None or self._proc.poll() is not None or self._rate != rate:
+                    self._stop_proc_locked()
+                    cmd = find_voice_out_cmd(rate)
+                    if cmd is None:
+                        continue
+                    try:
+                        self._proc = self._popen(
+                            cmd,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        self._rate = rate
+                    except OSError:
+                        self._proc = None
+                        continue
+                proc = self._proc
+            if proc is None or proc.stdin is None:
+                continue
+            try:
+                proc.stdin.write(pcm)
+                proc.stdin.flush()
+            except (OSError, BrokenPipeError, ValueError):
+                with self._lock:
+                    self._stop_proc_locked()
+
+
 class VoiceController:
     """Manages push-to-talk, always-on Live streaming, coalescing, sound cues, and TTS."""
 
@@ -145,6 +305,8 @@ class VoiceController:
             on_utterance=lambda wav, rms, ms: win._live_utterance_sig.emit(wav, rms, ms),
             on_error=lambda msg: win._live_mic_error_sig.emit(msg),
         )
+        win._live_mic_rate = int(getattr(lv_mod, "SAMPLE_RATE", 16000))
+        win._voice_out_player = LiveVoiceOutPlayer()
         win._live_stt_stream = None
         tts_spec = str(win._cfg.get("tts", config_store.DEFAULT_TTS)).strip() or config_store.DEFAULT_TTS
         tts_enabled = bool(win._cfg.get("tts_enabled", config_store.DEFAULT_TTS_ENABLED))
@@ -570,21 +732,32 @@ class VoiceController:
             win.private_input.setFocus()
             return
 
-        ok, key_name = config_store.has_key_for_provider(win._active_provider())
-        if not ok and key_name:
-            win._refresh_key_banner()
-            win.set_expanded(True)
-            win.open_settings(focus_key=True, focus_key_env=key_name)
-            return
-
-        stt_spec = win._active_stt()
-        if stt_spec != "off":
-            stt_key = voice_stt.stt_needs_key(stt_spec)
-            if stt_key and not config_store.secret_status(stt_key).is_set:
+        voice_engine = win._active_voice_engine()
+        live_provider = win._active_live_provider()
+        if voice_engine == "live_multimodal":
+            ok, key_name = config_store.has_key_for_provider(live_provider)
+            if not ok and key_name:
                 win._refresh_key_banner()
                 win.set_expanded(True)
-                win.open_settings(focus_key=True, focus_key_env=stt_key)
+                win.open_settings(focus_key=True, focus_key_env=key_name)
                 return
+            stt_spec = win._active_stt()
+        else:
+            ok, key_name = config_store.has_key_for_provider(win._active_provider())
+            if not ok and key_name:
+                win._refresh_key_banner()
+                win.set_expanded(True)
+                win.open_settings(focus_key=True, focus_key_env=key_name)
+                return
+
+            stt_spec = win._active_stt()
+            if stt_spec != "off":
+                stt_key = voice_stt.stt_needs_key(stt_spec)
+                if stt_key and not config_store.secret_status(stt_key).is_set:
+                    win._refresh_key_banner()
+                    win.set_expanded(True)
+                    win.open_settings(focus_key=True, focus_key_env=stt_key)
+                    return
 
         lv_mod = _facade_attr("live_voice", live_voice)
         aec_active = lv_mod.detect_aec_source()
@@ -650,6 +823,7 @@ class VoiceController:
             confirm_close=win._active_confirm_close(),
             stt=stt_spec,
             stt_language=win._active_stt_language(),
+            live_provider=live_provider,
         )
 
         win._live_gen += 1
@@ -684,28 +858,30 @@ class VoiceController:
         win._turn_actions = 0
         win._turn_said = False
 
-        # Start streaming Gemini Live STT if configured so WS warms up in parallel with the brain.
+        # Start streaming Gemini Live STT only in BYOK planner mode; in live_multimodal
+        # mode the raw PipeWire AEC audio streams directly to the brain via audio.chunk.
         self.stop_live_stt_stream()
-        try:
-            stt_vendor, stt_model = voice_stt.parse_stt_spec(stt_spec)
-        except ValueError:
-            stt_vendor, stt_model = "off", ""
-        if stt_vendor == "gemini" and gemini_live_stt.is_gemini_live_stt_model(stt_model):
-            gemini_key = child_env.get("GEMINI_API_KEY", "").strip() or child_env.get("GOOGLE_API_KEY", "").strip()
-            if gemini_key:
-                stream = gemini_live_stt.GeminiLiveSttStream(
-                    api_key=gemini_key,
-                    model=stt_model,
-                    language=win._active_stt_language(),
-                    base_url=child_env.get("FREEFALL_GEMINI_BASE_URL", ""),
-                    on_interim=lambda g, s, txt, p, m: win._live_interim_result_sig.emit(g, s, txt, float(p), int(m)),
-                    on_final=lambda g, s, txt, p, m: win._live_stt_result_sig.emit(g, txt, float(p), int(m), s),
-                    on_error=lambda g, s, err: win._live_stt_error_sig.emit(g, err, s),
-                    on_fallback=lambda g, s, wav, p, m: win._on_live_stream_fallback(g, s, wav, float(p), int(m)),
-                    on_log=lambda msg: win._log.write("live", msg),
-                )
-                if stream.start():
-                    win._live_stt_stream = stream
+        if voice_engine != "live_multimodal":
+            try:
+                stt_vendor, stt_model = voice_stt.parse_stt_spec(stt_spec)
+            except ValueError:
+                stt_vendor, stt_model = "off", ""
+            if stt_vendor == "gemini" and gemini_live_stt.is_gemini_live_stt_model(stt_model):
+                gemini_key = child_env.get("GEMINI_API_KEY", "").strip() or child_env.get("GOOGLE_API_KEY", "").strip()
+                if gemini_key:
+                    stream = gemini_live_stt.GeminiLiveSttStream(
+                        api_key=gemini_key,
+                        model=stt_model,
+                        language=win._active_stt_language(),
+                        base_url=child_env.get("FREEFALL_GEMINI_BASE_URL", ""),
+                        on_interim=lambda g, s, txt, p, m: win._live_interim_result_sig.emit(g, s, txt, float(p), int(m)),
+                        on_final=lambda g, s, txt, p, m: win._live_stt_result_sig.emit(g, txt, float(p), int(m), s),
+                        on_error=lambda g, s, err: win._live_stt_error_sig.emit(g, err, s),
+                        on_fallback=lambda g, s, wav, p, m: win._on_live_stream_fallback(g, s, wav, float(p), int(m)),
+                        on_log=lambda msg: win._log.write("live", msg),
+                    )
+                    if stream.start():
+                        win._live_stt_stream = stream
 
         # Start microphone immediately so early speech buffers while backend initializes.
         if capture_cmd is not None:
@@ -743,6 +919,7 @@ class VoiceController:
         win._live_gen += 1
         win._live_preview = False
         was_active = win._live_active
+        was_ready = win._live_backend_ready
         win._live_active = False
         win._live_backend_ready = False
         win._live_pending_tasks.clear()
@@ -765,6 +942,8 @@ class VoiceController:
         win._live_mic.stop()
         self.stop_live_stt_stream()
         win._speaker.interrupt()
+        if hasattr(win, "_voice_out_player"):
+            win._voice_out_player.interrupt()
         if was_active:
             self.play_sound_cue("listen_stop")
         win.live_level_bar.setValue(0)
@@ -773,6 +952,8 @@ class VoiceController:
             win._log.write("live", "Stopping Live session")
         if close_process and win._process is not None and win._running:
             win._stop_requested = True
+            if was_ready and win._active_voice_engine() == "live_multimodal":
+                win._write_stdin_json({"op": "live.stop"})
             win._write_stdin_json({"op": "quit"})
             proc = win._process
             try:
@@ -837,13 +1018,42 @@ class VoiceController:
         self.dispatch_live_task(combined, source="voice", queue=True)
 
     def on_live_raw_frame(self, pcm: bytes, _gated: bool) -> None:
-        # Runs on mic capture thread; only pushes into thread-safe queue.Queue.
+        # Runs on mic capture thread; only pushes into thread-safe queue.Queue or Qt Signal.
         win = self._win
         if not win._live_active:
+            return
+        if win._active_voice_engine() == "live_multimodal":
+            if win._live_backend_ready and not win._live_muted and not _gated and pcm:
+                src_rate = int(getattr(win, "_live_mic_rate", 16000) or 16000)
+                pcm_24k = resample_pcm16_mono(pcm, src_rate, 24000)
+                if pcm_24k:
+                    b64 = base64.b64encode(pcm_24k).decode("ascii")
+                    try:
+                        win._live_audio_chunk_sig.emit(b64)
+                    except RuntimeError:
+                        pass
             return
         stream = win._live_stt_stream
         if stream is not None and stream.is_running and stream.continuous:
             stream.push_continuous_pcm(win._live_gen, pcm)
+
+    def on_live_audio_chunk_b64(self, pcm_b64: str) -> None:
+        win = self._win
+        if not win._live_active or not win._live_backend_ready or win._live_muted or not pcm_b64:
+            return
+        win._write_stdin_json({"op": "audio.chunk", "pcm_b64": pcm_b64})
+
+    def play_voice_out(self, pcm: bytes, sample_rate: int = 24000) -> None:
+        win = self._win
+        if not pcm or not win._live_tts_enabled:
+            return
+        if hasattr(win, "_voice_out_player"):
+            win._voice_out_player.play(pcm, sample_rate=sample_rate)
+
+    def interrupt_voice_out(self) -> None:
+        win = self._win
+        if hasattr(win, "_voice_out_player"):
+            win._voice_out_player.interrupt()
 
     def on_live_speech_audio(self, pcm: bytes) -> None:
         win = self._win
@@ -958,6 +1168,8 @@ class VoiceController:
         win = self._win
         if not win._live_active or win._live_muted or win._live_interim_busy:
             return
+        if win._active_voice_engine() == "live_multimodal":
+            return
         if win._live_stt_stream is not None and win._live_stt_stream.is_running:
             return
         stt_spec = win._active_stt()
@@ -1054,6 +1266,12 @@ class VoiceController:
     def on_live_utterance(self, wav_bytes: bytes, peak_rms: float, speech_ms: int) -> None:
         win = self._win
         if not win._live_active or win._live_muted:
+            return
+        if win._active_voice_engine() == "live_multimodal":
+            win._live_speech_active = False
+            self.restore_live_idle_phase()
+            self.sync_live_idle_timer(reset=True)
+            self.refresh_live_bar()
             return
         win._live_speech_active = False
         self.stop_live_idle_timer()
@@ -1470,6 +1688,8 @@ class VoiceController:
             win._global_hotkey.stop()
         if hasattr(win, "_sound_cues"):
             win._sound_cues.close()
+        if hasattr(win, "_voice_out_player"):
+            win._voice_out_player.close()
         win._speaker.shutdown()
 
 
@@ -1477,6 +1697,7 @@ __all__ = [
     "LIVE_COALESCE_CONTINUE_MS",
     "LIVE_COALESCE_FAST_MS",
     "LIVE_IDLE_TIMEOUT_MS",
+    "LiveVoiceOutPlayer",
     "PTT_MIN_DURATION_MS",
     "PTT_MIN_PEAK_RMS",
     "SLOW_CONNECTION_MS",
@@ -1484,5 +1705,7 @@ __all__ = [
     "VoiceController",
     "_should_skip_ptt_audio",
     "_wav_peak_rms_and_ms",
+    "find_voice_out_cmd",
+    "resample_pcm16_mono",
     "summarize_task_title",
 ]

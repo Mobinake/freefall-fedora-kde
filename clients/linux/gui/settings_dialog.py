@@ -509,6 +509,41 @@ class SettingsDialog(QDialog):
         # Section 2: Voice (STT & TTS) (collapsed by default for compact layout)
         self.voice_section = CollapsibleSection("Voice (STT & TTS)", expanded=False, icons_map=qss_icons)
         voice_body = self.voice_section.body_layout()
+
+        engine_row = QHBoxLayout()
+        engine_lbl = QLabel("Voice Engine")
+        engine_lbl.setObjectName("fieldLabel")
+        self.voice_engine_box = QComboBox()
+        for code, label in (
+            ("byok_planner", "BYOK Planner (STT + Planner)"),
+            ("live_multimodal", "Live Multimodal (Direct Audio+Video)"),
+        ):
+            self.voice_engine_box.addItem(label, code)
+        cur_engine = config_store.normalize_voice_engine(
+            cfg.get("voice_engine", config_store.DEFAULT_VOICE_ENGINE)
+        )
+        eng_idx = self.voice_engine_box.findData(cur_engine)
+        self.voice_engine_box.setCurrentIndex(eng_idx if eng_idx >= 0 else 0)
+        self.voice_engine_box.setMinimumWidth(210)
+        engine_row.addWidget(engine_lbl)
+        engine_row.addStretch()
+        engine_row.addWidget(self.voice_engine_box)
+        voice_body.addLayout(engine_row)
+
+        live_prov_lbl = QLabel("Live Multimodal Model")
+        live_prov_lbl.setObjectName("fieldLabel")
+        self.live_provider_box = QComboBox()
+        self.live_provider_box.setEditable(True)
+        for preset in config_store.LIVE_PROVIDER_PRESETS:
+            self.live_provider_box.addItem(preset)
+        self.live_provider_box.setCurrentText(
+            config_store.normalize_live_provider(
+                cfg.get("live_provider", config_store.DEFAULT_LIVE_PROVIDER)
+            )
+        )
+        voice_body.addWidget(live_prov_lbl)
+        voice_body.addWidget(self.live_provider_box)
+
         stt_lbl = QLabel("Voice Input (STT Model)")
         stt_lbl.setObjectName("fieldLabel")
         self.stt_box = QComboBox()
@@ -869,10 +904,17 @@ class SettingsDialog(QDialog):
         confirm_state = "Ask On" if self.confirm_actions_cb.isChecked() else "Ask Off"
         self.models_section.set_summary(f"{prov} · {dec} · {confirm_state}")
 
-        stt = config_store.short_model_name(self.stt_box.currentText().strip() or "off")
-        lang = str(self.stt_lang_box.currentData() or "").strip() or "auto"
-        tts = config_store.short_model_name(self.tts_box.currentText().strip() or "off")
-        self.voice_section.set_summary(f"{stt} ({lang}) · {tts}")
+        engine = config_store.normalize_voice_engine(self.voice_engine_box.currentData())
+        if engine == "live_multimodal":
+            live_p = config_store.short_model_name(
+                self.live_provider_box.currentText().strip() or config_store.DEFAULT_LIVE_PROVIDER
+            )
+            self.voice_section.set_summary(f"Live · {live_p}")
+        else:
+            stt = config_store.short_model_name(self.stt_box.currentText().strip() or "off")
+            lang = str(self.stt_lang_box.currentData() or "").strip() or "auto"
+            tts = config_store.short_model_name(self.tts_box.currentText().strip() or "off")
+            self.voice_section.set_summary(f"{stt} ({lang}) · {tts}")
 
         or_ready = not self.remove_key_cb.isChecked() and (
             bool(self.key_input.text().strip()) or config_store.secret_status("OPENROUTER_API_KEY").is_set
@@ -1129,6 +1171,8 @@ class SettingsDialog(QDialog):
         provider = self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER
         decider = self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER
         confirm_active = bool(self.confirm_actions_cb.isChecked())
+        voice_engine = config_store.normalize_voice_engine(self.voice_engine_box.currentData())
+        live_provider = config_store.normalize_live_provider(self.live_provider_box.currentText())
         stt = self.stt_box.currentText().strip() or "off"
         stt_language = str(self.stt_lang_box.currentData() or "").strip()
         vad_backend = config_store.normalize_vad_backend(self.vad_backend_box.currentData())
@@ -1161,6 +1205,8 @@ class SettingsDialog(QDialog):
                 confirm_close=confirm_active,
                 stt=stt,
                 stt_language=stt_language,
+                voice_engine=voice_engine,
+                live_provider=live_provider,
                 vad_backend=vad_backend,
                 mouse_speed=mouse_speed,
                 wayland_physical_takeover=wayland_physical_takeover,
@@ -1189,6 +1235,8 @@ class SettingsDialog(QDialog):
             "wayland_physical_takeover": wayland_physical_takeover,
             "stt": stt,
             "stt_language": stt_language,
+            "voice_engine": voice_engine,
+            "live_provider": live_provider,
             "vad_backend": vad_backend,
             "tts": tts,
             "tts_enabled": tts_enabled,

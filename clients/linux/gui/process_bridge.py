@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import json
 import math
@@ -525,6 +526,7 @@ class ProcessBridge:
             confirm_close=win._active_confirm_close(),
             stt=win._active_stt(),
             stt_language=win._active_stt_language(),
+            live_provider=win._active_live_provider(),
             pii_redaction=win._active_pii_redaction(),
             pii_redaction_model=win._active_pii_model(),
             pii_redaction_threshold=win._active_pii_threshold(),
@@ -604,6 +606,7 @@ class ProcessBridge:
             confirm_close=win._active_confirm_close(),
             stt=win._active_stt(),
             stt_language=win._active_stt_language(),
+            live_provider=win._active_live_provider(),
             pii_redaction=win._active_pii_redaction(),
             pii_redaction_model=win._active_pii_model(),
             pii_redaction_threshold=win._active_pii_threshold(),
@@ -827,6 +830,9 @@ class ProcessBridge:
         if kind in (
             "session.created",
             "live.ready",
+            "live.state",
+            "live.transcript",
+            "live.activity",
             "task.queued",
             "task.steered",
             "hotkey.voice",
@@ -879,6 +885,16 @@ class ProcessBridge:
                 win._refresh_live_bar()
                 win._set_state("live", "Listening (Live)")
                 win._append_timeline("live", icons.LIVE, "live", "Ready — hands-free session active")
+                if win._active_voice_engine() == "live_multimodal":
+                    live_provider = win._active_live_provider()
+                    win._write_stdin_json(
+                        {
+                            "op": "live.start",
+                            "provider": live_provider,
+                            "speak": bool(win._live_tts_enabled),
+                        }
+                    )
+                    win._log.write("live", f"Sent live.start (provider={live_provider}, speak={bool(win._live_tts_enabled)})")
                 if not win._live_mic.is_running:
                     lv_mod = _facade_attr("live_voice", live_voice)
                     capture_cmd = lv_mod.find_live_capture_cmd()
@@ -894,6 +910,74 @@ class ProcessBridge:
                     win._dispatch_live_task(p_text, source=p_source, queue=p_queue, _allow_steer=False)
                 win._sync_live_idle_timer(reset=True)
                 win._refresh_live_bar()
+            return
+
+        if kind == "live.state":
+            is_on = bool(ev.get("on"))
+            provider = str(ev.get("provider") or "").strip()
+            err = str(ev.get("error") or "").strip()
+            if is_on:
+                label = f"Live Multimodal ({config_store.short_model_name(provider)})" if provider else "Live Multimodal"
+                win._clear_slow_connection()
+                if win._live_active:
+                    win._live_subchip_text = label
+                    win._refresh_live_bar()
+                win._set_state("live", label)
+                win._append_timeline("live", icons.LIVE, "live.state", f"Connected: {provider or 'live'}")
+            else:
+                if err:
+                    win._set_state("error", err)
+                    win._show_answer(err, title="Live session error", is_error=True)
+                    win._append_timeline("x", icons.CUTAWAY, "live.state", err)
+                if win._live_active:
+                    win._restore_live_idle_phase()
+                    win._sync_live_idle_timer(reset=True)
+                    win._refresh_live_bar()
+            return
+
+        if kind == "live.transcript":
+            role = str(ev.get("role") or "agent").strip().lower()
+            text = str(ev.get("text") or "").strip()
+            is_final = bool(ev.get("final", False))
+            if text:
+                prefix = "You" if role == "user" else "Freefall"
+                win._live_last_transcript = f"{prefix}: {text}"
+                win._refresh_live_bar()
+                if is_final:
+                    win._append_timeline(
+                        "live" if role == "user" else "dot",
+                        icons.LIVE if role == "user" else icons.SKY,
+                        "you" if role == "user" else "say",
+                        text,
+                    )
+                    if role == "agent":
+                        win._show_answer(text, title="Answer", is_error=False)
+                        if hasattr(win, "_overlay"):
+                            win._overlay.apply_say_complete(text)
+            return
+
+        if kind == "live.activity":
+            who = str(ev.get("who") or "").strip().lower()
+            active = bool(ev.get("active", False))
+            interrupted = bool(ev.get("interrupted", False))
+            if who == "user" and active:
+                win._voice.interrupt_voice_out()
+            elif who == "agent":
+                if interrupted:
+                    win._voice.interrupt_voice_out()
+                win._on_live_tts_state(active)
+            return
+
+        if kind == "voice.out":
+            pcm_b64 = ev.get("pcm_b64")
+            if isinstance(pcm_b64, str) and pcm_b64 and win._live_tts_enabled:
+                try:
+                    pcm_bytes = base64.b64decode(pcm_b64, validate=True)
+                except (ValueError, TypeError):
+                    pcm_bytes = b""
+                if pcm_bytes:
+                    sample_rate = int(ev.get("sample_rate") or 24000)
+                    win._voice.play_voice_out(pcm_bytes, sample_rate=sample_rate)
             return
 
         if kind == "hotkey.voice":

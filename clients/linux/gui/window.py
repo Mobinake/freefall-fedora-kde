@@ -207,6 +207,7 @@ class FreefallWindow(QWidget):
     _live_stt_error_sig = Signal(int, str, int)
     _live_tts_state_sig = Signal(bool)
     _live_cue_state_sig = Signal(bool)
+    _live_audio_chunk_sig = Signal(str)
     _stale_brain_done_sig = Signal(bool, str)
 
     def __init__(
@@ -298,6 +299,7 @@ class FreefallWindow(QWidget):
         self._live_stt_error_sig.connect(self._on_live_stt_error)
         self._live_tts_state_sig.connect(self._on_live_tts_state)
         self._live_cue_state_sig.connect(self._on_cue_state)
+        self._live_audio_chunk_sig.connect(self._on_live_audio_chunk)
         self._stale_brain_done_sig.connect(self._on_stale_brain_reset_done)
 
         self._apps_cache: list[apps_catalog.AppEntry] = []
@@ -367,6 +369,8 @@ class FreefallWindow(QWidget):
                 "wayland_physical_takeover": config_store.DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
+                "voice_engine": config_store.DEFAULT_VOICE_ENGINE,
+                "live_provider": config_store.DEFAULT_LIVE_PROVIDER,
                 "vad_backend": config_store.DEFAULT_VAD_BACKEND,
                 "tts": config_store.DEFAULT_TTS,
                 "tts_enabled": config_store.DEFAULT_TTS_ENABLED,
@@ -401,6 +405,16 @@ class FreefallWindow(QWidget):
 
     def _active_stt_language(self) -> str:
         return str(self._cfg.get("stt_language", config_store.DEFAULT_STT_LANGUAGE)).strip()
+
+    def _active_voice_engine(self) -> str:
+        return config_store.normalize_voice_engine(
+            self._cfg.get("voice_engine", config_store.DEFAULT_VOICE_ENGINE)
+        )
+
+    def _active_live_provider(self) -> str:
+        return config_store.normalize_live_provider(
+            self._cfg.get("live_provider", config_store.DEFAULT_LIVE_PROVIDER)
+        )
 
     def _active_vad_backend(self) -> str:
         return config_store.normalize_vad_backend(
@@ -2121,6 +2135,9 @@ class FreefallWindow(QWidget):
     def _on_live_raw_frame(self, pcm: bytes, _gated: bool) -> None:
         self._voice.on_live_raw_frame(pcm, _gated)
 
+    def _on_live_audio_chunk(self, pcm_b64: str) -> None:
+        self._voice.on_live_audio_chunk_b64(pcm_b64)
+
     def _on_live_speech_audio(self, pcm: bytes) -> None:
         self._voice.on_live_speech_audio(pcm)
 
@@ -2474,6 +2491,7 @@ class FreefallWindow(QWidget):
                         decider=self._active_decider(),
                         stt=self._active_stt(),
                         stt_language=self._active_stt_language(),
+                        live_provider=self._active_live_provider(),
                     ),
                 )
                 self._set_tts_enabled(tts_enabled, persist=False)

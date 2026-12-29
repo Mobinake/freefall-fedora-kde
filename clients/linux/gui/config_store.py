@@ -23,6 +23,15 @@ DEFAULT_CONFIRMATIONS = True
 DEFAULT_CONFIRM_CLOSE = True
 DEFAULT_STT = "openrouter:openai/whisper-large-v3-turbo"
 DEFAULT_STT_LANGUAGE = ""
+DEFAULT_VOICE_ENGINE = "byok_planner"
+VOICE_ENGINE_CHOICES: tuple[str, ...] = ("byok_planner", "live_multimodal")
+DEFAULT_LIVE_PROVIDER = "gemini-live:gemini-live-1"
+LIVE_PROVIDER_PRESETS: tuple[str, ...] = (
+    "gemini-live:gemini-live-1",
+    "gemini-duplex:gemini-live-duplex-1",
+    "openai-realtime:gpt-realtime",
+    "gemini-live:gemini-4-live",
+)
 DEFAULT_VAD_BACKEND = "auto"
 VAD_BACKEND_CHOICES: tuple[str, ...] = ("auto", "ten-vad", "energy")
 DEFAULT_TTS = "piper"
@@ -80,8 +89,12 @@ SECRET_KEYS: tuple[str, ...] = (
 VENDOR_KEY_ENV: dict[str, str] = {
     "openrouter": "OPENROUTER_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "openai-realtime": "OPENAI_API_KEY",
+    "realtime": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
+    "gemini-live": "GEMINI_API_KEY",
+    "gemini-duplex": "GEMINI_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
 }
 
@@ -302,6 +315,20 @@ def _toml_float(value: float) -> str:
     return text
 
 
+def normalize_voice_engine(value: Any) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in VOICE_ENGINE_CHOICES:
+            return cleaned
+    return DEFAULT_VOICE_ENGINE
+
+
+def normalize_live_provider(value: Any) -> str:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return DEFAULT_LIVE_PROVIDER
+
+
 def normalize_vad_backend(value: Any) -> str:
     if isinstance(value, str):
         cleaned = value.strip().lower()
@@ -414,6 +441,8 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "wayland_physical_takeover": DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
         "stt": DEFAULT_STT,
         "stt_language": DEFAULT_STT_LANGUAGE,
+        "voice_engine": DEFAULT_VOICE_ENGINE,
+        "live_provider": DEFAULT_LIVE_PROVIDER,
         "vad_backend": DEFAULT_VAD_BACKEND,
         "tts": DEFAULT_TTS,
         "tts_enabled": DEFAULT_TTS_ENABLED,
@@ -449,6 +478,10 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["stt"] = data["stt"].strip()
     if isinstance(data.get("stt_language"), str):
         result["stt_language"] = data["stt_language"].strip()
+    if "voice_engine" in data:
+        result["voice_engine"] = normalize_voice_engine(data["voice_engine"])
+    if "live_provider" in data:
+        result["live_provider"] = normalize_live_provider(data["live_provider"])
     if "vad_backend" in data:
         result["vad_backend"] = normalize_vad_backend(data["vad_backend"])
     if isinstance(data.get("tts"), str) and data["tts"].strip():
@@ -486,6 +519,8 @@ def write_config(
     confirm_close: bool | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
+    voice_engine: str | None = None,
+    live_provider: str | None = None,
     vad_backend: str | None = None,
     mouse_speed: str | None = None,
     wayland_physical_takeover: bool | None = None,
@@ -516,6 +551,10 @@ def write_config(
         updates["stt"] = _toml_string(stt.strip() or "off")
     if stt_language is not None:
         updates["stt_language"] = _toml_string(stt_language.strip())
+    if voice_engine is not None:
+        updates["voice_engine"] = _toml_string(normalize_voice_engine(voice_engine))
+    if live_provider is not None:
+        updates["live_provider"] = _toml_string(normalize_live_provider(live_provider))
     if vad_backend is not None:
         updates["vad_backend"] = _toml_string(normalize_vad_backend(vad_backend))
     if mouse_speed is not None:
@@ -753,6 +792,7 @@ def build_child_env(
     confirm_close: bool | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
+    live_provider: str | None = None,
     pii_redaction: str | None = None,
     pii_redaction_model: str | None = None,
     pii_redaction_threshold: float | str | None = None,
@@ -786,6 +826,8 @@ def build_child_env(
             "wayland_physical_takeover": DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
             "stt": DEFAULT_STT,
             "stt_language": DEFAULT_STT_LANGUAGE,
+            "voice_engine": DEFAULT_VOICE_ENGINE,
+            "live_provider": DEFAULT_LIVE_PROVIDER,
             "pii_redaction": DEFAULT_PII_REDACTION,
             "pii_redaction_model": DEFAULT_PII_MODEL,
             "pii_redaction_threshold": DEFAULT_PII_THRESHOLD,
@@ -825,6 +867,13 @@ def build_child_env(
         eff_lang = env.get("FREEFALL_STT_LANGUAGE") or str(cfg.get("stt_language") or "")
         if eff_lang.strip():
             env["FREEFALL_STT_LANGUAGE"] = eff_lang.strip()
+    eff_live = (
+        live_provider
+        if live_provider is not None
+        else env.get("FREEFALL_LIVE_PROVIDER") or str(cfg.get("live_provider") or DEFAULT_LIVE_PROVIDER)
+    )
+    if eff_live.strip():
+        env["FREEFALL_LIVE_PROVIDER"] = eff_live.strip()
     if pii_redaction is not None:
         env["FREEFALL_PII_REDACTION"] = normalize_pii_redaction(pii_redaction)
     elif not env.get("FREEFALL_PII_REDACTION", "").strip():

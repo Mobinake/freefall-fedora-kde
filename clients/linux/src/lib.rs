@@ -315,6 +315,18 @@ impl StdinState {
                 self.tasks.push_back(TaskSignal::Steer(text));
                 Ok(false)
             }
+            Ok(StdinCommand::LiveStart { provider, speak }) => {
+                self.tasks.push_back(TaskSignal::LiveStart { provider, speak });
+                Ok(false)
+            }
+            Ok(StdinCommand::LiveStop) => {
+                self.tasks.push_back(TaskSignal::LiveStop);
+                Ok(false)
+            }
+            Ok(StdinCommand::AudioChunk { pcm_b64 }) => {
+                self.tasks.push_back(TaskSignal::AudioChunk { pcm_b64 });
+                Ok(false)
+            }
             Ok(StdinCommand::Cancel) => {
                 self.tasks.push_back(TaskSignal::Cancel);
                 Ok(false)
@@ -976,7 +988,7 @@ mod linux {
     fn ax_backend(atspi: Option<atspi_dbus::DbusSource>, is_private: bool) -> Box<dyn Accessibility> {
         match (atspi, is_private) {
             (Some(src), true) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
-            (Some(src), false) => Box::new(ax::AtspiFocusOnly::new(src)),
+            (Some(src), false) => Box::new(ax::AtspiActiveWindow::new(src, Box::new(ProcProbe))),
             (None, _) => Box::new(NoAccessibility),
         }
     }
@@ -1155,6 +1167,12 @@ mod tests {
             Ok(false)
         );
         assert_eq!(st.feed_line(r#"{"op":"steer","text":"from Madrid"}"#), Ok(false));
+        assert_eq!(
+            st.feed_line(r#"{"op":"live.start","provider":"gemini-live:gemini-live-1","speak":true}"#),
+            Ok(false)
+        );
+        assert_eq!(st.feed_line(r#"{"op":"audio.chunk","pcm_b64":"AAECAw=="}"#), Ok(false));
+        assert_eq!(st.feed_line(r#"{"op":"live.stop"}"#), Ok(false));
         assert_eq!(st.feed_line(r#"{"op":"cancel"}"#), Ok(false));
         assert_eq!(st.feed_line(r#"{"op":"quit"}"#), Ok(false));
         assert!(!st.stop);
@@ -1163,6 +1181,20 @@ mod tests {
         assert_eq!(st.take_task_signal(), TaskSignal::Task("open files".into()));
         assert_eq!(st.take_task_signal(), TaskSignal::TaskQueued("then search".into()));
         assert_eq!(st.take_task_signal(), TaskSignal::Steer("from Madrid".into()));
+        assert_eq!(
+            st.take_task_signal(),
+            TaskSignal::LiveStart {
+                provider: Some("gemini-live:gemini-live-1".into()),
+                speak: true,
+            }
+        );
+        assert_eq!(
+            st.take_task_signal(),
+            TaskSignal::AudioChunk {
+                pcm_b64: "AAECAw==".into(),
+            }
+        );
+        assert_eq!(st.take_task_signal(), TaskSignal::LiveStop);
         assert_eq!(st.take_task_signal(), TaskSignal::Cancel);
         assert_eq!(st.take_task_signal(), TaskSignal::Quit);
         st.closed = true;
