@@ -49,6 +49,7 @@ WINDOW_HEIGHT_MAX = 1200
 DEFAULT_MAX_WIDTH = 1920
 DEFAULT_MOUSE_SPEED = "fast"
 MOUSE_SPEED_CHOICES: tuple[str, ...] = ("fast", "balanced", "deliberate")
+DEFAULT_WAYLAND_PHYSICAL_TAKEOVER = False
 DEFAULT_PII_REDACTION = "off"
 DEFAULT_PII_MODEL = "rfdetr:v11"
 DEFAULT_PII_THRESHOLD = 0.30
@@ -317,6 +318,12 @@ def normalize_mouse_speed(value: Any) -> str:
     return DEFAULT_MOUSE_SPEED
 
 
+def normalize_wayland_physical_takeover(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return DEFAULT_WAYLAND_PHYSICAL_TAKEOVER
+
+
 def normalize_pii_redaction(value: Any) -> str:
     if isinstance(value, bool):
         return "on" if value else "off"
@@ -404,6 +411,7 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "confirm_close": DEFAULT_CONFIRM_CLOSE,
         "max_width": DEFAULT_MAX_WIDTH,
         "mouse_speed": DEFAULT_MOUSE_SPEED,
+        "wayland_physical_takeover": DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
         "stt": DEFAULT_STT,
         "stt_language": DEFAULT_STT_LANGUAGE,
         "vad_backend": DEFAULT_VAD_BACKEND,
@@ -435,6 +443,8 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["max_width"] = clamp_max_width(data["max_width"])
     if "mouse_speed" in data:
         result["mouse_speed"] = normalize_mouse_speed(data["mouse_speed"])
+    if isinstance(data.get("wayland_physical_takeover"), bool):
+        result["wayland_physical_takeover"] = data["wayland_physical_takeover"]
     if isinstance(data.get("stt"), str) and data["stt"].strip():
         result["stt"] = data["stt"].strip()
     if isinstance(data.get("stt_language"), str):
@@ -478,6 +488,7 @@ def write_config(
     stt_language: str | None = None,
     vad_backend: str | None = None,
     mouse_speed: str | None = None,
+    wayland_physical_takeover: bool | None = None,
     tts: str | None = None,
     tts_enabled: bool | None = None,
     tts_rate: float | None = None,
@@ -509,6 +520,8 @@ def write_config(
         updates["vad_backend"] = _toml_string(normalize_vad_backend(vad_backend))
     if mouse_speed is not None:
         updates["mouse_speed"] = _toml_string(normalize_mouse_speed(mouse_speed))
+    if wayland_physical_takeover is not None:
+        updates["wayland_physical_takeover"] = "true" if bool(wayland_physical_takeover) else "false"
     if tts is not None:
         updates["tts"] = _toml_string(tts.strip() or DEFAULT_TTS)
     if tts_enabled is not None:
@@ -770,6 +783,7 @@ def build_child_env(
             "confirm_close": DEFAULT_CONFIRM_CLOSE,
             "max_width": DEFAULT_MAX_WIDTH,
             "mouse_speed": DEFAULT_MOUSE_SPEED,
+            "wayland_physical_takeover": DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
             "stt": DEFAULT_STT,
             "stt_language": DEFAULT_STT_LANGUAGE,
             "pii_redaction": DEFAULT_PII_REDACTION,

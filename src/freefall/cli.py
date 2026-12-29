@@ -312,6 +312,32 @@ def _detect_pipewire_aec_linux(timeout: float = 0.6) -> bool:
     return False
 
 
+def _detect_evdev_takeover_linux() -> tuple[str, str]:
+    """Check if physical /dev/input/event* nodes are readable for opt-in Wayland takeover."""
+    dev_input = Path("/dev/input")
+    try:
+        nodes = sorted(
+            p for p in dev_input.iterdir()
+            if p.name.startswith("event") and p.name[5:].isdigit()
+        )
+    except OSError:
+        nodes = []
+    if not nodes:
+        return (
+            "optional",
+            "no /dev/input/event* devices found (optional: opt-in Wayland physical takeover)",
+        )
+    if any(os.access(str(p), os.R_OK) for p in nodes):
+        return (
+            "ok",
+            "readable /dev/input/event* devices available for opt-in Wayland takeover",
+        )
+    return (
+        "optional",
+        "/dev/input/event* not readable (optional: sudo usermod -aG input $USER for opt-in Wayland takeover)",
+    )
+
+
 def _perm_checks_linux() -> list[tuple[str, str, str]]:
     """Report the Linux desktop prerequisites that the native client relies on."""
     import ctypes
@@ -398,6 +424,8 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
                 "freefall_aec_source not loaded (install via install-desktop.sh --install-aec)",
             )
         )
+    takeover_status, takeover_why = _detect_evdev_takeover_linux()
+    rows.append(("Physical takeover", takeover_status, takeover_why))
     return rows
 
 

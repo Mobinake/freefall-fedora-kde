@@ -36,6 +36,7 @@ pub mod atspi;
 pub mod ax;
 pub mod display;
 pub mod eis;
+pub mod evdev_monitor;
 pub mod frames;
 pub mod input;
 pub mod keysyms;
@@ -192,6 +193,10 @@ pub const STDIN_TASKS_USAGE: &str = "       [--stdin-tasks]  keep one session op
 pub const MOUSE_SPEED_USAGE: &str =
     "       [--mouse-speed fast|balanced|deliberate]  pointer motion speed in drive mode (default fast)";
 
+/// Opt-in Wayland physical input takeover and double-Esc monitor flag.
+pub const EVDEV_TAKEOVER_USAGE: &str =
+    "       [--evdev-takeover]  watch physical /dev/input/event* on Wayland for user takeover and Esc twice (opt-in)";
+
 /// `freefall-linux stop`, after the flags in `--help`.
 pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on any desktop (or kill -USR1 <pid>)";
 
@@ -207,6 +212,7 @@ pub struct LinuxFlags {
     pub drive_consent: bool,
     pub stdin_tasks: bool,
     pub mouse_speed: input::MouseSpeed,
+    pub evdev_takeover: bool,
 }
 
 /// Take Linux-specific flags (`--max-width N`, `--events-json`,
@@ -242,6 +248,7 @@ pub fn take_linux_flags(args: Vec<String>) -> Result<(Vec<String>, LinuxFlags), 
             "--confirm-stdin" => flags.confirm_stdin = true,
             "--drive-consent" => flags.drive_consent = true,
             "--stdin-tasks" => flags.stdin_tasks = true,
+            "--evdev-takeover" => flags.evdev_takeover = true,
             _ => rest.push(arg),
         }
     }
@@ -512,7 +519,15 @@ fn emit_json(ev: &LiveEvent) {
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
-    run_real_with_io(a, RunIo::default(), None, None, input::MouseSpeed::default(), output)
+    run_real_with_io(
+        a,
+        RunIo::default(),
+        None,
+        None,
+        input::MouseSpeed::default(),
+        false,
+        output,
+    )
 }
 
 fn run_real_with_io(
@@ -521,9 +536,10 @@ fn run_real_with_io(
     stdin_ctl: Option<&StdinControl>,
     stdin_monitor: Option<ChannelMonitor>,
     mouse_speed: input::MouseSpeed,
+    evdev_takeover: bool,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
-    let real = real_backends_with_speed(a.mode, a.private.as_deref(), mouse_speed)?;
+    let real = real_backends_with_options(a.mode, a.private.as_deref(), mouse_speed, evdev_takeover)?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
         output(line);
@@ -599,6 +615,7 @@ pub fn main() -> i32 {
             println!("{DRIVE_CONSENT_USAGE}");
             println!("{STDIN_TASKS_USAGE}");
             println!("{MOUSE_SPEED_USAGE}");
+            println!("{EVDEV_TAKEOVER_USAGE}");
             println!("{STOP_USAGE}");
             return 0;
         }
@@ -612,6 +629,7 @@ pub fn main() -> i32 {
                 eprintln!("{DRIVE_CONSENT_USAGE}");
                 eprintln!("{STDIN_TASKS_USAGE}");
                 eprintln!("{MOUSE_SPEED_USAGE}");
+                eprintln!("{EVDEV_TAKEOVER_USAGE}");
                 eprintln!("{STOP_USAGE}");
             }
             if flags.events_json {
@@ -664,7 +682,15 @@ pub fn main() -> i32 {
         }
         runner::run_with_io(CLIENT_NAME, &a, backends, hooks, io, print)
     } else {
-        run_real_with_io(&a, io, stdin_ctl.as_ref(), stdin_monitor, flags.mouse_speed, print)
+        run_real_with_io(
+            &a,
+            io,
+            stdin_ctl.as_ref(),
+            stdin_monitor,
+            flags.mouse_speed,
+            flags.evdev_takeover,
+            print,
+        )
     };
     let err_msg = result.as_ref().err().cloned();
     let code = runner::exit_code(result);
@@ -708,7 +734,7 @@ pub fn stop_command(rest: &[String], path: Option<std::path::PathBuf>, output: &
 
 /// The Linux backends for this session.
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
-    real_backends_with_speed(mode, private, input::MouseSpeed::default())
+    real_backends_with_options(mode, private, input::MouseSpeed::default(), false)
 }
 
 /// The Linux backends for this session with an explicit pointer speed preset.
@@ -717,13 +743,24 @@ pub fn real_backends_with_speed(
     private: Option<&str>,
     mouse_speed: input::MouseSpeed,
 ) -> Result<Real, String> {
+    real_backends_with_options(mode, private, mouse_speed, false)
+}
+
+/// The Linux backends for this session with explicit pointer speed and opt-in
+/// Wayland evdev physical takeover flags.
+pub fn real_backends_with_options(
+    mode: Mode,
+    private: Option<&str>,
+    mouse_speed: input::MouseSpeed,
+    evdev_takeover: bool,
+) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private, mouse_speed)
+        linux::build(mode, private, mouse_speed, evdev_takeover)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private, mouse_speed);
+        let _ = (mode, private, mouse_speed, evdev_takeover);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
@@ -796,7 +833,12 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>, mouse_speed: input::MouseSpeed) -> Result<Real, String> {
+    pub fn build(
+        mode: Mode,
+        private: Option<&str>,
+        mouse_speed: input::MouseSpeed,
+        evdev_takeover: bool,
+    ) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (keys_monitor, tx) = ChannelMonitor::new();
@@ -891,6 +933,16 @@ mod linux {
                         monitors.push(keys_monitor);
                     }
                     Err(err) => stops.missing.push(format!("the stop shortcut: {err}")),
+                }
+                if evdev_takeover {
+                    let (evdev_monitor, evdev_tx) = ChannelMonitor::new();
+                    match evdev_monitor::start_monitor(evdev_tx) {
+                        Ok(()) => {
+                            stops.esc_twice = true;
+                            monitors.push(evdev_monitor);
+                        }
+                        Err(err) => stops.missing.push(format!("physical takeover (evdev): {err}")),
+                    }
                 }
                 add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);
                 let (monitor, monitor_error) = joined(monitors, &stops);
@@ -998,6 +1050,7 @@ mod tests {
             "1280",
             "--mouse-speed",
             "balanced",
+            "--evdev-takeover",
             "--text",
             "hi",
         ]))
@@ -1012,6 +1065,7 @@ mod tests {
                 drive_consent: true,
                 stdin_tasks: true,
                 mouse_speed: input::MouseSpeed::Balanced,
+                evdev_takeover: true,
             }
         );
         assert!(validate_linux_flags(&flags).is_ok());
@@ -1027,6 +1081,7 @@ mod tests {
         assert!(DRIVE_CONSENT_USAGE.contains("--drive-consent"));
         assert!(STDIN_TASKS_USAGE.contains("--stdin-tasks"));
         assert!(MOUSE_SPEED_USAGE.contains("--mouse-speed"));
+        assert!(EVDEV_TAKEOVER_USAGE.contains("--evdev-takeover"));
     }
 
     #[test]

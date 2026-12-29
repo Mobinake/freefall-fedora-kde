@@ -1967,6 +1967,23 @@ class SettingsDialog(QDialog):
         mouse_row.addWidget(self.mouse_speed_box)
         privacy_body.addLayout(mouse_row)
 
+        self.wayland_takeover_cb = QCheckBox(
+            "Physical takeover & double-Esc on Wayland (evdev, opt-in)"
+        )
+        self.wayland_takeover_cb.setStyleSheet("color: #F3F4F7; font-size: 11.5px; spacing: 6px;")
+        self.wayland_takeover_cb.setChecked(
+            config_store.normalize_wayland_physical_takeover(
+                cfg.get("wayland_physical_takeover", config_store.DEFAULT_WAYLAND_PHYSICAL_TAKEOVER)
+            )
+        )
+        takeover_hint = QLabel(
+            "Watches physical /dev/input/event* motion, clicks, and Esc only (requires `input` group; never logs keys)."
+        )
+        takeover_hint.setObjectName("muted")
+        takeover_hint.setWordWrap(True)
+        privacy_body.addWidget(self.wayland_takeover_cb)
+        privacy_body.addWidget(takeover_hint)
+
         pii_divider = QFrame()
         pii_divider.setFixedHeight(1)
         pii_divider.setStyleSheet("background-color: rgba(255, 255, 255, 18); border: none;")
@@ -2074,6 +2091,7 @@ class SettingsDialog(QDialog):
         self.remove_gemini_key_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
         self.max_width_spin.valueChanged.connect(lambda _v: self._refresh_section_summaries())
         self.mouse_speed_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
+        self.wayland_takeover_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
         self.pii_checkbox.toggled.connect(lambda _c: self._refresh_section_summaries())
 
         if focus_key:
@@ -2123,8 +2141,9 @@ class SettingsDialog(QDialog):
 
         pii_state = "On" if self.pii_checkbox.isChecked() else "Off"
         speed_val = config_store.normalize_mouse_speed(self.mouse_speed_box.currentData())
+        takeover_suffix = " · evdev" if self.wayland_takeover_cb.isChecked() else ""
         self.privacy_section.set_summary(
-            f"{self.max_width_spin.value()} px · {speed_val} · PII {pii_state}"
+            f"{self.max_width_spin.value()} px · {speed_val}{takeover_suffix} · PII {pii_state}"
         )
 
     def _refit_dialog_height(self) -> None:
@@ -2373,6 +2392,7 @@ class SettingsDialog(QDialog):
         tts_rate = config_store.clamp_tts_rate(self.tts_rate_spin.value())
         max_width = int(self.max_width_spin.value())
         mouse_speed = config_store.normalize_mouse_speed(self.mouse_speed_box.currentData())
+        wayland_physical_takeover = bool(self.wayland_takeover_cb.isChecked())
         pii_redaction = "on" if self.pii_checkbox.isChecked() else "off"
         pii_model = self._selected_pii_model()
         pii_threshold = round(float(self.pii_threshold_spin.value()), 2)
@@ -2398,6 +2418,7 @@ class SettingsDialog(QDialog):
                 stt_language=stt_language,
                 vad_backend=vad_backend,
                 mouse_speed=mouse_speed,
+                wayland_physical_takeover=wayland_physical_takeover,
                 tts=tts,
                 tts_enabled=tts_enabled,
                 tts_rate=tts_rate,
@@ -2420,6 +2441,7 @@ class SettingsDialog(QDialog):
             "confirm_close": confirm_active,
             "max_width": max_width,
             "mouse_speed": mouse_speed,
+            "wayland_physical_takeover": wayland_physical_takeover,
             "stt": stt,
             "stt_language": stt_language,
             "vad_backend": vad_backend,
@@ -2691,6 +2713,7 @@ class FreefallWindow(QWidget):
                 "confirm_close": config_store.DEFAULT_CONFIRM_CLOSE,
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
                 "mouse_speed": config_store.DEFAULT_MOUSE_SPEED,
+                "wayland_physical_takeover": config_store.DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
                 "vad_backend": config_store.DEFAULT_VAD_BACKEND,
@@ -2736,6 +2759,14 @@ class FreefallWindow(QWidget):
     def _active_mouse_speed(self) -> str:
         return config_store.normalize_mouse_speed(
             self._cfg.get("mouse_speed", config_store.DEFAULT_MOUSE_SPEED)
+        )
+
+    def _active_wayland_physical_takeover(self) -> bool:
+        return config_store.normalize_wayland_physical_takeover(
+            self._cfg.get(
+                "wayland_physical_takeover",
+                config_store.DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
+            )
         )
 
     def _build_ui(self) -> None:
@@ -4863,6 +4894,8 @@ class FreefallWindow(QWidget):
             "--mouse-speed",
             self._active_mouse_speed(),
         ]
+        if self._active_wayland_physical_takeover():
+            args.append("--evdev-takeover")
         if effective_mode == "drive":
             args.append("--drive-consent")
         if effective_mode == "background":
@@ -5925,6 +5958,8 @@ class FreefallWindow(QWidget):
             "--mouse-speed",
             self._active_mouse_speed(),
         ]
+        if self._active_wayland_physical_takeover():
+            args.append("--evdev-takeover")
         if effective_mode == "drive":
             args.append("--drive-consent")
         if effective_mode == "background":
@@ -6860,6 +6895,7 @@ def main(argv: list[str] | None = None) -> int:
                 "decider": config_store.DEFAULT_DECIDER,
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
                 "mouse_speed": config_store.DEFAULT_MOUSE_SPEED,
+                "wayland_physical_takeover": config_store.DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
                 "vad_backend": config_store.DEFAULT_VAD_BACKEND,

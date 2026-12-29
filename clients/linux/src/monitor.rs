@@ -205,7 +205,7 @@ impl ChannelMonitor {
 /// The ways to stop this run, printed plainly at its start.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StopMethods {
-    /// X11: Esc twice, from XInput2 raw events.
+    /// X11 (XInput2) or Wayland (opt-in evdev): Esc twice.
     pub esc_twice: bool,
     /// Wayland: the keys the compositor bound to the stop shortcut.
     pub shortcut: Option<String>,
@@ -428,5 +428,35 @@ mod tests {
         assert!(bound_trigger(&[s(STOP_SHORTCUT_ID, "  ")]).is_err());
         assert!(bound_trigger(&[s("other", "Ctrl+Q")]).is_err());
         assert!(bound_trigger(&[]).is_err());
+    }
+
+    #[test]
+    fn joined_evdev_monitor_handles_takeover_and_double_esc() {
+        let (shortcut, _shortcut_tx) = ChannelMonitor::new();
+        let (evdev, evdev_tx) = ChannelMonitor::new();
+        let mut joined = ChannelMonitor::join(vec![shortcut, evdev]).unwrap();
+
+        let key = UserEvent {
+            kind: UserEventKind::KeyDown { escape: false },
+            tag: 0,
+            t: 0.1,
+        };
+        evdev_tx.send(Signal::User(key)).unwrap();
+        let mut arbiter = InputArbiter::new();
+        assert_eq!(arbiter.observe(joined.drain()[0], true), Decision::Interrupt);
+
+        let esc1 = UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t: 0.2,
+        };
+        let esc2 = UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t: 0.5,
+        };
+        evdev_tx.send(Signal::User(esc1)).unwrap();
+        evdev_tx.send(Signal::User(esc2)).unwrap();
+        assert!(kills(&joined.drain(), &mut arbiter));
     }
 }

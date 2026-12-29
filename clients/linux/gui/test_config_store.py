@@ -64,6 +64,27 @@ class ConfigStoreMouseSpeedTests(unittest.TestCase):
         reloaded = config_store.read_config(self.cfg_path)
         self.assertEqual(reloaded["mouse_speed"], "fast")
 
+    def test_wayland_physical_takeover_defaults_false_and_persists(self) -> None:
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertIs(cfg["wayland_physical_takeover"], False)
+        self.assertIs(config_store.normalize_wayland_physical_takeover(True), True)
+        self.assertIs(config_store.normalize_wayland_physical_takeover("true"), False)
+        self.assertIs(config_store.normalize_wayland_physical_takeover(1), False)
+
+        config_store.write_config(
+            config_store.DEFAULT_PROVIDER,
+            config_store.DEFAULT_DECIDER,
+            1920,
+            path=self.cfg_path,
+            wayland_physical_takeover=True,
+        )
+        parsed = tomllib.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertIs(parsed["wayland_physical_takeover"], True)
+        self.assertIs(config_store.read_config(self.cfg_path)["wayland_physical_takeover"], True)
+
+        self.cfg_path.write_text('wayland_physical_takeover = "yes"\n', encoding="utf-8")
+        self.assertIs(config_store.read_config(self.cfg_path)["wayland_physical_takeover"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
