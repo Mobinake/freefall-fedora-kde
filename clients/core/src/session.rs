@@ -895,6 +895,11 @@ impl<T: Transport> Client<T> {
         if self.cfg.enable_draw {
             capabilities.push("draw".to_string());
         }
+        if self.b.input.supports_os_primitives() {
+            for cap in ["media", "window", "clipboard"] {
+                capabilities.push(cap.to_string());
+            }
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -1157,12 +1162,12 @@ impl<T: Transport> Client<T> {
             height: frame.height,
             display,
             scale: frame.width as f64 / effective_region[2],
-            changed_rect: None,
+            changed_rect: frame.changed_rect,
             region: (private || monitor_rect.is_some()).then_some(effective_region),
             windows: plan.windows,
             captured: Some(captured),
             monitor_rect,
-            os_state: None,
+            os_state: self.b.input.os_state(),
         };
         self.send(ev::FRAME_META, &meta)?;
         self.frames.push_back((
@@ -1188,6 +1193,7 @@ impl<T: Transport> Client<T> {
         let Ok(Some((binding, app_name, tree))) = self.b.ax.active_window_tree(region, size) else {
             return Ok(());
         };
+        let read_t = Some(self.now());
         let (elements, truncated) = privacy::element_table(&tree, binding, size);
         let offscreen = privacy::gate_table(&tree, binding, size, &elements);
         if self.last_active_table.as_ref() == Some(&(app_name.clone(), elements.clone(), offscreen.clone(), size))
@@ -1206,7 +1212,7 @@ impl<T: Transport> Client<T> {
                     truncated: None,
                     unchanged: Some(true),
                     offscreen: None,
-                    read_t: None,
+                    read_t,
                 },
             );
         }
@@ -1229,14 +1235,14 @@ impl<T: Transport> Client<T> {
                 truncated: truncated.then_some(true),
                 unchanged: None,
                 offscreen: (!offscreen.is_empty()).then_some(offscreen),
-                // Not stamped here: the brain then pairs as before.
-                read_t: None,
+                read_t,
             },
         )
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        let read_t = Some(self.now());
         self.report_focus(&tree, target)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         let offscreen = privacy::gate_table(&tree, target, size, &elements);
@@ -1256,7 +1262,7 @@ impl<T: Transport> Client<T> {
                     truncated: None,
                     unchanged: Some(true),
                     offscreen: None,
-                    read_t: None,
+                    read_t,
                 },
             );
         }
@@ -1279,8 +1285,7 @@ impl<T: Transport> Client<T> {
                 truncated: truncated.then_some(true),
                 unchanged: None,
                 offscreen: (!offscreen.is_empty()).then_some(offscreen),
-                // Not stamped here: the brain then pairs as before.
-                read_t: None,
+                read_t,
             },
         )
     }
@@ -1560,6 +1565,12 @@ impl<T: Transport> Client<T> {
         }
         if let Line::Open { target } = &line {
             return self.open(target);
+        }
+        if let Some(op) = line.to_os_primitive() {
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": [c.line] }));
+            }
+            return self.b.input.run_os_primitive(&op);
         }
         let mapping = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
@@ -3248,5 +3259,211 @@ mod tests {
             activate: None,
         };
         assert_eq!(c.run(&cmd).unwrap_err(), "no_target_app");
+    }
+
+    #[test]
+    fn phase2_wires_changed_rect_os_state_read_t_capabilities_and_os_primitives() {
+        use crate::backend::{Capture, Frame, Input, OsPrimitive};
+        use crate::fakes;
+        use crate::plan::PlannedEvent;
+        use crate::privacy::CapturePlan;
+        use crate::transport::mem_pair;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct DiffCapture(Option<Vec<i64>>);
+        impl Capture for DiffCapture {
+            fn displays(&self) -> Vec<DisplayInfo> {
+                vec![DisplayInfo {
+                    id: 1,
+                    width_pt: 1280.0,
+                    height_pt: 720.0,
+                    scale: 1.0,
+                    origin: [0.0, 0.0],
+                }]
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                (display == 1).then_some([0.0, 0.0, 1280.0, 720.0])
+            }
+            fn windows(&self) -> Vec<crate::privacy::WindowInfo> {
+                Vec::new()
+            }
+            fn grab(&mut self, _display: u32, _plan: &CapturePlan) -> Result<Frame, String> {
+                Ok(Frame {
+                    jpeg: vec![0xff, 0xd8, 0xff, 0xd9],
+                    width: 1280,
+                    height: 720,
+                    owner: None,
+                    changed_rect: self.0.clone(),
+                })
+            }
+        }
+
+        struct OsInput {
+            enabled: bool,
+            calls: Rc<RefCell<Vec<OsPrimitive>>>,
+        }
+        impl Input for OsInput {
+            fn name(&self) -> &'static str {
+                "fake-os"
+            }
+            fn supports_os_primitives(&self) -> bool {
+                self.enabled
+            }
+            fn os_state(&mut self) -> Option<OsState> {
+                self.enabled.then(|| OsState {
+                    active_window: Some(ActiveWindowState {
+                        title: "Browser".into(),
+                        wm_class: "firefox".into(),
+                        pid: Some(4242),
+                    }),
+                    media: vec![MediaPlayerState {
+                        player: "firefox".into(),
+                        status: "Playing".into(),
+                        title: Some("Demo".into()),
+                    }],
+                    audio_active: Some(true),
+                })
+            }
+            fn run_os_primitive(&mut self, op: &OsPrimitive) -> Result<Value, String> {
+                self.calls.borrow_mut().push(op.clone());
+                Ok(json!({ "via": "os-fake", "ok": true }))
+            }
+            fn post(
+                &mut self,
+                _events: &[PlannedEvent],
+                _mode: Mode,
+                _target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                Ok("fake")
+            }
+        }
+
+        let make = |mode: Mode, enabled: bool, changed_rect: Option<Vec<i64>>| {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let (transport, mut brain) = mem_pair();
+            let mut backends = fakes::backends(None).0;
+            backends.capture = Box::new(DiffCapture(changed_rect));
+            backends.input = Box::new(OsInput {
+                enabled,
+                calls: calls.clone(),
+            });
+            let mut cfg = ClientConfig::new("freefall-linux/0.3");
+            cfg.mode = mode;
+            cfg.drive_consent = mode == Mode::Drive;
+            let mut c = Client::new(cfg, transport, backends);
+            created(&mut brain);
+            c.start(Duration::from_millis(50)).unwrap();
+            let Some(Incoming::Text(raw)) = brain.recv(Duration::from_millis(50)).unwrap() else {
+                panic!("expected session.create");
+            };
+            let create: Value = serde_json::from_str(&raw).unwrap();
+            (c, brain, create, calls)
+        };
+
+        // Capabilities omitted when supports_os_primitives() is false.
+        let (_c_off, _brain_off, create_off, _) = make(Mode::Drive, false, Some(vec![]));
+        let caps_off = create_off["data"]["capabilities"].as_array().unwrap();
+        for cap in ["media", "window", "clipboard"] {
+            assert!(!caps_off.contains(&json!(cap)), "unexpected cap {cap}: {caps_off:?}");
+        }
+
+        // Capabilities advertised, changed_rect and os_state populated in FrameMeta.
+        let (mut c, mut brain, create, calls) = make(Mode::Drive, true, Some(vec![32, 40, 16, 16]));
+        let caps = create["data"]["capabilities"].as_array().unwrap();
+        for cap in ["media", "window", "clipboard"] {
+            assert!(caps.contains(&json!(cap)), "missing cap {cap}: {caps:?}");
+        }
+        assert!(c.capture_once().unwrap());
+        let mut saw_meta = false;
+        while let Ok(Some(msg)) = brain.recv(Duration::from_millis(20)) {
+            if let Incoming::Text(t) = msg {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == ev::FRAME_META {
+                    assert_eq!(v["data"]["changed_rect"], json!([32, 40, 16, 16]));
+                    assert_eq!(v["data"]["os_state"]["active_window"]["wm_class"], "firefox");
+                    assert_eq!(v["data"]["os_state"]["media"][0]["status"], "Playing");
+                    assert_eq!(v["data"]["os_state"]["audio_active"], true);
+                    saw_meta = true;
+                }
+            }
+        }
+        assert!(saw_meta, "expected FrameMeta message");
+
+        // Live OS primitive dispatches to backend without requiring frame mapping.
+        let res = c
+            .run(&WireCommand {
+                cmd_id: "os1".into(),
+                line: r#"media.pause "firefox""#.into(),
+                seq: None,
+                frame_seq: None,
+                mode: Some(Mode::Drive),
+                target: None,
+                element: None,
+                confirmed: None,
+                activate: None,
+            })
+            .unwrap();
+        assert_eq!(res, json!({ "via": "os-fake", "ok": true }));
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[OsPrimitive::MediaPause {
+                player: Some("firefox".into())
+            }]
+        );
+
+        // Dry-run plans OS primitive without calling backend.
+        let (mut c_dry, _brain_dry, _create_dry, calls_dry) = make(Mode::DryRun, true, Some(vec![]));
+        let res_dry = c_dry
+            .run(&WireCommand {
+                cmd_id: "os2".into(),
+                line: "window.list".into(),
+                seq: None,
+                frame_seq: None,
+                mode: Some(Mode::DryRun),
+                target: None,
+                element: None,
+                confirmed: None,
+                activate: None,
+            })
+            .unwrap();
+        assert_eq!(res_dry, json!({ "via": "dry-run", "planned": ["window.list"] }));
+        assert!(calls_dry.borrow().is_empty());
+
+        // Active-window AxElements stamps read_t on both full and unchanged tables.
+        let (transport, mut brain) = mem_pair();
+        let target = TargetBinding {
+            pid: 7,
+            start_time: 11,
+        };
+        let mut backends = fakes::backends(Some(target)).0;
+        backends.input = Box::new(OsInput {
+            enabled: true,
+            calls: Rc::new(RefCell::new(Vec::new())),
+        });
+        let mut cfg = ClientConfig::new("freefall-linux/0.3");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            name: "FixtureApp".into(),
+            binding: target,
+        };
+        let mut c_priv = Client::new(cfg, transport, backends);
+        created(&mut brain);
+        c_priv.start(Duration::from_millis(50)).unwrap();
+        let _ = brain.recv(Duration::from_millis(50)).unwrap();
+        let mut read_ts = Vec::new();
+        for _ in 0..2 {
+            assert!(c_priv.capture_once().unwrap());
+            while let Ok(Some(msg)) = brain.recv(Duration::from_millis(20)) {
+                if let Incoming::Text(t) = msg {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == ev::AX_ELEMENTS {
+                        read_ts.push(v["data"]["read_t"].as_f64());
+                    }
+                }
+            }
+        }
+        assert_eq!(read_ts.len(), 2, "expected full + unchanged AX_ELEMENTS");
+        assert!(read_ts.iter().all(Option::is_some), "read_t missing: {read_ts:?}");
     }
 }

@@ -71,6 +71,9 @@ fn same_events_media_header_and_modes() {
     for cap in CAPABILITIES {
         assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
     }
+    for cap in ["media", "window", "clipboard"] {
+        assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
+    }
 }
 
 #[test]
@@ -94,7 +97,11 @@ fn client_payloads_fit_the_spec() {
             mode: Mode::Background,
             input_backend: "uia".into(),
             target_app: Some("FixtureApp".into()),
-            capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+            capabilities: CAPABILITIES
+                .iter()
+                .chain(["media", "window", "clipboard"].iter())
+                .map(|c| c.to_string())
+                .collect(),
             drive_consent: None,
             platform: Some("windows".into()),
             owner_nonce: Some("0123456789abcdef".repeat(4)),
@@ -108,6 +115,24 @@ fn client_payloads_fit_the_spec() {
         .map(|p| p.as_str().unwrap())
         .collect();
     assert_eq!(platforms, PLATFORMS);
+    let active_window = ActiveWindowState {
+        title: "Browser".into(),
+        wm_class: "firefox".into(),
+        pid: Some(1234),
+    };
+    let media_player = MediaPlayerState {
+        player: "firefox".into(),
+        status: "Playing".into(),
+        title: Some("Demo".into()),
+    };
+    let os_state = OsState {
+        active_window: Some(active_window.clone()),
+        media: vec![media_player.clone()],
+        audio_active: Some(true),
+    };
+    keys_fit(&s, "ActiveWindowState", &active_window);
+    keys_fit(&s, "MediaPlayerState", &media_player);
+    keys_fit(&s, "OsState", &os_state);
     keys_fit(
         &s,
         "FrameMeta",
@@ -117,12 +142,12 @@ fn client_payloads_fit_the_spec() {
             height: 3,
             display: 1,
             scale: 1.0,
-            changed_rect: Some(vec![]),
+            changed_rect: Some(vec![10, 20, 16, 16]),
             region: Some([0.0; 4]),
             windows: Some(1),
             captured: Some(0.5),
             monitor_rect: Some([0, 0, 1920, 1080]),
-            os_state: None,
+            os_state: Some(os_state),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });

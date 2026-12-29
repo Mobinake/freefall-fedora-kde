@@ -387,6 +387,8 @@ pub struct X11Capture {
     last_monitor_rect: Option<[i64; 4]>,
     /// Last executed click `(global_xy, timestamp)` for subtle feedback ring.
     last_click: Option<([f64; 2], Instant)>,
+    /// Tracks dirty 8x8 luma blocks before the click ring is drawn.
+    luma_diff: pixels::LumaDiffTracker,
     warned_monitor_fallback: bool,
 }
 
@@ -417,6 +419,7 @@ impl X11Capture {
             private_ok,
             last_monitor_rect: None,
             last_click: None,
+            luma_diff: pixels::LumaDiffTracker::default(),
             warned_monitor_fallback: false,
         })
     }
@@ -695,13 +698,17 @@ impl Capture for X11Capture {
             &hide,
         );
         let mut canvas = canvas.fit_width(pixels::frame_width());
+        // why: compute dirty rect after privacy black_out and fit_width, and
+        // before drawing the ephemeral click ring so secrets and ring fade
+        // never trigger phantom diffs.
+        let changed_rect = self.luma_diff.diff_canvas(&canvas);
         canvas.draw_last_click_ring_global(self.last_click, effective_plan.region, Instant::now());
         Ok(Frame {
             jpeg: canvas.jpeg(pixels::jpeg_quality())?,
             width: canvas.width,
             height: canvas.height,
             owner,
-            changed_rect: None,
+            changed_rect,
         })
     }
 
