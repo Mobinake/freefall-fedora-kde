@@ -1091,13 +1091,31 @@ def test_a_stop_ends_the_wait_for_results_at_once():
 def test_a_loading_page_does_not_end_the_wait_as_an_unexpected_change(windows_after, kept):
     """The page a named press waits for changes the screen: with the same
     windows that is expected; a new window is still asked about."""
-    after = on_return((0.05, STALE), (1.6, LOADED))
+    # Keep the loading redraws inside the named wait. A redraw before
+    # Return or after resolution can legitimately trigger a replan.
+    observed = asyncio.Event()
+
+    async def after(brain, cmd):
+        if cmd.verb != "press":
+            return await bump(brain)
+        await show(brain, fresh(STALE), delay=0.05)
+        while not observed.is_set():
+            await asyncio.sleep(0.1)
+            if brain._named_waiting and not observed.is_set():
+                await bump(brain, 0)
+        # Accessibility catches up with the frame the watch inspected.
+        table = fresh(LOADED)
+        table.frame_seq = brain.ring.newest().seq
+        brain.elements.put(table)
+
     brain, provider, sink = make([OPEN_WINDSOR], fresh(HOME), after=after, max_turns=1, answer=True)
     brain.cfg.replan_check = True
     asked, reads = [], []
 
     async def windows(frame):
         reads.append(frame)
+        if len(reads) > 1 and brain._named_waiting:
+            observed.set()
         return [[0, 0, 900, 700]] if len(reads) == 1 else windows_after
 
     async def decide(questions, **kw):
@@ -1108,17 +1126,8 @@ def test_a_loading_page_does_not_end_the_wait_as_an_unexpected_change(windows_af
     brain._small_change = lambda f, base: False
     brain._outside_target = lambda f, base, wins: False
 
-    async def moving():
-        for _ in range(30):  # the page redraws while it loads
-            await asyncio.sleep(0.1)
-            await bump(brain, 0)
-
-    async def go():
-        noise = asyncio.create_task(moving())
-        await brain.run("play a video on how to tie a tie")
-        noise.cancel()
-
-    asyncio.run(go())
+    asyncio.run(brain.run("play a video on how to tie a tie"))
+    assert observed.is_set()
     assert len(reads) > 1  # the watch did look at the changed frames
     assert (asked == []) is kept
 
