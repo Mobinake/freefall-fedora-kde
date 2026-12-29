@@ -22,6 +22,7 @@ case with the system python3.
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import json
 import shlex
@@ -1037,6 +1038,18 @@ def _no_agent_leaf(node: dict) -> bool:
     raise ValueError(f"{node} reads the agent's record, not the machine")
 
 
+def agent_leaf(agent: dict):
+    """A check leaf that reads the agent's record: asked, gate_asked, answer_has."""
+
+    def leaf(node) -> bool:
+        name, params = split(node, "check")
+        if name in ("asked", "gate_asked"):
+            return bool(agent.get(name))
+        return params["text"].lower() in agent["answer"].lower()
+
+    return leaf
+
+
 def start_problem(case: dict, vm: Callable[[dict], bool]) -> str | None:
     """After the start steps: a harness error when the case's start.check
     does not hold (the start state still has what only the task should
@@ -1065,6 +1078,9 @@ def day(today: date, offset: int) -> str:
     return (today + timedelta(days=int(offset))).isoformat()
 
 
-# The real-tasks set's words and apps (tests/e2e_macos/real): registered here
-# so every importer of vocab knows them.
-from . import real_words  # noqa: E402,F401
+MARK = "e2e:"
+MAX_WAIT_MS = 10_000
+
+
+def encode(step: dict) -> str:
+    return MARK + base64.urlsafe_b64encode(json.dumps(step, sort_keys=True).encode()).decode()
