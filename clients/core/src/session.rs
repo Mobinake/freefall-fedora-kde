@@ -1162,6 +1162,7 @@ impl<T: Transport> Client<T> {
             windows: plan.windows,
             captured: Some(captured),
             monitor_rect,
+            os_state: None,
         };
         self.send(ev::FRAME_META, &meta)?;
         self.frames.push_back((

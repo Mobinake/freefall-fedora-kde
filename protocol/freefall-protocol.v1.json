@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "ax.hit", "live", "voice.out", "draw", "draw.visible", "routines", "open", "say.stream", "drive.ask", "target.switch", "activity.log", "ax.focus"],
+  "x-capabilities": ["ax.query", "ax.elements", "ax.hit", "live", "voice.out", "draw", "draw.visible", "routines", "open", "say.stream", "drive.ask", "target.switch", "activity.log", "ax.focus", "media", "window", "clipboard"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "system_prompt_in_front", "read_only_field", "not_selected", "file_window_unreachable", "covered_by_window", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "ax-select", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -325,6 +325,35 @@
       },
       "examples": [{"held": [], "frontmost_app": null, "pointer": {"x": 600, "y": 400}}]
     },
+    "ActiveWindowState": {
+      "type": "object",
+      "required": ["title", "wm_class"],
+      "additionalProperties": false,
+      "properties": {
+        "title": {"type": "string"},
+        "wm_class": {"type": "string"},
+        "pid": {"type": "integer", "minimum": 0}
+      }
+    },
+    "MediaPlayerState": {
+      "type": "object",
+      "required": ["player", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "player": {"type": "string"},
+        "status": {"type": "string", "enum": ["Playing", "Paused", "Stopped"]},
+        "title": {"type": "string"}
+      }
+    },
+    "OsState": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "active_window": {"$ref": "#/$defs/ActiveWindowState"},
+        "media": {"type": "array", "items": {"$ref": "#/$defs/MediaPlayerState"}},
+        "audio_active": {"type": "boolean"}
+      }
+    },
     "FrameMeta": {
       "x-events": ["media.frame.meta"], "x-direction": "client-to-brain", "x-swift": "FrameMeta",
       "type": "object", "required": ["seq"], "additionalProperties": false,
@@ -338,9 +367,14 @@
         "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
         "windows": {"type": "integer", "minimum": 0},
         "captured": {"type": "number", "description": "When the frame's pixels were captured, on the same client clock as the frame's ts and a command result's at (never later than ts). The brain counts a frame captured after an input's at as showing that input, even when it arrives before the acknowledgement, and never one captured before. Without it the brain counts frames that arrive after the acknowledgement."},
-        "monitor_rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "Active captured monitor rectangle [x, y, w, h] in global coordinates when a multi-monitor desktop was cropped to a single monitor."}
+        "monitor_rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "Active captured monitor rectangle [x, y, w, h] in global coordinates when a multi-monitor desktop was cropped to a single monitor."},
+        "os_state": {"$ref": "#/$defs/OsState", "description": "Compact OS context (active window, MPRIS2 media players, audio output activity) without clipboard contents."}
       },
-      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483}]
+      "examples": [
+        {"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []},
+        {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483},
+        {"seq": 19, "width": 1920, "height": 1080, "display": 1, "scale": 1, "changed_rect": [100, 200, 24, 24], "os_state": {"active_window": {"title": "Browser", "wm_class": "firefox", "pid": 1234}, "media": [{"player": "firefox", "status": "Playing", "title": "Demo"}], "audio_active": true}}
+      ]
     },
     "LiveStart": {
       "x-events": ["live.start"], "x-direction": "client-to-brain", "x-swift": "LiveStart",

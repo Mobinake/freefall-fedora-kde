@@ -3,7 +3,7 @@
 
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, DisplayInfo, Mode, OsState};
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -14,6 +14,23 @@ pub struct Frame {
     /// The process the pixels came from: Some(binding) for a Private-mode
     /// frame built only from that process's windows, None for full screen.
     pub owner: Option<TargetBinding>,
+    /// Dirty region `[x, y, w, h]` in final frame pixels, `Some(vec![])` when
+    /// unchanged, or `None` when unknown (first frame or dimension change).
+    pub changed_rect: Option<Vec<i64>>,
+}
+
+/// Native OS primitive dispatched without posting HID pointer/keyboard events.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OsPrimitive {
+    MediaPlay { player: Option<String> },
+    MediaPause { player: Option<String> },
+    MediaNext { player: Option<String> },
+    MediaPrevious { player: Option<String> },
+    MediaSeek { seconds: f64, player: Option<String> },
+    WindowList,
+    WindowFocus { query: String },
+    ClipboardRead,
+    ClipboardWrite { text: String },
 }
 
 pub trait Capture {
@@ -127,6 +144,20 @@ pub trait Input {
     /// launcher configured, `Ok(Some(opened))` on success.
     fn open_target(&mut self, _target: &str) -> Result<Option<String>, String> {
         Ok(None)
+    }
+    /// Whether this client exposes native OS primitives (`media.*`, `window.*`,
+    /// `clipboard.*`).
+    fn supports_os_primitives(&self) -> bool {
+        false
+    }
+    /// Compact OS context (active window, MPRIS2 media players, audio output
+    /// activity) attached to `FrameMeta.os_state`. Never includes clipboard text.
+    fn os_state(&mut self) -> Option<OsState> {
+        None
+    }
+    /// Execute a native OS primitive and return its JSON `observed` payload.
+    fn run_os_primitive(&mut self, _op: &OsPrimitive) -> Result<serde_json::Value, String> {
+        Err("unsupported".into())
     }
     /// The read-back of the text the last `post` typed: `None` when it typed
     /// none, when the target is a password field (never read), or when this

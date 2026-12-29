@@ -701,6 +701,7 @@ impl Capture for X11Capture {
             width: canvas.width,
             height: canvas.height,
             owner,
+            changed_rect: None,
         })
     }
 

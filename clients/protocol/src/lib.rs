@@ -225,6 +225,35 @@ pub struct SessionCreate {
     pub owner_proof: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveWindowState {
+    pub title: String,
+    pub wm_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MediaPlayerState {
+    pub player: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OsState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window: Option<ActiveWindowState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<MediaPlayerState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_active: Option<bool>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct FrameMeta {
     pub seq: u32,
@@ -247,6 +276,10 @@ pub struct FrameMeta {
     /// when a combined multi-monitor desktop was cropped to one monitor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_rect: Option<[i64; 4]>,
+    /// Compact OS context (active window, MPRIS2 media players, audio output
+    /// activity). Never contains clipboard contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_state: Option<OsState>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

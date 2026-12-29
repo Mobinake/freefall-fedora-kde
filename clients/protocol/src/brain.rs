@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN, Envelope, Mode, NackScope, ev};
+use crate::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN, Envelope, Mode, NackScope, OsState, ev};
 
 // ------------------------------------------------------------------ client -> brain
 
@@ -235,6 +235,10 @@ pub struct FrameMeta {
     /// Active captured monitor rectangle `[x, y, w, h]` in global coordinates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_rect: Option<[i64; 4]>,
+    /// Compact OS context (active window, MPRIS2 media players, audio output
+    /// activity). Never contains clipboard contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_state: Option<OsState>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
