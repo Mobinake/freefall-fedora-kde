@@ -26,6 +26,35 @@ This fork provides a working **Freefall** build (Rust Linux client `freefall-lin
 - **Official icon, KDE desktop launcher & native `Meta+Esc` GlobalShortcuts:** `freefall.svg` + `ai.freefall.app.desktop` for KWin.
 - **Real-time `--events-json` & fail-closed `--confirm-stdin`:** structured JSONL events and interactive confirmation/consent control in `freefall-linux`.
 - **Native Linux `freefall doctor`:** checks Wayland/X11, PipeWire, `xdg-desktop-portal-kde`, AT-SPI, and local PII redaction readiness.
+- **KDE / Polkit `ADOPT_NEVER` & Wayland password-manager blackout:** refuses click-triggered adoption into KDE privilege, keyring, pinentry, and portal windows (`polkit-kde-authentication-agent-1`, `kwalletd6`, `kwalletmanager5`, `pinentry-*`, `xdg-desktop-portal-kde`) and blacks out visible password-manager windows in full-screen Wayland frames via `kwin_windows`.
+
+## KDE Plasma Security & Capture Exclusion
+
+### Privilege Dialogs & Wayland Password-Manager Blackout
+- `ADOPT_NEVER` (`src/freefall/brain/loop.py`) blocks click-triggered focus adoption without prompting on `polkit-kde-authentication-agent-1`, `org.kde.polkit-kde-authentication-agent-1`, `kwalletd6`, `kwalletmanager5`, `pinentry-qt`, `pinentry-gtk-2`, `pinentry-gnome3`, and `xdg-desktop-portal-kde`.
+- In full-screen Wayland capture (`PortalCapture` + `clients/linux/src/kwin_windows.rs`), visible password-manager windows (`1Password`, `Bitwarden`, `KeePassXC`, `kwalletmanager5`, `kwalletd6`, etc.) are queried best-effort via `org.kde.KWin /Scripting` (or `kdotool` fallback, <= 150 ms budget, 250 ms cache) and painted solid `(0, 0, 0)` black before JPEG encoding.
+
+### KWin `excludeFromCapture` Rule for `wmclass=ai.freefall.app`
+To prevent Freefall's own floating pill (`wmclass=ai.freefall.app`) from appearing in `ScreenCast` frames sent to the VLM, configure a KWin window rule in **System Settings → Window Management → Window Rules → Add New...**:
+
+- **Window class (`wmclass`):** Exact Match `ai.freefall.app`
+- **Property → Exclude from capture:** `Force` → `Yes`
+
+Equivalent `~/.config/kwinrulesrc` rule snippet (for a dedicated rule group, updating `[General] rules=` / `count=`):
+
+```ini
+Description=Freefall Exclude From Capture
+wmclass=ai.freefall.app
+wmclassmatch=1
+excludefromcapture=true
+excludefromcapturerule=2
+```
+
+Reload KWin rules after editing:
+
+```bash
+gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.reconfigure
+```
 
 ## Tested Environment (Exact Components)
 
@@ -75,6 +104,18 @@ Based on upstream `main` (`a85dec9`):
 19. **Native Linux `freefall doctor` (`cli.py`):** Checks `WAYLAND_DISPLAY`/`DISPLAY`, `libpipewire-0.3.so.0`, `xdg-desktop-portal` + KDE backend, AT-SPI/D-Bus, and local PII redaction readiness without importing Quartz, calling `/usr/bin/defaults`, or printing `x-apple.systempreferences:` links.
 20. **Linux guards, shortcuts & conversational `say`-only replies (`cli.py`, `brain/prompt.py`, `live/agent.py`, `providers/gemini_computer_use.py`, `point/wire.py`):** Uses `px` units and `ctrl+a` on Linux, rejects `freefall run --live` immediately before prompting (pointing to `freefall-linux` / AppImage), guards `bench live`, reports `ss -tlnp` on Linux `EADDRINUSE`, and instructs `SYSTEM_PROMPT` to answer greetings/conversational speech with `say "..."` only (no `done`) so voice replies complete cleanly without `unverified` failures.
 21. **Local on-device PII image redaction (`pii-redact`):** Runs [`screenpipe/pii-image-redactor`](https://huggingface.co/screenpipe/pii-image-redactor) locally via ONNX Runtime after screen capture and before frames enter the brain ring or reach any planner, decider, Live, or MCP model. `build-appimage.sh` bundles the `[pii-redact]` extra (`onnxruntime` + `numpy`) alongside `pillow==13.0.0` (already in base dependencies) inside the standalone CPython `3.12.16` AppImage.
+22. **Direct Live Multimodal audio+video bridge & bounded `AtspiActiveWindow` (`ax.rs`, `runner.rs`, `session.rs`, `voice_controller.py`):**
+    - **`voice_engine` selector (`"byok_planner"` default | `"live_multimodal"`) + `live_provider`:** When `live_multimodal` is selected in `SettingsDialog`, `VoiceController` resamples captured PipeWire AEC audio (`16 kHz`/`48 kHz` -> `24 kHz` mono PCM16) and streams `audio.chunk` -> `MediaKind::AudioIn` directly to the brain's `LiveAgent` alongside adaptive screen frames, while `Client::pump()` decodes incoming `MediaKind::VoiceOut` frames into `voice.out` events played over `pw-play --raw --format=s16 --rate=24000 --channels=1 -`.
+    - **Bounded `AtspiActiveWindow` in full-screen Drive mode (`<= 40 ms`):** Replaces `AtspiFocusOnly` in Linux full-screen Drive (`ax_backend`), reading up to 80 visible interactive elements of the active foreground window (excluding Freefall's own PID via `std::process::id()`) using `Cache.GetItems` within a hard `<= 40 ms` budget (`None` on timeout/error without stalling frames), preserving fail-closed `focused_is_password` / `focused_element` checks and refusing `#N` element mutations (`no_target_app`).
+
+### Voice Pipeline Latency Comparison (`BYOK Planner` vs `Live Multimodal`)
+
+| Pipeline Stage | `BYOK Planner` (STT + Planner + TTS) | `Live Multimodal` (Direct Audio+Video) | Measurement Status |
+|---|---|---|---|
+| Mic capture + VAD end-of-speech | ~144–390 ms (`ten-vad` 9x16 ms / energy 13x30 ms) | Streaming continuous 24 kHz PCM16 (`audio.chunk` -> `MediaKind::AudioIn`, no local STT wait) | **Offline / architectural** |
+| Speech transcription (STT) | ~250–800 ms (Whisper HTTP / Gemini Live STT) + 220–900 ms coalescer | 0 ms local STT (native audio in realtime model session) | **Offline / architectural** |
+| First action / voice-out dispatch | ~900–2500 ms (PII + VLM planner + Decider) | Direct `LiveAgent` tool call / `VoiceOut` stream (no local STT/coalescer hop) | **Live end-to-end pending** (requires live Gemini Live / OpenAI Realtime key on host) |
+| Full-screen Drive AX table overhead | 0 elements (`AtspiFocusOnly`) -> extra `no_table_commit_asks` checks | Up to 80 interactive elements (`AtspiActiveWindow`, hard `<= 40 ms` budget via `Cache.GetItems`) | **Offline / synthetic verified** (`AtspiActiveWindow` unit-tested `<= 40 ms` abort; live KDE desktop latency pending) |
 
 ## Local On-Device PII Redaction
 
@@ -101,7 +142,31 @@ FREEFALL_PII_REDACTION=on ./.scratch/appimage/Freefall-x86_64.AppImage --text "d
 
 ## Quick Start (Fedora 45 KDE Plasma)
 
-### Runtime package
+### Native Fedora 45 RPM / COPR Packaging
+
+Build native `.rpm` and self-contained `.src.rpm` packages cleanly inside a `fedora:45` container (no host `/usr/` or user config changes; outputs under `.scratch/rpm/`):
+
+```bash
+./clients/linux/packaging/rpm/build-rpm.sh
+```
+
+The RPM (`clients/linux/packaging/rpm/freefall-fedora-kde.spec`) compiles `freefall-linux` with `--locked --release --features pipewire` (including `eis`), installs `/usr/bin/freefall-linux`, `/usr/bin/freefall-gui`, `/usr/share/applications/ai.freefall.app.desktop` (`Exec=/usr/bin/freefall-gui`), hicolor icons (`32..512` + `scalable/apps/freefall.svg`), `/usr/share/freefall/pipewire/freefall-aec.conf`, the `freefall` Python package, and the PySide6 GUI modules, and declares native Fedora runtime dependencies (`pipewire-libs`, `xdg-desktop-portal-kde`, `at-spi2-core`, `qt6-qtwayland`, `layer-shell-qt`, `python3-pyside6`, `wl-clipboard`).
+
+```bash
+# Install the built RPM on Fedora 45
+sudo dnf install ./.scratch/rpm/freefall-fedora-kde-*.x86_64.rpm
+
+# Optional: copy the PipeWire WebRTC AEC template to your user PipeWire config
+mkdir -p ~/.config/pipewire/pipewire.conf.d
+cp /usr/share/freefall/pipewire/freefall-aec.conf ~/.config/pipewire/pipewire.conf.d/
+systemctl --user restart pipewire
+```
+
+For Fedora COPR or mock rebuilds, the generated `.src.rpm` bundles vendored Cargo crates (`--with vendor`, enabled by default) for offline builds; pass `--no-vendor` to `build-rpm.sh` (or `--without vendor` to `rpmbuild`) when building with network access.
+
+`build-appimage.sh` remains available as the portable secondary artifact.
+
+### Runtime package (AppImage)
 
 ```bash
 sudo dnf install pipewire-libs xdg-desktop-portal-kde at-spi2-core

@@ -257,7 +257,7 @@ class WireCapture:
         self.seen, self.seq, self.tables_sent, self.sent_t = -1, 0, 0, 0.0
 
     def poll(self) -> None:
-        from freefall.server.session import HEADER
+        import freefall.server.session as session_mod
 
         from .agent_sim import H, W, render
 
@@ -272,7 +272,7 @@ class WireCapture:
         buf = BytesIO()
         frame = render(self.world, ts)
         frame.image.save(buf, "JPEG", quality=70) if hasattr(frame, "image") else buf.write(frame.jpeg)
-        self.client.post(HEADER.pack(1, ts, self.seq) + buf.getvalue())
+        self.client.post(session_mod.HEADER.pack(1, ts, self.seq) + buf.getvalue())
         self.client.post({"type": "media.frame.meta", "data": {"seq": self.seq, "captured": ts}})
         tel = self.telemetry_of()
         if tel is not None:
@@ -366,7 +366,6 @@ async def run_case(
         world.front = "Freefall"  # the user just typed the request into Freefall's panel
 
     risk = risk or "zero"
-    max_turns = max_turns or (16 if planned_lines else 6)
     followups = list(case.get("followups", []))
     replies: list = []
     if planned_lines:

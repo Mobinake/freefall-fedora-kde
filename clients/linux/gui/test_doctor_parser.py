@@ -82,7 +82,10 @@ class DoctorParserTests(unittest.TestCase):
         self.assertEqual(by_label["Voice (speech-to-text)"].status, "ok")
         self.assertEqual(by_label["Displays"].status, "info")
         self.assertNotIn("capture", [item.label for item in report.items])
-        self.assertNotIn("to https://openrouter.ai/api/v1", [item.detail for item in report.items if item.label != "Voice (speech-to-text)"])
+        self.assertNotIn(
+            "to https://openrouter.ai/api/v1",
+            [item.detail for item in report.items if item.label != "Voice (speech-to-text)"],
+        )
 
         # Banner and informational lines.
         self.assertEqual(report.items[0].status, "info")
@@ -248,6 +251,48 @@ class DoctorParserTests(unittest.TestCase):
         self.assertEqual(note_item.status, "info")
         self.assertEqual(note_item.detail, "Run from your desktop session for live capture.")
         self.assertNotIn("Note: Note:", f"{note_item.label}: {note_item.detail}")
+
+    def test_pipewire_aec_permission_rows_optional_and_ok(self) -> None:
+        lines_opt = [
+            "freefall 0.3.0 doctor",
+            "Permissions of Konsole, the app that runs this terminal (only for freefall run here):",
+            "  Display session   ok             Wayland (wayland-0)",
+            "  PipeWire          ok             libpipewire-0.3.so.0 available for screen capture",
+            "  PipeWire AEC      optional       freefall_aec_source not loaded (install via install-desktop.sh --install-aec)",
+        ]
+        rep_opt = doctor_parser.parse_doctor_output(lines_opt, exit_code=0)
+        by_opt = {item.label: item for item in rep_opt.items}
+        self.assertTrue(rep_opt.passed)
+        self.assertEqual(rep_opt.fail_count, 0)
+        self.assertEqual(rep_opt.warn_count, 0)
+        self.assertEqual(by_opt["PipeWire AEC"].status, doctor_parser.STATUS_OPTIONAL)
+        self.assertIn("freefall_aec_source not loaded", by_opt["PipeWire AEC"].detail)
+
+        lines_ok = [
+            "freefall 0.3.0 doctor",
+            "Permissions of Konsole, the app that runs this terminal (only for freefall run here):",
+            "  PipeWire AEC      ok             freefall_aec_source active for echo-canceled voice",
+        ]
+        rep_ok = doctor_parser.parse_doctor_output(lines_ok, exit_code=0)
+        by_ok = {item.label: item for item in rep_ok.items}
+        self.assertTrue(rep_ok.passed)
+        self.assertEqual(by_ok["PipeWire AEC"].status, doctor_parser.STATUS_OK)
+        self.assertEqual(by_ok["PipeWire AEC"].detail, "freefall_aec_source active for echo-canceled voice")
+
+    def test_physical_takeover_and_longer_permission_labels_parse(self) -> None:
+        lines = [
+            "freefall 0.3.1 doctor",
+            "Permissions of Konsole, the app that runs this terminal (only for freefall run here):",
+            "  Physical takeover optional       /dev/input/event* not readable (optional: sudo usermod -aG input $USER for opt-in Wayland takeover)",
+            "  Physical takeover evdev   ok   readable /dev/input/event* devices available",
+        ]
+        report = doctor_parser.parse_doctor_output(lines, exit_code=0)
+        by_label = {item.label: item for item in report.items}
+        self.assertTrue(report.passed)
+        self.assertEqual(report.fail_count, 0)
+        self.assertEqual(by_label["Physical takeover"].status, doctor_parser.STATUS_OPTIONAL)
+        self.assertIn("/dev/input/event* not readable", by_label["Physical takeover"].detail)
+        self.assertEqual(by_label["Physical takeover evdev"].status, doctor_parser.STATUS_OK)
 
 
 if __name__ == "__main__":

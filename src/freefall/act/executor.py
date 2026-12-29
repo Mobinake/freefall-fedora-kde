@@ -182,5 +182,5 @@ class Executor:
             try:
                 self.backend.post(ev)
             except Exception:
-                pass
+                pass  # why: posting is best effort — one failed event must not stop the remaining input events
         return evs

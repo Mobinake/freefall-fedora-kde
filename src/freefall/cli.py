@@ -10,6 +10,7 @@ import math
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import textwrap
 import time
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import TextIO
 
 from . import __version__, app_status
-from .config import Config, ConfigError, load_config, split_spec
+from .config import Config, ConfigError, _key_vendor, load_config, split_spec
 from .platforms import THIS_COMPUTER
 from .redact import describe_error, redact
 
@@ -121,50 +122,6 @@ def _config_from_args(args) -> Config:
     return cfg
 
 
-def _key_vendor(spec: str) -> str | None:
-    """The vendor whose key a spec needs (None = no key needed)."""
-    vendor, rest = split_spec(spec)
-    if vendor in {
-        "local",
-        "heuristic",
-        "none",
-        "fake",
-        "off",  # push to talk turned off (audio/stt.py OffSTT)
-        "nemotron",
-        "ollama",
-        "lmstudio",
-        "vllm",
-        "openai-compatible",
-        "whisper-local",
-        "chatgpt",
-        "codex",
-        "parakeet",
-        "canary",
-        "whisper",
-    }:
-        return None
-    if vendor == "structured":
-        return _key_vendor(rest)
-    if vendor in {"jev", "typesafe"} and rest.startswith("openrouter:"):
-        return "openrouter"
-    return {
-        "openai-decisions": "openai",
-        "decisions": "openai",
-        "jev": "typesafe",
-        "gemini-decision": "gemini",
-        "claude": "anthropic",
-        "google": "gemini",
-        "gemini-live": "gemini",
-        "gemini-duplex": "gemini",
-        "gemini-computer-use": "gemini",
-        "openai-responses": "openai",
-        "openai-realtime": "openai",
-        "realtime": "openai",
-        "qwen": "dashscope",
-        "qwen-omni": "dashscope",
-    }.get(vendor, vendor)
-
-
 def _vendor_has_key(cfg: Config, spec: str) -> bool:
     key_vendor = _key_vendor(spec)
     return key_vendor is None or cfg.api_key(key_vendor) is not None
@@ -245,7 +202,7 @@ def _call_with_timeout(fn, timeout_s: float) -> None:
     def run() -> None:
         try:
             fn()
-        except BaseException as exc:  # noqa: BLE001 - handed back to the caller
+        except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:
             failure.append(exc)
         finally:
             done.set()
@@ -285,6 +242,53 @@ def _perm_checks_macos() -> list[tuple[str, str, str]]:
     except Exception as exc:
         rows.append(("Microphone", f"unknown ({type(exc).__name__})", "--voice"))
     return rows
+
+
+def _detect_pipewire_aec_linux(timeout: float = 0.6) -> bool:
+    """Return True if the `freefall_aec_source` PipeWire echo-cancel node is active."""
+    checks: tuple[tuple[str, list[str]], ...] = (
+        ("pactl", ["pactl", "list", "short", "sources"]),
+        ("pw-cli", ["pw-cli", "ls", "Node"]),
+    )
+    for exe, cmd in checks:
+        if not shutil.which(exe):
+            continue
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode == 0 and "freefall_aec_source" in (res.stdout or ""):
+            return True
+    return False
+
+
+def _detect_evdev_takeover_linux() -> tuple[str, str]:
+    """Check if physical /dev/input/event* nodes are readable for opt-in Wayland takeover."""
+    dev_input = Path("/dev/input")
+    try:
+        nodes = sorted(p for p in dev_input.iterdir() if p.name.startswith("event") and p.name[5:].isdigit())
+    except OSError:
+        nodes = []
+    if not nodes:
+        return (
+            "optional",
+            "no /dev/input/event* devices found (optional: opt-in Wayland physical takeover)",
+        )
+    if any(os.access(str(p), os.R_OK) for p in nodes):
+        return (
+            "ok",
+            "readable /dev/input/event* devices available for opt-in Wayland takeover",
+        )
+    return (
+        "optional",
+        "/dev/input/event* not readable (optional: sudo usermod -aG input $USER for opt-in Wayland takeover)",
+    )
 
 
 def _perm_checks_linux() -> list[tuple[str, str, str]]:
@@ -363,6 +367,18 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
                 "DBUS_SESSION_BUS_ADDRESS is not set (run from a desktop session for AT-SPI)",
             )
         )
+    if _detect_pipewire_aec_linux():
+        rows.append(("PipeWire AEC", "ok", "freefall_aec_source active for echo-canceled voice"))
+    else:
+        rows.append(
+            (
+                "PipeWire AEC",
+                "optional",
+                "freefall_aec_source not loaded (install via install-desktop.sh --install-aec)",
+            )
+        )
+    takeover_status, takeover_why = _detect_evdev_takeover_linux()
+    rows.append(("Physical takeover", takeover_status, takeover_why))
     return rows
 
 
@@ -429,6 +445,7 @@ async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
                     async with asyncio.timeout(PING_TIMEOUT_S):
                         await close()
                 except TimeoutError:
+                    # why: a stream whose cleanup hangs must not hang doctor — the ping result is already decided
                     pass
         total = (time.perf_counter() - t0) * 1000
         if not text.strip():
@@ -2287,6 +2304,7 @@ def exit_with_app(stdin=None) -> None:
             while read(4096):
                 pass
         except (OSError, ValueError):
+            # why: stdin closed or invalid means the app that started this brain is gone — SIGTERM below ends it
             pass
         os.kill(os.getpid(), signal.SIGTERM)
 
@@ -2444,6 +2462,7 @@ def cmd_serve(args):
         raise
     except KeyboardInterrupt:
         return 0
+    return 0
 
 
 def cmd_speech_model(args):

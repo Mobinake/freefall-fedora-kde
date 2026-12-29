@@ -431,6 +431,9 @@ class LocalDecider:
                     a.probability = addressed_probability(text)
                 elif q.name == "needs_replan":
                     a.probability = 0.1
+                elif q.name in ("steer_replaces", "close_more"):
+                    # why: fail safe offline at the strict > 0.5 boundary (never replace or close more).
+                    a.probability = 0.5
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":

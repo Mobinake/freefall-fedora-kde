@@ -22,6 +22,7 @@ import wave
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import ten_vad_backend
 import tts_engine
 
 SAMPLE_RATE = 16000
@@ -31,7 +32,6 @@ FRAME_MS = 30
 FRAME_SAMPLES = 480
 FRAME_BYTES = 960
 
-_DEFAULT_PIPER_SAMPLE_RATE = 22050
 _NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _STDERR_TAIL_BYTES = 1024
@@ -410,6 +410,8 @@ class VadConfig:
     zcr_max: float = 0.45
     zcr_gate_enabled: bool = True
     frame_ms: int = FRAME_MS
+    vad_backend: str = "energy"
+    ten_vad_threshold: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -431,8 +433,19 @@ class VadEvent:
 class VadStateMachine:
     """Adaptive high-pass + ZCR-gated VAD with pre-roll, steady-noise escape, echo tail, and streaming hooks."""
 
-    def __init__(self, config: VadConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: VadConfig | None = None,
+        *,
+        backend: ten_vad_backend.VadBackend | None = None,
+    ) -> None:
         self.config = config if config is not None else VadConfig()
+        if backend is not None:
+            self._backend: ten_vad_backend.VadBackend | None = backend
+        elif self.config.vad_backend in ("auto", "ten-vad"):
+            _, self._backend = ten_vad_backend.select_vad_backend(self.config.vad_backend)
+        else:
+            self._backend = None
         self.noise_floor = max(
             self.config.noise_floor_min,
             min(self.config.noise_floor_max, self.config.noise_floor_init),
@@ -461,6 +474,8 @@ class VadStateMachine:
         self._flat_frames = 0
         self._flat_lo_db = 0.0
         self._flat_hi_db = 0.0
+        if self._backend is not None:
+            self._backend.reset()
 
     @property
     def muted(self) -> bool:
@@ -473,6 +488,20 @@ class VadStateMachine:
     @property
     def speaking(self) -> bool:
         return self._speaking
+
+    @property
+    def uses_neural_backend(self) -> bool:
+        return self._backend is not None
+
+    def _effective_silence_frames(self) -> int:
+        cfg = self.config
+        if self._backend is not None and cfg.silence_frames == 22:
+            # why: TEN-VAD classifies speech per 16 ms hop without energy hangover,
+            # so ~128-160 ms (8-10 hops) closes turns cleanly without clipping words.
+            if cfg.frame_ms <= 20:
+                return 9
+            return max(1, round(144 / max(1, cfg.frame_ms)))
+        return cfg.silence_frames
 
     def threshold(self) -> float:
         cfg = self.config
@@ -503,6 +532,8 @@ class VadStateMachine:
         self._flat_frames = 0
         self._flat_lo_db = 0.0
         self._flat_hi_db = 0.0
+        if self._backend is not None:
+            self._backend.reset()
 
     def set_muted(self, muted: bool) -> None:
         flag = bool(muted)
@@ -584,6 +615,8 @@ class VadStateMachine:
         self._flat_frames = 0
         self._flat_lo_db = 0.0
         self._flat_hi_db = 0.0
+        if self._backend is not None:
+            self._backend.reset()
         return pcm, peak, speech_ms
 
     def _should_emit_interim(self) -> bool:
@@ -599,10 +632,7 @@ class VadStateMachine:
             and self._silence_frames >= cfg.interim_pause_frames
             and not self._interim_sent_on_pause
         )
-        interval_hit = (
-            cfg.interim_interval_frames > 0
-            and self._frames_since_interim >= cfg.interim_interval_frames
-        )
+        interval_hit = cfg.interim_interval_frames > 0 and self._frames_since_interim >= cfg.interim_interval_frames
         return pause_hit or interval_hit
 
     def _frame_features(self, frame: bytes) -> tuple[float, float, float]:
@@ -618,9 +648,7 @@ class VadStateMachine:
         if count == 0:
             return (0.0, 0.0, 0.0)
         mean = sum(samples) * (1.0 / 32768.0) / count
-        filtered, self._hpf_prev_x, self._hpf_prev_y = _highpass_samples(
-            samples, self._hpf_prev_x, self._hpf_prev_y
-        )
+        filtered, self._hpf_prev_x, self._hpf_prev_y = _highpass_samples(samples, self._hpf_prev_x, self._hpf_prev_y)
         rms = math.sqrt(sum(v * v for v in filtered) / count)
         if rms < 0.0:
             rms = 0.0
@@ -679,7 +707,20 @@ class VadStateMachine:
 
         level = 0.0 if blanked else ac_rms
         speech_band = (not cfg.zcr_gate_enabled) or (cfg.zcr_min <= zcr <= cfg.zcr_max)
-        active = (level >= self.threshold()) and speech_band
+        if blanked:
+            active = False
+        elif self._backend is not None:
+            try:
+                prob = float(self._backend.feed_frame(frame))
+            except Exception:
+                active = (level >= self.threshold()) and speech_band
+            else:
+                if self.echo_suppressed:
+                    active = (prob >= cfg.ten_vad_threshold) and (level >= cfg.echo_min_rms)
+                else:
+                    active = prob >= cfg.ten_vad_threshold
+        else:
+            active = (level >= self.threshold()) and speech_band
         speech_started = False
         utterance_pcm: bytes | None = None
         interim_pcm: bytes | None = None
@@ -748,7 +789,7 @@ class VadStateMachine:
                 )
 
             if (
-                self._silence_frames >= cfg.silence_frames
+                self._silence_frames >= self._effective_silence_frames()
                 or escaped
                 or len(self._utterance) >= cfg.max_utterance_frames
             ):
@@ -975,11 +1016,7 @@ def is_likely_hallucination(text: str, peak_rms: float, speech_ms: int) -> bool:
     norm = _normalize_phrase(raw)
     if not norm:
         return True
-    is_known = (
-        norm in _SILENCE_HALLUCINATIONS
-        or norm.startswith("subtitles by")
-        or "amara org" in norm
-    )
+    is_known = norm in _SILENCE_HALLUCINATIONS or norm.startswith("subtitles by") or "amara org" in norm
     if is_known and (peak_rms < 0.035 or speech_ms < 500):
         return True
     return False
@@ -1015,10 +1052,77 @@ def is_voice_stop_command(text: str) -> bool:
     return norm in _STOP_COMMANDS
 
 
-def find_live_capture_cmd() -> list[str] | None:
+def detect_aec_source(timeout: float = 0.6) -> bool:
+    """Return True if the PipeWire `freefall_aec_source` echo-cancel node is active."""
+    checks: tuple[tuple[str, list[str]], ...] = (
+        ("pactl", ["pactl", "list", "short", "sources"]),
+        ("pw-cli", ["pw-cli", "ls", "Node"]),
+    )
+    for exe, cmd in checks:
+        if not shutil.which(exe):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and "freefall_aec_source" in (proc.stdout or ""):
+            return True
+    return False
+
+
+def build_live_vad_config(
+    *,
+    vad_backend: str = ten_vad_backend.DEFAULT_VAD_BACKEND,
+    aec_active: bool = False,
+    model_path: str | None = None,
+) -> tuple[VadConfig, str, ten_vad_backend.VadBackend | None]:
+    """Build tuned `VadConfig` + resolved backend for Live voice capture."""
+    backend_name, backend = ten_vad_backend.select_vad_backend(vad_backend, model_path=model_path)
+    echo_min_rms = 0.04 if aec_active else 0.22
+    echo_cooldown_frames = 2 if aec_active else 12
+    if backend is not None:
+        cfg = VadConfig(
+            echo_min_rms=echo_min_rms,
+            echo_cooldown_frames=echo_cooldown_frames,
+            frame_ms=16,
+            pre_roll_frames=12,
+            onset_frames=3,
+            silence_frames=9,
+            min_speech_frames=10,
+            warmup_frames=20,
+            vad_backend="ten-vad",
+        )
+        return cfg, backend_name, backend
+    cfg = VadConfig(
+        echo_min_rms=echo_min_rms,
+        echo_cooldown_frames=echo_cooldown_frames,
+        vad_backend="energy",
+    )
+    return cfg, "energy", None
+
+
+def find_live_capture_cmd(*, aec_active: bool | None = None) -> list[str] | None:
     """Return preferred raw 16 kHz mono PCM16 capture command, or None."""
     if shutil.which("pw-record"):
+        use_aec = detect_aec_source() if aec_active is None else bool(aec_active)
         # why: without --raw, pw-record writes Sun .au headers to stdout, producing static rms=0.50.
+        if use_aec:
+            return [
+                "pw-record",
+                "--target",
+                "freefall_aec_source",
+                "--raw",
+                "--format=s16",
+                "--rate=16000",
+                "--channels=1",
+                "-",
+            ]
         return ["pw-record", "--raw", "--format=s16", "--rate=16000", "--channels=1", "-"]
     if shutil.which("arecord"):
         return ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"]
@@ -1037,14 +1141,14 @@ def _terminate_process(proc: subprocess.Popen[bytes] | None, timeout: float = 1.
                 proc.kill()
                 proc.wait(timeout=0.5)
             except OSError:
-                pass
+                pass  # why: the process is already gone — teardown continues
         except OSError:
-            pass
+            pass  # why: terminate on an exited process is harmless — teardown continues
     else:
         try:
             proc.wait(timeout=0.1)
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            pass  # why: the process already exited before the grace wait — nothing left to reap
 
 
 class LiveMicStream:
@@ -1062,6 +1166,7 @@ class LiveMicStream:
         on_utterance: Callable[[bytes, float, int], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         vad_config: VadConfig | None = None,
+        vad_backend: ten_vad_backend.VadBackend | None = None,
         capture_cmd: list[str] | None = None,
     ) -> None:
         self._on_level = on_level
@@ -1072,7 +1177,7 @@ class LiveMicStream:
         self._on_interim = on_interim
         self._on_utterance = on_utterance
         self._on_error = on_error
-        self._vad = VadStateMachine(vad_config)
+        self._vad = VadStateMachine(vad_config, backend=vad_backend)
         self._capture_cmd = list(capture_cmd) if capture_cmd is not None else None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1090,6 +1195,23 @@ class LiveMicStream:
     def noise_floor(self) -> float:
         with self._lock:
             return self._vad.noise_floor
+
+    @property
+    def vad_backend_name(self) -> str:
+        with self._lock:
+            return "ten-vad" if self._vad.uses_neural_backend else "energy"
+
+    def reconfigure(
+        self,
+        *,
+        vad_config: VadConfig | None = None,
+        vad_backend: ten_vad_backend.VadBackend | None = None,
+        capture_cmd: list[str] | None = None,
+    ) -> None:
+        """Update VAD configuration/backend and capture command when idle."""
+        with self._lock:
+            self._vad = VadStateMachine(vad_config, backend=vad_backend)
+            self._capture_cmd = list(capture_cmd) if capture_cmd is not None else None
 
     def set_muted(self, muted: bool) -> None:
         with self._lock:
@@ -1112,12 +1234,12 @@ class LiveMicStream:
                     if len(self._stderr_buf) > _STDERR_TAIL_BYTES:
                         del self._stderr_buf[: len(self._stderr_buf) - _STDERR_TAIL_BYTES]
         except (OSError, ValueError):
-            pass
+            pass  # why: stderr is diagnostic only — the read loop reports the process exit
         finally:
             try:
                 stderr.close()
             except (OSError, ValueError):
-                pass
+                pass  # why: the exit of the capture process may have closed the pipe already
 
     def _stderr_snippet(self) -> str:
         with self._lock:
@@ -1184,7 +1306,7 @@ class LiveMicStream:
             try:
                 proc.stdout.close()
             except OSError:
-                pass
+                pass  # why: the exit of the capture process may have closed the pipe already
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.5)
         if stderr_thread is not None and stderr_thread is not threading.current_thread():
@@ -1195,7 +1317,7 @@ class LiveMicStream:
             try:
                 self._on_error(msg)
             except Exception:
-                pass
+                pass  # why: a failing error callback must not abort the caller reporting the error
 
     def _read_loop(self, proc: subprocess.Popen[bytes]) -> None:
         stdout = proc.stdout
@@ -1203,10 +1325,11 @@ class LiveMicStream:
             self._emit_error("Audio capture process did not provide stdout.")
             return
 
+        frame_bytes = max(SAMPLE_WIDTH, (SAMPLE_RATE * self._vad.config.frame_ms) // 1000 * SAMPLE_WIDTH)
         buf = bytearray()
         try:
             while not self._stop_event.is_set():
-                chunk = stdout.read(FRAME_BYTES)
+                chunk = stdout.read(frame_bytes)
                 if not chunk:
                     if not self._stop_event.is_set():
                         rc = proc.poll()
@@ -1219,9 +1342,9 @@ class LiveMicStream:
                             self._emit_error(f"Live audio capture stopped unexpectedly (exit {rc}).")
                     break
                 buf.extend(chunk)
-                while len(buf) >= FRAME_BYTES and not self._stop_event.is_set():
-                    frame = bytes(buf[:FRAME_BYTES])
-                    del buf[:FRAME_BYTES]
+                while len(buf) >= frame_bytes and not self._stop_event.is_set():
+                    frame = bytes(buf[:frame_bytes])
+                    del buf[:frame_bytes]
                     with self._lock:
                         event = self._vad.feed(frame)
                         # why: zero continuous PCM during mute or TTS playback to prevent self-transcription,
@@ -1232,39 +1355,39 @@ class LiveMicStream:
                         try:
                             self._on_raw_frame(out_frame, gated)
                         except Exception:
-                            pass
+                            pass  # why: a failing UI callback must not stop audio capture
                     if self._on_level is not None:
                         try:
                             self._on_level(event.level, event.speaking)
                         except Exception:
-                            pass
+                            pass  # why: a failing level callback must not stop audio capture
                     if event.speech_started and self._on_speech_start is not None:
                         try:
                             self._on_speech_start()
                         except Exception:
-                            pass
+                            pass  # why: a failing speech-start callback must not stop audio capture
                     if event.stream_pcm is not None and self._on_speech_audio is not None:
                         try:
                             self._on_speech_audio(event.stream_pcm)
                         except Exception:
-                            pass
+                            pass  # why: a failing speech-audio callback must not stop audio capture
                     if event.interim_pcm is not None and self._on_interim is not None:
                         wav_bytes = pcm_to_wav_bytes(event.interim_pcm, SAMPLE_RATE)
                         try:
                             self._on_interim(wav_bytes, event.peak_rms, event.speech_ms)
                         except Exception:
-                            pass
+                            pass  # why: a failing interim callback must not stop audio capture
                     if event.speech_discarded and self._on_speech_discarded is not None:
                         try:
                             self._on_speech_discarded()
                         except Exception:
-                            pass
+                            pass  # why: a failing discard callback must not stop audio capture
                     if event.utterance_pcm is not None and self._on_utterance is not None:
                         wav_bytes = pcm_to_wav_bytes(event.utterance_pcm, SAMPLE_RATE)
                         try:
                             self._on_utterance(wav_bytes, event.peak_rms, event.speech_ms)
                         except Exception:
-                            pass
+                            pass  # why: a failing utterance callback must not stop audio capture
         except (OSError, ValueError) as exc:
             if not self._stop_event.is_set():
                 self._emit_error(f"Live audio read error: {exc}")
@@ -1273,7 +1396,7 @@ class LiveMicStream:
             try:
                 stdout.close()
             except (OSError, ValueError):
-                pass
+                pass  # why: the exit of the capture process may have closed the pipe already
             with self._lock:
                 if self._proc is proc:
                     self._proc = None

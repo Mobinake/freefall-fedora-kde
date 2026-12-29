@@ -172,7 +172,7 @@ class TartVM:
     known_hosts: Path = KNOWN_HOSTS
     tart: str = "tart"
     run: Callable[[list[str], float], Completed] = run_process
-    spawn: Callable[[list[str]], object] = field(default=lambda argv: subprocess.Popen(argv))
+    spawn: Callable[[list[str]], object] = field(default=subprocess.Popen)
     ip: str | None = None
     commands: list[list[str]] = field(default_factory=list)
     timed_out: bool = False  # the last run_agent: the app did not finish every request in time

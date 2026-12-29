@@ -667,8 +667,6 @@ async def bench_live(args, cfg: Config) -> int:
             if tripped:
                 break
             for mode, client in [(m, c) for c in clients for m in modes]:
-                if tripped:
-                    break
                 try:
                     r = await bench.run_one(
                         mode,

@@ -370,7 +370,10 @@ def test_click_moved_repeat_warn_stops_earlier_than_scroll_and_emits_warning():
     assert result.turns == CLICK_MOVED_REPEAT_WARN + 2
     assert _clicks(backend) == CLICK_MOVED_REPEAT_WARN + 1
     assert "You wrote exactly the same actions" in provider.calls[CLICK_MOVED_REPEAT_WARN + 1]["messages"][1].content
-    assert not any("You wrote exactly the same actions" in c["messages"][1].content for c in provider.calls[: CLICK_MOVED_REPEAT_WARN + 1])
+    assert not any(
+        "You wrote exactly the same actions" in c["messages"][1].content
+        for c in provider.calls[: CLICK_MOVED_REPEAT_WARN + 1]
+    )
 
 
 def test_click_with_small_same_window_churn_stops_even_faster():

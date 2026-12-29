@@ -27,7 +27,7 @@ $DOCKER run --rm -v "$ROOT":/w/freefall -w /w/freefall -e HOME=/w/build-home -e 
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q >/dev/null
   apt-get install -y -q --no-install-recommends ca-certificates curl build-essential pkg-config clang \
-    libclang-dev libpipewire-0.3-dev file binutils >/dev/null
+    libclang-dev libpipewire-0.3-dev libxkbcommon-dev file binutils >/dev/null
   url=${RUSTUP%%|*}
   curl --fail --location --proto "=https" --silent --show-error -o "$HOME/rustup-init" "$url"
   echo "${RUSTUP##*|}  $HOME/rustup-init" | sha256sum --check --status || { echo "rustup-init checksum mismatch" >&2; exit 1; }

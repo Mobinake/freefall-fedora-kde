@@ -56,7 +56,9 @@ def test_notes_never_reach_a_different_app_with_a_similar_name(store):
 def test_remove_and_clear(store):
     store.add("Mail", MAIL_NOTE)
     store.add("Slack", "Reply in the thread")
-    assert store.remove("mail") and not store.remove("Mail")
+    removed = store.remove("mail")
+    removed_again = store.remove("Mail")
+    assert removed and not removed_again
     assert store.for_app("Mail") is None and store.for_app("Slack")
     store.clear()
     assert not store.path.exists() and store.all() == {}
@@ -368,8 +370,6 @@ def test_cli_confirmations_name_the_stored_app(cli):
 
 
 def test_cli_json_for_the_app(cli):
-    import json
-
     code, out, _ = cli("--json", "add", "courrier", MAIL_NOTE)
     got = json.loads(out)
     assert code == 0 and got["ok"] and got["app"] == "courrier" and got["apps"] == {"courrier": [MAIL_NOTE]}
@@ -385,7 +385,7 @@ def test_cli_json_for_the_app(cli):
 
 
 def test_a_working_folder_config_cannot_turn_notes_back_on(tmp_path, monkeypatch, capsys):
-    import freefall.config as config
+    from freefall import config
 
     user = tmp_path / "user.toml"
     user.write_text("app_notes = false\n", encoding="utf-8")
@@ -475,7 +475,7 @@ def test_cli_json_says_plainly_when_the_config_is_broken(tmp_path, capsys):
 
 
 def test_cli_hints_when_macos_shows_the_app_under_another_name(cli, monkeypatch):
-    import freefall.cli as cli_module
+    from freefall import cli as cli_module
 
     monkeypatch.setattr(cli_module, "_running_apps", lambda: [("Mail.app", "Courrier"), ("Safari.app", "Safari")])
     code, out, err = cli("add", "Mail", MAIL_NOTE)
@@ -522,7 +522,7 @@ class FakeMsvcrt:
 
 
 def test_parallel_writers_on_windows_wait_for_the_lock(tmp_path, monkeypatch):
-    import freefall.app_notes as module
+    from freefall import app_notes as module
     from concurrent.futures import ThreadPoolExecutor
 
     fake = FakeMsvcrt()
@@ -543,7 +543,7 @@ def test_parallel_writers_on_windows_wait_for_the_lock(tmp_path, monkeypatch):
 
 
 def test_a_windows_lock_held_too_long_is_a_plain_error(tmp_path, monkeypatch):
-    import freefall.app_notes as module
+    from freefall import app_notes as module
 
     fake = FakeMsvcrt()
     fake.owner = -1  # another program holds it and never lets go
@@ -562,7 +562,7 @@ def _sharing_error(code):
 
 @pytest.mark.parametrize("code", [5, 32])
 def test_a_notes_file_another_program_has_open_is_replaced_after_a_retry(tmp_path, monkeypatch, code):
-    import freefall.app_notes as module
+    from freefall import app_notes as module
 
     real, failures = module.os.replace, [_sharing_error(code), _sharing_error(code)]
 
@@ -579,7 +579,7 @@ def test_a_notes_file_another_program_has_open_is_replaced_after_a_retry(tmp_pat
 
 
 def test_other_permission_errors_are_not_retried(tmp_path, monkeypatch):
-    import freefall.app_notes as module
+    from freefall import app_notes as module
 
     calls = []
 

@@ -23,7 +23,7 @@ pub struct Jpeg {
 }
 
 fn err(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
-    move |e| format!("jpeg: {what}: {e}")
+    move |e| format!("jpeg: {}: {e}", what)
 }
 
 impl Jpeg {

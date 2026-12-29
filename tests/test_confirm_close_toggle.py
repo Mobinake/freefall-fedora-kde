@@ -6,10 +6,9 @@ import asyncio
 
 import pytest
 
-import freefall.config as config
 from brain_host import as_brain_host
 from freefall.commands import Command, parse_line
-from freefall.config import Config, load_config
+from freefall.config import CWD_CONFIG, Config, load_config
 from freefall.decide.fake import FakeDecider
 from freefall.safety.gate import SafetyGate
 from freefall.server.dispatch import WireGate
@@ -31,7 +30,7 @@ def test_config_defaults_env_and_cwd_refusal(tmp_path, monkeypatch, capsys):
     assert cfg_default.confirmations is True
     assert cfg_default.confirm_close is True
 
-    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "user.toml", config.CWD_CONFIG])
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [tmp_path / "user.toml", CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FREEFALL_CONFIRMATIONS", raising=False)
     monkeypatch.delenv("FREEFALL_CONFIRM_CLOSE", raising=False)
@@ -337,7 +336,10 @@ def test_cli_new_gate_passes_confirm_close(monkeypatch, tmp_path):
             under_lock()
         return types.SimpleNamespace(status="done", turns=1, commands=0, summary="ok", error=None, timings=[])
 
-    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda *a: types.SimpleNamespace(display_id=1, width_pt=100, height_pt=100, scale=1.0))
+    monkeypatch.setattr(
+        "freefall.capture.displays.pick_display",
+        lambda *a: types.SimpleNamespace(display_id=1, width_pt=100, height_pt=100, scale=1.0),
+    )
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *a: types.SimpleNamespace(name="fake"))
     monkeypatch.setattr("freefall.capture.capturer.Capturer", FakeCapturer)
     monkeypatch.setattr("freefall.providers.get_provider", lambda *a: types.SimpleNamespace(name="fake:demo"))
@@ -368,4 +370,3 @@ def test_cli_new_gate_passes_confirm_close(monkeypatch, tmp_path):
     assert rc == 0
     assert captured["confirmations"] is False
     assert captured["confirm_close"] is False
-

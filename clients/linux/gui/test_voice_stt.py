@@ -362,11 +362,7 @@ class GeminiSttAndKeyVerifyTests(unittest.TestCase):
         self.server.queue(
             200,
             "OK",
-            {
-                "candidates": [
-                    {"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "delete the"}]}}
-                ]
-            },
+            {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "delete the"}]}}]},
         )
         with self.assertRaises(voice_stt.SttError):
             voice_stt.transcribe_wav_bytes(self.wav, "gemini:gemini-3.5-flash-lite", env=env)
@@ -374,11 +370,7 @@ class GeminiSttAndKeyVerifyTests(unittest.TestCase):
         self.server.queue(
             200,
             "OK",
-            {
-                "candidates": [
-                    {"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "plan", "thought": True}]}}
-                ]
-            },
+            {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "plan", "thought": True}]}}]},
         )
         with self.assertRaises(voice_stt.SttError):
             voice_stt.transcribe_wav_bytes(self.wav, "gemini:gemini-3.5-flash-lite", env=env)

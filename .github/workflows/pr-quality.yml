@@ -11,8 +11,6 @@
 name: PR quality
 
 on:
-  pull_request_target:  # zizmor: ignore[dangerous-triggers] reads the pull request's text and metadata only
-    types: [opened, edited, reopened, synchronize, ready_for_review]
   schedule:
     - cron: "17 * * * *"  # hourly: close pull requests whose time to add the missing parts is up
   workflow_dispatch:

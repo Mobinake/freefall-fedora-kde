@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import httpx
 
-from ..providers._http import client
+from ..providers import _http
 from .base import MalformedDecision, http_refusal
 from .structured import answers, levels, validate
 
@@ -95,7 +95,7 @@ class JevDecider:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
         # The pooled client of this base URL, so each decision after the
         # first (or after the session's warm-up) skips a new TLS setup.
-        response = await client(self.base_url).post(
+        response = await _http.client(self.base_url).post(
             f"{self.base_url}/{path}", json=body, headers=headers, timeout=DECIDE_TIMEOUT
         )
         label = "OpenRouter Decisions" if self.openrouter else "System One"

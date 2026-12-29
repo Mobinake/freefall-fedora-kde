@@ -66,7 +66,8 @@ def test_a_sigterm_cancels_the_run_like_ctrl_c_and_its_finally_runs():
             # During the shutdown a second SIGTERM would kill at once.
             seen.append(signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
 
-    assert run_until_terminated(main, grace=30, hard_stop=lambda: stops.append(1)) is True
+    ran = run_until_terminated(main, grace=30, hard_stop=lambda: stops.append(1))
+    assert ran is True
     assert seen == ["finally", True]
     assert not stops
 
@@ -135,7 +136,7 @@ def test_a_sigterm_lets_go_of_held_input_before_the_app_socket_closes(monkeypatc
         nonlocal termed
         try:
             await play()
-        except BaseException as exc:  # recorded, and the run still ends
+        except (Exception, asyncio.CancelledError) as exc:  # recorded, and the run still ends
             errors.append(repr(exc))
         finally:
             if not termed:
@@ -144,12 +145,14 @@ def test_a_sigterm_lets_go_of_held_input_before_the_app_socket_closes(monkeypatc
 
     async def play():
         nonlocal termed
+        ws = None
         for _ in range(200):  # the brain is listening
             try:
                 ws = await connect(f"ws://127.0.0.1:{port}/v1/session")
                 break
             except OSError:
                 await asyncio.sleep(0.02)
+        assert ws is not None, "the brain never listened"
         async with asyncio.timeout(15), ws:
             await send(
                 ws, "session.create", mode="background", modes=["dry-run", "background"], target_app="FixtureApp"
@@ -360,12 +363,14 @@ def stalled_app_shutdown(monkeypatch, brain_env, then=None):
     marks, hard_stops, sockets = {}, [], []
 
     async def app():
+        ws = None
         for _ in range(200):  # the brain is listening
             try:
                 ws = await connect(f"ws://127.0.0.1:{port}/v1/session")
                 break
             except OSError:
                 await asyncio.sleep(0.02)
+        assert ws is not None, "the brain never listened"
         async with asyncio.timeout(15):
             await send(
                 ws, "session.create", mode="background", modes=["dry-run", "background"], target_app="FixtureApp"
@@ -413,7 +418,8 @@ def stalled_app_shutdown(monkeypatch, brain_env, then=None):
                 t.cancel()
             await asyncio.gather(client, guard, return_exceptions=True)
 
-    assert run_until_terminated(main, grace=SHUTDOWN_GRACE_S, hard_stop=lambda: hard_stops.append(1)) is True
+    ran = run_until_terminated(main, grace=SHUTDOWN_GRACE_S, hard_stop=lambda: hard_stops.append(1))
+    assert ran is True
     ended = time.monotonic()
     assert "term" in marks, "the app never held the mouse"
     store = marks.get("store", float("inf")) - marks["term"]
@@ -439,8 +445,8 @@ def test_a_run_that_will_not_end_does_not_hold_the_task_store_open(monkeypatch, 
         while time.monotonic() < end:
             try:
                 await asyncio.sleep(end - time.monotonic())
-            except BaseException:
-                pass
+            except (Exception, asyncio.CancelledError):
+                pass  # why: the stub deliberately ignores cancellation to simulate a stuck release
 
     monkeypatch.setattr(SessionBrain, "_let_go_bounded", stubborn)
     store, took, _ = stalled_app_shutdown(monkeypatch, brain_env)

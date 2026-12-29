@@ -832,7 +832,7 @@ def test_push_to_talk_over_the_cap_says_so_and_sends_nothing(monkeypatch):
     from freefall.audio import stt as stt_mod
 
     sent = []
-    monkeypatch.setattr(stt_mod, "client", lambda *_a, **_k: sent.append(1))  # any request would land here
+    monkeypatch.setattr(stt_mod._http, "client", lambda *_a, **_k: sent.append(1))  # any request would land here
 
     async def run():
         async with client() as (ws, s):

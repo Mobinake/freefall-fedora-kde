@@ -157,7 +157,7 @@ class Client:
                 "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True, error="") for c in cmds]
             )
         except ConnectionClosed:
-            pass
+            pass  # why: the test server closed the socket early — the last result has nowhere to go
 
     async def speak(self, name):
         from freefall.server.session import HEADER
@@ -360,7 +360,7 @@ def test_cloud_speech_names_openai_and_sends_the_audio_once(offline, monkeypatch
         return httpx.Response(200, json={"text": RECORDED["en_open_type"]})
 
     monkeypatch.setattr(
-        "freefall.audio.stt.client", lambda base_url="": httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        "freefall.providers._http.client", lambda base_url="": httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-0000000000000000")
     cfg = Config(provider="fake:scripted", decider="local", stt="openai:gpt-4o-mini-transcribe", stt_language="en")

@@ -5,7 +5,7 @@ from time import perf_counter
 
 import httpx
 
-from ..providers._http import client
+from ..providers import _http
 from ..providers.openai_responses import image_part
 from .base import MalformedDecision, http_refusal
 from .structured import answers, levels, validate
@@ -44,7 +44,7 @@ class OpenAIDecisions:
         key = self.api_key or os.environ["OPENAI_API_KEY"]
         # Pooled per base URL: risk, step_done and replan questions reuse one
         # warm TLS connection instead of a fresh handshake per call.
-        response = await client(self.base_url).post(
+        response = await _http.client(self.base_url).post(
             f"{self.base_url}/decisions",
             json=body,
             headers={"Authorization": f"Bearer {key}"},

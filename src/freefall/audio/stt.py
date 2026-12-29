@@ -33,7 +33,7 @@ import httpx
 
 from ..config import Config, split_spec
 from ..platforms import THIS_COMPUTER
-from ..providers._http import _safe_error_text, client
+from ..providers import _http
 from ..providers.gemini import default_thinking, is_thinking_rejection, supports_temperature
 from ..redact import redact
 
@@ -78,7 +78,8 @@ def missing_key(stt: object) -> bool:
 class STT(Protocol):
     name: str
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str: ...
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        pass
 
 
 def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
@@ -142,7 +143,7 @@ class OpenAITranscription:
         t0 = time.perf_counter()
         data = self.form()
         self.last_request = data
-        resp = await client(self.base_url).post(
+        resp = await _http.client(self.base_url).post(
             f"{self.base_url}/audio/transcriptions",
             headers={"authorization": f"Bearer {self._key}"} if self._key else {},
             data=data,
@@ -151,7 +152,7 @@ class OpenAITranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise RuntimeError(f"STT HTTP {resp.status_code}: {_http._safe_error_text(resp.content, 200)}")
         return (_json_object(resp, "STT").get("text") or "").strip()
 
 
@@ -207,7 +208,7 @@ class GeminiTranscription:
                 "generationConfig": gen,
             }
             t0 = time.perf_counter()
-            resp = await client(self.base_url).post(
+            resp = await _http.client(self.base_url).post(
                 f"{self.base_url}/models/{rest_model}:generateContent",
                 headers={"x-goog-api-key": self._key, "content-type": "application/json"},
                 json=payload,
@@ -216,7 +217,7 @@ class GeminiTranscription:
             self.last_ms = (time.perf_counter() - t0) * 1000
             if resp.status_code < 400:
                 break
-            error = RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            error = RuntimeError(f"STT HTTP {resp.status_code}: {_http._safe_error_text(resp.content, 200)}")
             # Same rule as the planner: drop thinking for good, only when the
             # 400 is about it. A bad key or region is reported as is.
             if thinking and is_thinking_rejection(error):
@@ -441,7 +442,7 @@ class DeepSeekTranscription:
         if (seconds := pcm_seconds(pcm, rate)) > self.MAX_SECONDS:
             raise AudioTooLong("DeepSeek", seconds, self.MAX_SECONDS)
         t0 = time.perf_counter()
-        resp = await client(self.base_url).post(
+        resp = await _http.client(self.base_url).post(
             f"{self.base_url}/v1/tools/asr",
             headers={"authorization": f"Bearer {self._key}"},
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
@@ -449,7 +450,7 @@ class DeepSeekTranscription:
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+            raise RuntimeError(f"STT HTTP {resp.status_code}: {_http._safe_error_text(resp.content, 200)}")
         return (_json_object(resp, "STT").get("text") or "").strip()
 
 

@@ -23,6 +23,17 @@ DEFAULT_CONFIRMATIONS = True
 DEFAULT_CONFIRM_CLOSE = True
 DEFAULT_STT = "openrouter:openai/whisper-large-v3-turbo"
 DEFAULT_STT_LANGUAGE = ""
+DEFAULT_VOICE_ENGINE = "byok_planner"
+VOICE_ENGINE_CHOICES: tuple[str, ...] = ("byok_planner", "live_multimodal")
+DEFAULT_LIVE_PROVIDER = "gemini-live:gemini-live-1"
+LIVE_PROVIDER_PRESETS: tuple[str, ...] = (
+    "gemini-live:gemini-live-1",
+    "gemini-duplex:gemini-live-duplex-1",
+    "openai-realtime:gpt-realtime",
+    "gemini-live:gemini-4-live",
+)
+DEFAULT_VAD_BACKEND = "auto"
+VAD_BACKEND_CHOICES: tuple[str, ...] = ("auto", "ten-vad", "energy")
 DEFAULT_TTS = "piper"
 DEFAULT_TTS_ENABLED = True
 DEFAULT_TTS_RATE = 1.1
@@ -45,6 +56,9 @@ WINDOW_WIDTH_MAX = 1600
 WINDOW_HEIGHT_MIN = 280
 WINDOW_HEIGHT_MAX = 1200
 DEFAULT_MAX_WIDTH = 1920
+DEFAULT_MOUSE_SPEED = "fast"
+MOUSE_SPEED_CHOICES: tuple[str, ...] = ("fast", "balanced", "deliberate")
+DEFAULT_WAYLAND_PHYSICAL_TAKEOVER = False
 DEFAULT_PII_REDACTION = "off"
 DEFAULT_PII_MODEL = "rfdetr:v11"
 DEFAULT_PII_THRESHOLD = 0.30
@@ -75,8 +89,12 @@ SECRET_KEYS: tuple[str, ...] = (
 VENDOR_KEY_ENV: dict[str, str] = {
     "openrouter": "OPENROUTER_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "openai-realtime": "OPENAI_API_KEY",
+    "realtime": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
+    "gemini-live": "GEMINI_API_KEY",
+    "gemini-duplex": "GEMINI_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
 }
 
@@ -220,7 +238,7 @@ def _atomic_write(path: Path, content: str, mode: int) -> None:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
-            pass
+            pass  # why: a failed temp cleanup must not hide the original write error
         raise
 
 
@@ -261,7 +279,7 @@ def clamp_tts_rate(value: Any) -> float:
         parsed = float(value)
     except (TypeError, ValueError):
         return DEFAULT_TTS_RATE
-    if parsed != parsed:
+    if math.isnan(parsed):
         return DEFAULT_TTS_RATE
     return round(max(TTS_RATE_MIN, min(TTS_RATE_MAX, parsed)), 2)
 
@@ -295,6 +313,42 @@ def _toml_float(value: float) -> str:
     if text.endswith("."):
         text += "0"
     return text
+
+
+def normalize_voice_engine(value: Any) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in VOICE_ENGINE_CHOICES:
+            return cleaned
+    return DEFAULT_VOICE_ENGINE
+
+
+def normalize_live_provider(value: Any) -> str:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return DEFAULT_LIVE_PROVIDER
+
+
+def normalize_vad_backend(value: Any) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in VAD_BACKEND_CHOICES:
+            return cleaned
+    return DEFAULT_VAD_BACKEND
+
+
+def normalize_mouse_speed(value: Any) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in MOUSE_SPEED_CHOICES:
+            return cleaned
+    return DEFAULT_MOUSE_SPEED
+
+
+def normalize_wayland_physical_takeover(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return DEFAULT_WAYLAND_PHYSICAL_TAKEOVER
 
 
 def normalize_pii_redaction(value: Any) -> str:
@@ -383,8 +437,13 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "confirmations": DEFAULT_CONFIRMATIONS,
         "confirm_close": DEFAULT_CONFIRM_CLOSE,
         "max_width": DEFAULT_MAX_WIDTH,
+        "mouse_speed": DEFAULT_MOUSE_SPEED,
+        "wayland_physical_takeover": DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
         "stt": DEFAULT_STT,
         "stt_language": DEFAULT_STT_LANGUAGE,
+        "voice_engine": DEFAULT_VOICE_ENGINE,
+        "live_provider": DEFAULT_LIVE_PROVIDER,
+        "vad_backend": DEFAULT_VAD_BACKEND,
         "tts": DEFAULT_TTS,
         "tts_enabled": DEFAULT_TTS_ENABLED,
         "tts_rate": DEFAULT_TTS_RATE,
@@ -411,10 +470,20 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["confirm_close"] = data["confirm_close"]
     if "max_width" in data:
         result["max_width"] = clamp_max_width(data["max_width"])
+    if "mouse_speed" in data:
+        result["mouse_speed"] = normalize_mouse_speed(data["mouse_speed"])
+    if isinstance(data.get("wayland_physical_takeover"), bool):
+        result["wayland_physical_takeover"] = data["wayland_physical_takeover"]
     if isinstance(data.get("stt"), str) and data["stt"].strip():
         result["stt"] = data["stt"].strip()
     if isinstance(data.get("stt_language"), str):
         result["stt_language"] = data["stt_language"].strip()
+    if "voice_engine" in data:
+        result["voice_engine"] = normalize_voice_engine(data["voice_engine"])
+    if "live_provider" in data:
+        result["live_provider"] = normalize_live_provider(data["live_provider"])
+    if "vad_backend" in data:
+        result["vad_backend"] = normalize_vad_backend(data["vad_backend"])
     if isinstance(data.get("tts"), str) and data["tts"].strip():
         result["tts"] = data["tts"].strip()
     if isinstance(data.get("tts_enabled"), bool):
@@ -450,6 +519,11 @@ def write_config(
     confirm_close: bool | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
+    voice_engine: str | None = None,
+    live_provider: str | None = None,
+    vad_backend: str | None = None,
+    mouse_speed: str | None = None,
+    wayland_physical_takeover: bool | None = None,
     tts: str | None = None,
     tts_enabled: bool | None = None,
     tts_rate: float | None = None,
@@ -477,6 +551,16 @@ def write_config(
         updates["stt"] = _toml_string(stt.strip() or "off")
     if stt_language is not None:
         updates["stt_language"] = _toml_string(stt_language.strip())
+    if voice_engine is not None:
+        updates["voice_engine"] = _toml_string(normalize_voice_engine(voice_engine))
+    if live_provider is not None:
+        updates["live_provider"] = _toml_string(normalize_live_provider(live_provider))
+    if vad_backend is not None:
+        updates["vad_backend"] = _toml_string(normalize_vad_backend(vad_backend))
+    if mouse_speed is not None:
+        updates["mouse_speed"] = _toml_string(normalize_mouse_speed(mouse_speed))
+    if wayland_physical_takeover is not None:
+        updates["wayland_physical_takeover"] = "true" if bool(wayland_physical_takeover) else "false"
     if tts is not None:
         updates["tts"] = _toml_string(tts.strip() or DEFAULT_TTS)
     if tts_enabled is not None:
@@ -501,9 +585,7 @@ def write_config(
         updates["pii_redaction_padding"] = str(clamp_pii_padding(pii_redaction_padding))
     existing = _read_regular_text(target, MAX_CONFIG_BYTES)
     if existing is None:
-        lines = [
-            f"{key} = {value}" for key, value in updates.items()
-        ]
+        lines = [f"{key} = {value}" for key, value in updates.items()]
         _atomic_write(target, "\n".join(lines) + "\n", 0o600)
         return target
 
@@ -601,7 +683,7 @@ def read_secrets(path: Path | None = None) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
-            line = line[len("export "):].strip()
+            line = line[len("export ") :].strip()
         key, sep, value = line.partition("=")
         if not sep:
             continue
@@ -708,6 +790,7 @@ def build_child_env(
     confirm_close: bool | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
+    live_provider: str | None = None,
     pii_redaction: str | None = None,
     pii_redaction_model: str | None = None,
     pii_redaction_threshold: float | str | None = None,
@@ -737,8 +820,12 @@ def build_child_env(
             "confirmations": DEFAULT_CONFIRMATIONS,
             "confirm_close": DEFAULT_CONFIRM_CLOSE,
             "max_width": DEFAULT_MAX_WIDTH,
+            "mouse_speed": DEFAULT_MOUSE_SPEED,
+            "wayland_physical_takeover": DEFAULT_WAYLAND_PHYSICAL_TAKEOVER,
             "stt": DEFAULT_STT,
             "stt_language": DEFAULT_STT_LANGUAGE,
+            "voice_engine": DEFAULT_VOICE_ENGINE,
+            "live_provider": DEFAULT_LIVE_PROVIDER,
             "pii_redaction": DEFAULT_PII_REDACTION,
             "pii_redaction_model": DEFAULT_PII_MODEL,
             "pii_redaction_threshold": DEFAULT_PII_THRESHOLD,
@@ -778,6 +865,13 @@ def build_child_env(
         eff_lang = env.get("FREEFALL_STT_LANGUAGE") or str(cfg.get("stt_language") or "")
         if eff_lang.strip():
             env["FREEFALL_STT_LANGUAGE"] = eff_lang.strip()
+    eff_live = (
+        live_provider
+        if live_provider is not None
+        else env.get("FREEFALL_LIVE_PROVIDER") or str(cfg.get("live_provider") or DEFAULT_LIVE_PROVIDER)
+    )
+    if eff_live.strip():
+        env["FREEFALL_LIVE_PROVIDER"] = eff_live.strip()
     if pii_redaction is not None:
         env["FREEFALL_PII_REDACTION"] = normalize_pii_redaction(pii_redaction)
     elif not env.get("FREEFALL_PII_REDACTION", "").strip():

@@ -5,17 +5,20 @@
 //! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
 //! end-to-end test exercises it against at-spi2-core and a GTK app.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
-use crate::atspi::{NodeInfo, ObjRef, Source, press_action_index};
+use crate::atspi::{NodeInfo, ObjRef, Source, has_state, press_action_index, role_name_hint, state};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
+const CACHE_PATH: &str = "/org/a11y/atspi/cache";
+const CACHE_IFACE: &str = "org.a11y.atspi.Cache";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
@@ -25,6 +28,41 @@ const ACTION: &str = "org.a11y.atspi.Action";
 const COORD_SCREEN: u32 = 0;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Safety bound for the per-walk cache if `info()` is called without `apps()`.
+const WALK_CACHE_TTL: Duration = Duration::from_millis(250);
+
+type CacheObjRef = (String, OwnedObjectPath);
+type CacheItemV2 = (
+    CacheObjRef,
+    CacheObjRef,
+    CacheObjRef,
+    i32,
+    i32,
+    Vec<String>,
+    String,
+    u32,
+    String,
+    Vec<u32>,
+);
+type CacheItemV1 = (
+    CacheObjRef,
+    CacheObjRef,
+    Vec<CacheObjRef>,
+    Vec<String>,
+    String,
+    u32,
+    String,
+    Vec<u32>,
+);
+
+#[derive(Debug, Clone)]
+struct CachedNode {
+    role: u32,
+    name: String,
+    description: String,
+    states: Vec<u32>,
+    interfaces: Vec<String>,
+}
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
@@ -32,6 +70,8 @@ fn e<E: std::fmt::Display>(err: E) -> String {
 
 pub struct DbusSource {
     conn: Connection,
+    walk_cache: HashMap<String, Option<HashMap<String, CachedNode>>>,
+    walk_cache_at: Instant,
 }
 
 impl DbusSource {
@@ -67,7 +107,11 @@ impl DbusSource {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
-        Ok(DbusSource { conn })
+        Ok(DbusSource {
+            conn,
+            walk_cache: HashMap::new(),
+            walk_cache_at: Instant::now(),
+        })
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -90,6 +134,52 @@ impl DbusSource {
     {
         let v: OwnedValue = self.call(dest, path, "org.freedesktop.DBus.Properties", "Get", &(iface, name))?;
         T::try_from(v).map_err(e)
+    }
+
+    fn accessible_props(&self, dest: &str, path: &str) -> (String, String) {
+        if let Ok(props) = self.call::<_, HashMap<String, OwnedValue>>(
+            dest,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            &(ACCESSIBLE,),
+        ) {
+            return extract_accessible_props(props);
+        }
+        (
+            self.prop(dest, path, ACCESSIBLE, "Name").unwrap_or_default(),
+            self.prop(dest, path, ACCESSIBLE, "Description").unwrap_or_default(),
+        )
+    }
+
+    fn load_bus_cache(&self, bus: &str) -> Option<HashMap<String, CachedNode>> {
+        let reply = self
+            .conn
+            .call_method(Some(bus), CACHE_PATH, Some(CACHE_IFACE), "GetItems", &())
+            .ok()?;
+        let body = reply.body();
+        if let Ok(items) = body.deserialize::<Vec<CacheItemV2>>() {
+            return Some(index_cache_v2(bus, items));
+        }
+        if let Ok(items) = body.deserialize::<Vec<CacheItemV1>>() {
+            return Some(index_cache_v1(bus, items));
+        }
+        None
+    }
+
+    fn extents_if_visible(&self, bus: &str, path: &str, interfaces: &[String], states: &[u32]) -> Option<[i32; 4]> {
+        let has_component = interfaces.iter().any(|i| i == COMPONENT);
+        if !has_component {
+            return None;
+        }
+        // why: unshowing and unfocused subtrees are pruned by Walk::node / ax.rs,
+        // so skipping Component.GetExtents on them avoids unnecessary D-Bus IPC.
+        if !has_state(states, state::SHOWING) && !has_state(states, state::FOCUSED) {
+            return None;
+        }
+        self.call::<_, (i32, i32, i32, i32)>(bus, path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+            .ok()
+            .map(|(x, y, w, h)| [x, y, w, h])
     }
 
     /// Application names for `--private`, with each application's pid.
@@ -121,6 +211,10 @@ impl DbusSource {
 
 impl Source for DbusSource {
     fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
+        // why: refresh the per-walk AT-SPI Cache.GetItems snapshot at the start
+        // of every tree or focus walk so stale widgets/states are never reused.
+        self.walk_cache.clear();
+        self.walk_cache_at = Instant::now();
         let kids: Vec<(String, OwnedObjectPath)> = self.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", &())?;
         Ok(kids
             .into_iter()
@@ -143,21 +237,45 @@ impl Source for DbusSource {
     }
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
+        if self.walk_cache_at.elapsed() > WALK_CACHE_TTL {
+            self.walk_cache.clear();
+            self.walk_cache_at = Instant::now();
+        }
         let (b, p) = (o.bus.as_str(), o.path.as_str());
+        if !self.walk_cache.contains_key(b) {
+            let loaded = self.load_bus_cache(b);
+            self.walk_cache.insert(o.bus.clone(), loaded);
+        }
+        if let Some(Some(map)) = self.walk_cache.get(b)
+            && let Some(cached) = map.get(p).cloned()
+        {
+            let role_name = match role_name_hint(cached.role) {
+                "" => self.call(b, p, ACCESSIBLE, "GetRoleName", &()).unwrap_or_default(),
+                hint => hint.to_string(),
+            };
+            let extents = self.extents_if_visible(b, p, &cached.interfaces, &cached.states);
+            return Ok(NodeInfo {
+                role: cached.role,
+                role_name,
+                name: cached.name,
+                description: cached.description,
+                states: cached.states,
+                interfaces: cached.interfaces,
+                extents,
+            });
+        }
         let interfaces: Vec<String> = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
-        let extents = if interfaces.iter().any(|i| i == COMPONENT) {
-            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                .ok()
-                .map(|(x, y, w, h)| [x, y, w, h])
-        } else {
-            None
-        };
+        let states: Vec<u32> = self.call(b, p, ACCESSIBLE, "GetState", &())?;
+        let extents = self.extents_if_visible(b, p, &interfaces, &states);
+        let role: u32 = self.call(b, p, ACCESSIBLE, "GetRole", &())?;
+        let role_name: String = self.call(b, p, ACCESSIBLE, "GetRoleName", &())?;
+        let (name, description) = self.accessible_props(b, p);
         Ok(NodeInfo {
-            role: self.call(b, p, ACCESSIBLE, "GetRole", &())?,
-            role_name: self.call(b, p, ACCESSIBLE, "GetRoleName", &())?,
-            name: self.prop(b, p, ACCESSIBLE, "Name").unwrap_or_default(),
-            description: self.prop(b, p, ACCESSIBLE, "Description").unwrap_or_default(),
-            states: self.call(b, p, ACCESSIBLE, "GetState", &())?,
+            role,
+            role_name,
+            name,
+            description,
+            states,
             interfaces,
             extents,
         })
@@ -225,5 +343,121 @@ impl Source for DbusSource {
         } else {
             Err("bad_command: the field refused the text".into())
         }
+    }
+}
+
+fn extract_accessible_props(mut props: HashMap<String, OwnedValue>) -> (String, String) {
+    let take_str = |map: &mut HashMap<String, OwnedValue>, key: &str| -> String {
+        map.remove(key)
+            .and_then(|v| String::try_from(v).ok())
+            .unwrap_or_default()
+    };
+    let name = take_str(&mut props, "Name");
+    let description = take_str(&mut props, "Description");
+    (name, description)
+}
+
+fn index_cache_v2(bus: &str, items: Vec<CacheItemV2>) -> HashMap<String, CachedNode> {
+    let mut map = HashMap::with_capacity(items.len());
+    for ((obj_bus, obj_path), _, _, _, _, interfaces, name, role, description, states) in items {
+        if obj_bus.is_empty() || obj_bus == bus {
+            map.insert(
+                obj_path.as_str().to_string(),
+                CachedNode {
+                    role,
+                    name,
+                    description,
+                    states,
+                    interfaces,
+                },
+            );
+        }
+    }
+    map
+}
+
+fn index_cache_v1(bus: &str, items: Vec<CacheItemV1>) -> HashMap<String, CachedNode> {
+    let mut map = HashMap::with_capacity(items.len());
+    for ((obj_bus, obj_path), _, _, interfaces, name, role, description, states) in items {
+        if obj_bus.is_empty() || obj_bus == bus {
+            map.insert(
+                obj_path.as_str().to_string(),
+                CachedNode {
+                    role,
+                    name,
+                    description,
+                    states,
+                    interfaces,
+                },
+            );
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atspi::{ROLE_PUSH_BUTTON, role_from_code};
+
+    #[test]
+    fn indexes_both_atspi_cache_signatures_and_extracts_props() {
+        let p_btn = OwnedObjectPath::try_from("/org/a11y/atspi/accessible/1").unwrap();
+        let p_root = OwnedObjectPath::try_from("/org/a11y/atspi/accessible/root").unwrap();
+        let p_other = OwnedObjectPath::try_from("/org/a11y/atspi/accessible/9").unwrap();
+
+        let v2 = vec![
+            (
+                (":1.5".to_string(), p_btn.clone()),
+                (":1.5".to_string(), p_root.clone()),
+                (":1.5".to_string(), p_root.clone()),
+                0,
+                0,
+                vec![ACCESSIBLE.into(), COMPONENT.into()],
+                "Guardar".into(),
+                ROLE_PUSH_BUTTON,
+                "Save button".into(),
+                vec![1 << state::SHOWING],
+            ),
+            (
+                (":1.9".to_string(), p_other.clone()),
+                (":1.9".to_string(), p_root.clone()),
+                (":1.9".to_string(), p_root.clone()),
+                0,
+                0,
+                vec![ACCESSIBLE.into()],
+                "Foreign".into(),
+                ROLE_PUSH_BUTTON,
+                String::new(),
+                vec![0],
+            ),
+        ];
+        let map2 = index_cache_v2(":1.5", v2);
+        assert_eq!(map2.len(), 1);
+        let item = map2.get("/org/a11y/atspi/accessible/1").unwrap();
+        assert_eq!(item.name, "Guardar");
+        assert_eq!(role_from_code(item.role, role_name_hint(item.role)), ("button", false));
+
+        let v1 = vec![(
+            (String::new(), p_btn),
+            (":1.5".to_string(), p_root),
+            vec![],
+            vec![ACCESSIBLE.into()],
+            "Aceptar".into(),
+            ROLE_PUSH_BUTTON,
+            String::new(),
+            vec![1 << state::SHOWING],
+        )];
+        let map1 = index_cache_v1(":1.5", v1);
+        assert_eq!(map1.get("/org/a11y/atspi/accessible/1").unwrap().name, "Aceptar");
+
+        let props = HashMap::from([
+            ("Name".to_string(), OwnedValue::try_from(Value::from("Title")).unwrap()),
+            (
+                "Description".to_string(),
+                OwnedValue::try_from(Value::from("Desc")).unwrap(),
+            ),
+        ]);
+        assert_eq!(extract_accessible_props(props), ("Title".into(), "Desc".into()));
     }
 }

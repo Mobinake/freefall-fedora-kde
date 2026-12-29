@@ -132,7 +132,7 @@ def test_a_click_then_ctrl_c_at_the_prompt_is_still_a_takeover():
     try:
         dispatch(brain, "press return")
     except KeyboardInterrupt:
-        pass
+        pass  # why: the test drives the Ctrl+C path — the takeover assertions come next
     assert sink.sent == [] and brain.interrupted.is_set() and brain.takeovers == 1
     assert brain._prompt_mouse == [] and brain._prompt_click is None
 

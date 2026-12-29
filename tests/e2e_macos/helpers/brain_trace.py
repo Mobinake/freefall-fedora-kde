@@ -67,7 +67,7 @@ async def receive(self, msg):
             ev = json.loads(msg)
             kind, data = ev.get("type"), ev.get("data")
         except (ValueError, AttributeError):
-            pass
+            pass  # why: a non-JSON frame has no client.state to trace — tracing is best-effort
     out = await _receive(self, msg)
     if kind == "client.state":
         st = getattr(self, "state", {}) or {}

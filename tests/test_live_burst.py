@@ -77,7 +77,7 @@ def run_frames(monkeypatch, *, act_t, until, held=()):
         try:
             await agent._frames()
         except Done:
-            pass
+            pass  # why: Done is how _frames() ends — the frames it sent are what the test checks
 
     asyncio.run(go())
     return sent, frames

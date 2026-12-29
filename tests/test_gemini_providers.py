@@ -873,6 +873,7 @@ def test_live_failed_goaway_rotation_closes_socket_and_raises():
         if second_calls == 1:
             return json.dumps({"error": {"status": "INVALID_ARGUMENT"}})
         await asyncio.Future()
+        return None
 
     second.__aenter__.return_value.recv.side_effect = second_recv
 

@@ -583,9 +583,11 @@ def stale_close_comment() -> str:
     return "\n".join(
         [
             "<!-- pr-quality -->",
-            "Closing this for now: it still does not meet the bar listed above. No problem: edit the description "
-            "to add what is missing and this PR reopens for review on its own, or open a new one any time. "
-            "Thanks for your work on it.",
+            (
+                "Closing this for now: it still does not meet the bar listed above. No problem: edit the description "
+                "to add what is missing and this PR reopens for review on its own, or open a new one any time. "
+                "Thanks for your work on it."
+            ),
             f"{CLOSED} reason=stale -->",
         ]
     )
@@ -596,8 +598,10 @@ def typo_close_comment(v: Verdict) -> str:
         "<!-- pr-quality -->",
         INTRO,
         "",
-        "This PR only fixes typos or whitespace in the docs and links no issue, so we are closing it. If it "
-        "fixes a reported issue, link it in the description (for example Fixes #123) and it reopens for review.",
+        (
+            "This PR only fixes typos or whitespace in the docs and links no issue, so we are closing it. If it "
+            "fixes a reported issue, link it in the description (for example Fixes #123) and it reopens for review."
+        ),
     ]
     if "secret" in v.missing:
         lines += ["", BULLETS["secret"]]

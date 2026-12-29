@@ -398,7 +398,7 @@ def test_cloud_transcription_gets_the_language_too(monkeypatch):
         urls.append(base_url)
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    monkeypatch.setattr("freefall.audio.stt.client", fake_client)
+    monkeypatch.setattr("freefall.providers._http.client", fake_client)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-0000000000000000")
     cfg = Config(stt="openai:gpt-4o-mini-transcribe", stt_language="pt-BR")
     cfg.stt_language = normalize_language(cfg.stt_language)
@@ -435,7 +435,7 @@ def test_gemini_transcription_routes_live_only_model_to_rest_model(monkeypatch):
             seen.append(url)
             return _Resp()
 
-    monkeypatch.setattr(stt_mod, "client", lambda _url: _Client())
+    monkeypatch.setattr(stt_mod._http, "client", lambda _url: _Client())
     stt = stt_mod.GeminiTranscription("gemini-transcribe-live-1", "test-key", "https://example.test/v1beta", "es")
     assert asyncio.run(stt.transcribe(b"\x00\x00" * 1600, 16000)) == "hola"
     assert seen == ["https://example.test/v1beta/models/gemini-transcribe-1:generateContent"]
@@ -472,7 +472,7 @@ def test_gemini_4_transcription_sets_low_thinking_and_retries_on_400(monkeypatch
         )
 
     monkeypatch.setattr(
-        "freefall.audio.stt.client",
+        "freefall.providers._http.client",
         lambda _base_url: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
@@ -499,7 +499,7 @@ def test_gemini_transcription_keeps_thinking_on_other_400s(monkeypatch):
         return httpx.Response(400, json={"error": {"message": "API key not valid. Please pass a valid API key."}})
 
     monkeypatch.setattr(
-        "freefall.audio.stt.client",
+        "freefall.providers._http.client",
         lambda _base_url: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
@@ -529,14 +529,12 @@ def test_doctor_says_whether_the_local_server_answers(offline, whisper):
 
 
 def test_doctor_prints_the_voice_line(offline, whisper, capsys, monkeypatch):
-    import freefall.cli as cli
-
-    monkeypatch.setattr(cli, "_perm_checks", lambda: [])
-    monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
-    monkeypatch.setattr(cli, "_port_open", lambda *a: False)
+    monkeypatch.setattr("freefall.cli._perm_checks", lambda: [])
+    monkeypatch.setattr("freefall.cli.app_selection", lambda: (None, None))
+    monkeypatch.setattr("freefall.cli._port_open", lambda *a: False)
     # No real codex, claude or agy runs in tests.
-    monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("not used", None))
-    monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])
+    monkeypatch.setattr("freefall.cli.chatgpt_plan_check", lambda cfg: ("not used", None))
+    monkeypatch.setattr("freefall.cli.agent_accounts_check", lambda: [])
     assert main(["doctor", "--stt", "whisper-local", "--stt-language", "es"]) == 0
     out = capsys.readouterr().out
     assert f"Voice (speech-to-text): whisper-local, audio stays on {THIS_COMPUTER}: answers at" in out
@@ -878,7 +876,7 @@ def test_stt_backends_reject_non_json_200_responses(monkeypatch):
     transport = httpx.MockTransport(lambda r: httpx.Response(200, text="<html>bad gateway</html>"))
     client = httpx.AsyncClient(transport=transport)
     monkeypatch.setattr(_http, "client", lambda base_url="": client)
-    monkeypatch.setattr(stt_mod, "client", lambda base_url="": client)
+    monkeypatch.setattr(stt_mod._http, "client", lambda base_url="": client)
     pcm = b"\x00\x00" * 160
     try:
         for backend in (

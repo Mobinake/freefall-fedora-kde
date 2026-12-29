@@ -30,9 +30,20 @@ from freefall.decide.fake import FakeDecider
 from freefall.elements import parse_table
 from freefall.safety.gate import SafetyGate
 
-import gate_replay_cases as cases
 from brain_host import as_brain_host
-from gate_replay_cases import REVIEW_EVERYDAY, OURS_EVERYDAY, PLATFORMS, WEAK_NAMES, element, everyday_line
+from gate_replay_cases import (
+    LETTER,
+    OURS_EVERYDAY,
+    PLATFORMS,
+    REVIEW_EVERYDAY,
+    SETTINGS,
+    WEAK_NAMES,
+    element,
+    everyday_line,
+    keys_digest,
+    replay_keys,
+    run_replay,
+)
 from test_gate_always_ask import _client, _secure_table, el
 from test_server import ack, send, until
 
@@ -104,8 +115,8 @@ def test_everyday_lines_do_not_ask_with_confirmations_off(platform, source, i, c
 
 def _replay():
     data = json.loads((Path(__file__).parent / "fixtures" / "gate_replay.json").read_text())
-    keys = cases.replay_keys()
-    assert data["cases"] == cases.keys_digest(keys), "the replay set changed: run scripts/gate_replay.py again"
+    keys = replay_keys()
+    assert data["cases"] == keys_digest(keys), "the replay set changed: run scripts/gate_replay.py again"
     return keys, {name: dict(zip(keys, col)) for name, col in data["columns"].items()}
 
 
@@ -120,14 +131,14 @@ def replay_now():
             as_brain_host(mp, platform)
             yield
 
-    return {k: cases.LETTER[v] for k, v in cases.run_replay(host).items()}
+    return {k: LETTER[v] for k, v in run_replay(host).items()}
 
 
 def test_everyday_lines_with_confirmations_on_get_mains_verdict(replay_now):
     keys, cols = _replay()
     main = cols["main"]
     every = [k for k in keys if k.startswith(("review/", "ours/"))]
-    assert len(every) == (83 + len(OURS_EVERYDAY)) * 3 * len(cases.SETTINGS)
+    assert len(every) == (83 + len(OURS_EVERYDAY)) * 3 * len(SETTINGS)
     differ = [k for k in every if replay_now[k] != main[k]]
     assert differ == [], differ[:20]
 

@@ -12,10 +12,9 @@ import sys
 import tempfile
 import threading
 import tomllib
-import unittest
 import wave
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, main, mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
@@ -23,6 +22,7 @@ if str(GUI_DIR) not in sys.path:
 
 import config_store  # noqa: E402
 import live_voice  # noqa: E402
+import ten_vad_backend  # noqa: E402
 import voice_stt  # noqa: E402
 
 
@@ -64,7 +64,7 @@ def _make_dc_ramp_frame(start: int, end: int, samples: int = live_voice.FRAME_SA
     return data.tobytes()
 
 
-class AudioUtilsTests(unittest.TestCase):
+class AudioUtilsTests(TestCase):
     def test_pcm_rms_values(self) -> None:
         self.assertEqual(live_voice.pcm_rms(b""), 0.0)
         self.assertEqual(live_voice.pcm_rms(_make_frame(0)), 0.0)
@@ -92,7 +92,7 @@ class AudioUtilsTests(unittest.TestCase):
             self.assertEqual(reader.readframes(reader.getnframes()), pcm)
 
 
-class VadStateMachineTests(unittest.TestCase):
+class VadStateMachineTests(TestCase):
     def test_default_vad_config_is_fast_for_realtime_drive(self) -> None:
         cfg = live_voice.VadConfig()
         self.assertAlmostEqual(cfg.min_speech_rms, 0.012, places=4)
@@ -534,7 +534,7 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertTrue(ev.speech_started)
 
 
-class StreamingActionExtractorTests(unittest.TestCase):
+class StreamingActionExtractorTests(TestCase):
     def test_spanish_sequential_clauses_dispatch_mid_speech_without_duplicates(self) -> None:
         ext = live_voice.StreamingActionExtractor()
 
@@ -623,7 +623,7 @@ class StreamingActionExtractorTests(unittest.TestCase):
         self.assertIsNone(ext.extract_final("Hablame sobre el clima hoy."))
 
 
-class TextFilterTests(unittest.TestCase):
+class TextFilterTests(TestCase):
     def test_is_likely_hallucination(self) -> None:
         self.assertTrue(live_voice.is_likely_hallucination("", 0.05, 1000))
         self.assertTrue(live_voice.is_likely_hallucination("...", 0.05, 1000))
@@ -730,7 +730,7 @@ class TextFilterTests(unittest.TestCase):
             self.assertFalse(live_voice.looks_like_incomplete_clause(phrase), f"expected complete/false for {phrase!r}")
 
 
-class DiscoveryAndLiveMicTests(unittest.TestCase):
+class DiscoveryAndLiveMicTests(TestCase):
     def test_find_live_capture_cmd_includes_raw_flag(self) -> None:
         def fake_which(name: str) -> str | None:
             return f"/usr/bin/{name}" if name in ("pw-record", "arecord") else None
@@ -741,7 +741,9 @@ class DiscoveryAndLiveMicTests(unittest.TestCase):
                 ["pw-record", "--raw", "--format=s16", "--rate=16000", "--channels=1", "-"],
             )
 
-        with mock.patch("live_voice.shutil.which", side_effect=lambda n: "/usr/bin/arecord" if n == "arecord" else None):
+        with mock.patch(
+            "live_voice.shutil.which", side_effect=lambda n: "/usr/bin/arecord" if n == "arecord" else None
+        ):
             self.assertEqual(
                 live_voice.find_live_capture_cmd(),
                 ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"],
@@ -838,7 +840,9 @@ class DiscoveryAndLiveMicTests(unittest.TestCase):
             speaker.shutdown()
 
     def test_find_player_cmd_prefers_pw_play(self) -> None:
-        with mock.patch("tts_engine.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-play", "aplay") else None):
+        with mock.patch(
+            "tts_engine.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-play", "aplay") else None
+        ):
             self.assertEqual(
                 live_voice.find_player_cmd(22050),
                 ["pw-play", "--raw", "--format=s16", "--rate=22050", "--channels=1", "-"],
@@ -864,7 +868,7 @@ class DiscoveryAndLiveMicTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
-class VoiceSttKeepAliveAndBytesTests(unittest.TestCase):
+class VoiceSttKeepAliveAndBytesTests(TestCase):
     def test_transcribe_wav_bytes_posts_without_temp_file(self) -> None:
         wav_bytes = live_voice.pcm_to_wav_bytes(_make_frame(500, 16000))
         captured: dict[str, object] = {}
@@ -942,7 +946,7 @@ class VoiceSttKeepAliveAndBytesTests(unittest.TestCase):
         pool.close_all()
 
 
-class ConfigStoreTtsAndGeometryTests(unittest.TestCase):
+class ConfigStoreTtsAndGeometryTests(TestCase):
     def test_read_config_defaults_include_tts_and_window_geometry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config_store.read_config(Path(tmp) / "missing.toml")
@@ -956,12 +960,7 @@ class ConfigStoreTtsAndGeometryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.toml"
             cfg_path.write_text(
-                "# user comment\n"
-                'provider = "openrouter:old"\n'
-                'custom_flag = "keep-me"\n'
-                "\n"
-                "[extra]\n"
-                "answer = 42\n",
+                '# user comment\nprovider = "openrouter:old"\ncustom_flag = "keep-me"\n\n[extra]\nanswer = 42\n',
                 encoding="utf-8",
             )
             config_store.write_config(
@@ -1022,16 +1021,18 @@ class ConfigStoreTtsAndGeometryTests(unittest.TestCase):
             self.assertEqual(cfg2["window_height"], 0)
 
 
-class ResizeGripIconTests(unittest.TestCase):
+class ResizeGripIconTests(TestCase):
     def test_resize_grip_svg_is_distinct(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        QGuiApplication = None
+        icons = None
         try:
             from PySide6.QtGui import QGuiApplication  # noqa: PLC0415
             import icons  # noqa: PLC0415
         except ImportError:
             self.skipTest("PySide6 not installed")
-
-        _app = QGuiApplication.instance() or QGuiApplication([])
+        assert QGuiApplication is not None and icons is not None
+        self._app = QGuiApplication.instance() or QGuiApplication([])
         grip = icons._ui_svg("resize_grip", "#FFFFFF")
         fallback = icons._ui_svg("__nonexistent__", "#FFFFFF")
         self.assertIn("<svg", grip)
@@ -1039,7 +1040,7 @@ class ResizeGripIconTests(unittest.TestCase):
         self.assertTrue(not icons.ui_icon("resize_grip", "#FFFFFF", 16).isNull() or not icons._HAS_QT_SVG)
 
 
-class RawFrameBargeInGatingTests(unittest.TestCase):
+class RawFrameBargeInGatingTests(TestCase):
     def test_raw_frame_gated_during_tts_but_passes_on_barge_in(self) -> None:
         captured: list[tuple[bytes, bool]] = []
         tts_echo = _make_tone_frame(6500)  # ~0.14 RMS (below echo_min_rms=0.22)
@@ -1090,5 +1091,462 @@ class RawFrameBargeInGatingTests(unittest.TestCase):
         self.assertTrue(any(not gated and pcm == barge_in for pcm, gated in barge_frames))
 
 
+class TenVadAndPipeWireAecTests(TestCase):
+    def test_missing_onnxruntime_falls_back_to_energy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = Path(tmp) / "ten-vad.onnx"
+            model_path.write_bytes(b"fake-onnx")
+            real_import = __import__
+
+            def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == "onnxruntime":
+                    raise ImportError("No module named 'onnxruntime'")
+                return real_import(name, globals, locals, fromlist, level)
+
+            with (
+                mock.patch("builtins.__import__", side_effect=fake_import),
+                mock.patch.dict(sys.modules, {"onnxruntime": None}),
+            ):
+                with self.assertRaises(ten_vad_backend.TenVadUnavailable):
+                    ten_vad_backend.TenVadBackend(model_path=model_path)
+                self.assertEqual(
+                    ten_vad_backend.select_vad_backend("auto", model_path=model_path),
+                    ("energy", None),
+                )
+                self.assertEqual(
+                    ten_vad_backend.select_vad_backend("ten-vad", model_path=model_path),
+                    ("energy", None),
+                )
+
+    def test_missing_model_falls_back_to_energy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"FREEFALL_TEN_VAD_MODEL": "", "XDG_DATA_HOME": tmp},
+                    clear=False,
+                ),
+                mock.patch("ten_vad_backend.find_ten_vad_model", return_value=None),
+            ):
+                with self.assertRaises(ten_vad_backend.TenVadUnavailable):
+                    ten_vad_backend.TenVadBackend()
+                self.assertEqual(ten_vad_backend.select_vad_backend("auto"), ("energy", None))
+                self.assertEqual(ten_vad_backend.select_vad_backend("energy"), ("energy", None))
+
+    def test_mocked_onnx_session_processes_hops_carries_state_and_resets(self) -> None:
+        class _Node:
+            def __init__(self, name: str, shape: tuple[int, ...], node_type: str) -> None:
+                self.name = name
+                self.shape = shape
+                self.type = node_type
+
+        class _FakeSession:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+                self.next_prob = 0.82
+
+            def get_inputs(self):
+                return [
+                    _Node("input", (1, 256), "tensor(float)"),
+                    _Node("sr", (), "tensor(int64)"),
+                    _Node("h", (2, 1, 64), "tensor(float)"),
+                ]
+
+            def get_outputs(self):
+                return [_Node("prob", (1, 1), "tensor(float)"), _Node("hn", (2, 1, 64), "tensor(float)")]
+
+            def run(self, _output_names, feed):
+                self.calls.append(dict(feed))
+                step = len(self.calls)
+                return [self.next_prob, f"state_{step}"]
+
+        class _FakeSessionOptions:
+            def __init__(self) -> None:
+                self.intra_op_num_threads = 0
+                self.inter_op_num_threads = 0
+
+        fake_sess = _FakeSession()
+        fake_ort = mock.MagicMock()
+        fake_ort.SessionOptions = _FakeSessionOptions
+        fake_ort.InferenceSession.return_value = fake_sess
+
+        class _FakeArray:
+            def __init__(self, data) -> None:
+                self._data = data
+
+            def __truediv__(self, denom: float) -> _FakeArray:
+                return _FakeArray([v / denom for v in self._data])
+
+            def reshape(self, *shape: int):
+                if shape == (-1,):
+                    if isinstance(self._data, list):
+                        return self._data
+                    return [self._data]
+                return [list(self._data)]
+
+        fake_np = mock.MagicMock()
+        fake_np.float32 = "float32"
+        fake_np.int64 = "int64"
+        fake_np.int16 = "int16"
+        fake_np.asarray.side_effect = lambda data, dtype=None: _FakeArray(data)
+        fake_np.zeros.side_effect = lambda shape, dtype=None: [[0.0] * shape[-1]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = Path(tmp) / "ten-vad.onnx"
+            model_path.write_bytes(b"fake-onnx")
+            real_import = __import__
+
+            def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == "onnxruntime":
+                    return fake_ort
+                if name == "numpy":
+                    return fake_np
+                return real_import(name, globals, locals, fromlist, level)
+
+            with (
+                mock.patch("builtins.__import__", side_effect=fake_import),
+                mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "numpy": fake_np}),
+            ):
+                backend = ten_vad_backend.TenVadBackend(model_path=model_path)
+                # Ensure select_vad_backend picks up the mocked ONNX runtime.
+                name, selected = ten_vad_backend.select_vad_backend("auto", model_path=model_path)
+                self.assertEqual(name, "ten-vad")
+                self.assertIsNotNone(selected)
+
+        # Feed a 16 ms hop (256 samples = 512 bytes) and a 30 ms frame (480 samples).
+        hop_16ms = _make_tone_frame(2000, samples=256)
+        p1 = backend.feed_frame(hop_16ms)
+        self.assertAlmostEqual(p1, 0.82, places=3)
+        self.assertEqual(len(fake_sess.calls), 1)
+        self.assertIsInstance(fake_sess.calls[0]["sr"], _FakeArray)
+
+        # 30 ms frame (480 samples): 1 full hop now, 224 samples buffered; next 30 ms runs 2 more hops.
+        fake_sess.next_prob = 1.4  # clamped to 1.0
+        p2 = backend.feed_frame(_make_tone_frame(2000, samples=480))
+        self.assertAlmostEqual(p2, 1.0, places=3)
+        self.assertEqual(len(fake_sess.calls), 2)
+        self.assertEqual(fake_sess.calls[1]["h"], "state_1")
+
+        p3 = backend.feed_frame(_make_tone_frame(2000, samples=480))
+        self.assertAlmostEqual(p3, 1.0, places=3)
+        self.assertEqual(len(fake_sess.calls), 4)
+        self.assertEqual(fake_sess.calls[2]["h"], "state_2")
+        self.assertEqual(fake_sess.calls[3]["h"], "state_3")
+
+        # reset() clears buffered samples and restores zeroed initial state.
+        backend.reset()
+        p4 = backend.feed_frame(hop_16ms)
+        self.assertAlmostEqual(p4, 1.0, places=3)
+        self.assertEqual(len(fake_sess.calls), 5)
+        self.assertIsInstance(fake_sess.calls[4]["h"], list)
+
+        # Also verify direct session injection without numpy available.
+        fake_sess.calls.clear()
+        fake_sess.next_prob = 0.65
+        with mock.patch("builtins.__import__", side_effect=ImportError("no numpy")):
+            direct = ten_vad_backend.TenVadBackend(session=fake_sess)
+            self.assertAlmostEqual(direct.feed_frame(hop_16ms), 0.65, places=3)
+            self.assertEqual(fake_sess.calls[0]["sr"], 16000)
+
+    def test_vad_state_machine_with_ten_vad_backend_and_relaxed_aec_barge_in(self) -> None:
+        class _StubBackend:
+            def __init__(self) -> None:
+                self.resets = 0
+                self.prob = 0.05
+
+            def feed_frame(self, _pcm: bytes) -> float:
+                return self.prob
+
+            def reset(self) -> None:
+                self.resets += 1
+
+        stub = _StubBackend()
+        cfg = live_voice.VadConfig(
+            echo_min_rms=0.04,
+            echo_cooldown_frames=2,
+            frame_ms=16,
+            pre_roll_frames=4,
+            onset_frames=3,
+            min_speech_frames=4,
+            warmup_frames=0,
+            dc_cooldown_frames=0,
+            vad_backend="ten-vad",
+        )
+        vad = live_voice.VadStateMachine(cfg, backend=stub)
+        self.assertTrue(vad.uses_neural_backend)
+
+        quiet = _make_tone_frame(120, samples=256)
+        speech = _make_tone_frame(3000, samples=256)  # ~0.06 RMS (> 0.04 AEC echo_min_rms)
+
+        for _ in range(4):
+            vad.feed(quiet)
+
+        stub.prob = 0.9
+        for _ in range(2):
+            ev = vad.feed(speech)
+            self.assertFalse(ev.speaking)
+        ev = vad.feed(speech)
+        self.assertTrue(ev.speaking)
+        self.assertTrue(ev.speech_started)
+
+        for _ in range(2):
+            vad.feed(speech)
+
+        # Closes after 9 hops of 16 ms (~144 ms) instead of 22 * 30 ms (660 ms).
+        stub.prob = 0.05
+        for _ in range(8):
+            ev = vad.feed(quiet)
+            self.assertTrue(ev.speaking)
+            self.assertIsNone(ev.utterance_pcm)
+        ev = vad.feed(quiet)
+        self.assertFalse(ev.speaking)
+        self.assertIsNotNone(ev.utterance_pcm)
+
+        # With echo suppression & relaxed AEC gate (0.04), quiet echo is blocked but 0.06 barge-in passes.
+        vad.set_echo_suppressed(True)
+        stub.prob = 0.95
+        low_echo = _make_tone_frame(700, samples=256)  # ~0.015 RMS (< 0.04)
+        for _ in range(4):
+            self.assertFalse(vad.feed(low_echo).speaking)
+        for _ in range(3):
+            ev = vad.feed(speech)
+        self.assertTrue(ev.speaking)
+        vad.reset()
+        self.assertGreaterEqual(stub.resets, 1)
+
+    def test_detect_aec_source_and_capture_cmd_targeting(self) -> None:
+        with (
+            mock.patch(
+                "live_voice.shutil.which",
+                side_effect=lambda n: f"/usr/bin/{n}" if n in ("pactl", "pw-record") else None,
+            ),
+            mock.patch(
+                "live_voice.subprocess.run",
+                return_value=mock.MagicMock(returncode=0, stdout="42\tfreefall_aec_source\tPipeWire\n"),
+            ),
+        ):
+            self.assertTrue(live_voice.detect_aec_source())
+            cmd = live_voice.find_live_capture_cmd()
+            self.assertEqual(
+                cmd,
+                [
+                    "pw-record",
+                    "--target",
+                    "freefall_aec_source",
+                    "--raw",
+                    "--format=s16",
+                    "--rate=16000",
+                    "--channels=1",
+                    "-",
+                ],
+            )
+
+        with (
+            mock.patch(
+                "live_voice.shutil.which",
+                side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-cli", "pw-record") else None,
+            ),
+            mock.patch(
+                "live_voice.subprocess.run",
+                return_value=mock.MagicMock(
+                    returncode=0, stdout='id 55, type PipeWire:Interface:Node\n\tnode.name = "freefall_aec_source"\n'
+                ),
+            ),
+        ):
+            self.assertTrue(live_voice.detect_aec_source())
+
+        with (
+            mock.patch(
+                "live_voice.shutil.which",
+                side_effect=lambda n: f"/usr/bin/{n}" if n in ("pactl", "pw-record") else None,
+            ),
+            mock.patch("live_voice.subprocess.run", side_effect=OSError("no pulse")),
+        ):
+            self.assertFalse(live_voice.detect_aec_source())
+            cmd = live_voice.find_live_capture_cmd()
+            self.assertEqual(
+                cmd,
+                ["pw-record", "--raw", "--format=s16", "--rate=16000", "--channels=1", "-"],
+            )
+
+    def test_build_live_vad_config_and_config_store_roundtrip(self) -> None:
+        with mock.patch("ten_vad_backend.select_vad_backend", return_value=("energy", None)):
+            cfg, name, backend = live_voice.build_live_vad_config(vad_backend="auto", aec_active=True)
+            self.assertEqual(name, "energy")
+            self.assertIsNone(backend)
+            self.assertAlmostEqual(cfg.echo_min_rms, 0.04, places=3)
+            self.assertEqual(cfg.echo_cooldown_frames, 2)
+
+        fake_backend = mock.MagicMock()
+        with mock.patch("ten_vad_backend.select_vad_backend", return_value=("ten-vad", fake_backend)):
+            cfg, name, backend = live_voice.build_live_vad_config(vad_backend="ten-vad", aec_active=True)
+            self.assertEqual(name, "ten-vad")
+            self.assertIs(backend, fake_backend)
+            self.assertEqual(cfg.frame_ms, 16)
+            self.assertEqual(cfg.silence_frames, 9)
+            self.assertAlmostEqual(cfg.echo_min_rms, 0.04, places=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            self.assertEqual(config_store.read_config(cfg_path)["vad_backend"], "auto")
+            config_store.write_config("fake:demo", "local", 1280, cfg_path, vad_backend="ten-vad")
+            self.assertEqual(config_store.read_config(cfg_path)["vad_backend"], "ten-vad")
+            config_store.write_config("fake:demo", "local", 1280, cfg_path, vad_backend="bogus")
+            self.assertEqual(config_store.read_config(cfg_path)["vad_backend"], "auto")
+
+
+class LiveMultimodalBridgeGuiTests(TestCase):
+    def test_resample_pcm16_mono_16k_and_48k_to_24k(self) -> None:
+        import voice_controller
+
+        # 30 ms at 16 kHz = 480 samples -> 720 samples at 24 kHz
+        src_16k = _make_tone_frame(8000, freq_hz=440.0, samples=480)
+        out_24k = voice_controller.resample_pcm16_mono(src_16k, 16000, 24000)
+        self.assertEqual(len(out_24k), 720 * 2)
+
+        # 20 ms at 48 kHz = 960 samples -> 480 samples at 24 kHz
+        src_48k = _make_tone_frame(8000, freq_hz=440.0, samples=960)
+        out_from_48k = voice_controller.resample_pcm16_mono(src_48k, 48000, 24000)
+        self.assertEqual(len(out_from_48k), 480 * 2)
+
+        # 24 kHz passthrough trims trailing odd byte safely
+        self.assertEqual(voice_controller.resample_pcm16_mono(b"\x01\x02\x03", 24000, 24000), b"\x01\x02")
+        self.assertEqual(voice_controller.resample_pcm16_mono(b"", 16000, 24000), b"")
+
+    def test_find_voice_out_cmd_prefers_pw_play_24k_and_player_writes_and_interrupts(self) -> None:
+        import voice_controller
+
+        with mock.patch(
+            "voice_controller.shutil.which", side_effect=lambda n: "/usr/bin/pw-play" if n == "pw-play" else None
+        ):
+            self.assertEqual(
+                voice_controller.find_voice_out_cmd(24000),
+                ["pw-play", "--raw", "--format=s16", "--rate=24000", "--channels=1", "-"],
+            )
+
+        written = bytearray()
+        terminated = []
+
+        class _FakeStdin:
+            def write(self, data: bytes) -> int:
+                written.extend(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = _FakeStdin()
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                terminated.append(True)
+
+        launched: list[list[str]] = []
+
+        def _fake_popen(cmd, **_kwargs):
+            launched.append(list(cmd))
+            return _FakeProc()
+
+        player = voice_controller.LiveVoiceOutPlayer(popen_fn=_fake_popen)
+        with mock.patch(
+            "voice_controller.shutil.which", side_effect=lambda n: "/usr/bin/pw-play" if n == "pw-play" else None
+        ):
+            player.play(b"\x10\x20\x30\x40", sample_rate=24000)
+            deadline = __import__("time").monotonic() + 1.0
+            while bytes(written) != b"\x10\x20\x30\x40" and __import__("time").monotonic() < deadline:
+                __import__("time").sleep(0.01)
+            self.assertEqual(bytes(written), b"\x10\x20\x30\x40")
+            self.assertEqual(
+                launched[0],
+                ["pw-play", "--raw", "--format=s16", "--rate=24000", "--channels=1", "-"],
+            )
+            player.close()
+            self.assertTrue(terminated)
+
+    def test_live_multimodal_streams_audio_chunks_and_plays_voice_out_without_stt(self) -> None:
+        import base64
+        from PySide6.QtWidgets import QApplication
+        import freefall_gui
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            secrets_path = Path(tmp) / "secrets.env"
+            config_store.write_config(
+                config_store.DEFAULT_PROVIDER,
+                config_store.DEFAULT_DECIDER,
+                1920,
+                path=cfg_path,
+                voice_engine="live_multimodal",
+                live_provider="gemini-live:gemini-live-1",
+            )
+            config_store.write_secrets({"GEMINI_API_KEY": "AIzaTestKey123456789012"}, path=secrets_path)
+            orig_cfg = config_store.default_config_path
+            orig_sec = config_store.default_secrets_path
+            try:
+                config_store.default_config_path = lambda: cfg_path
+                config_store.default_secrets_path = lambda: secrets_path
+                win = freefall_gui.FreefallWindow(warmup_tts=False)
+            finally:
+                config_store.default_config_path = orig_cfg
+                config_store.default_secrets_path = orig_sec
+
+            sent_stdin: list[dict] = []
+            played_voice: list[tuple[bytes, int]] = []
+            win._write_stdin_json = lambda payload: sent_stdin.append(dict(payload))
+            win._voice.play_voice_out = lambda pcm, sample_rate=24000: played_voice.append((pcm, sample_rate))
+
+            win._live_active = True
+            win._live_backend_ready = True
+            win._live_muted = False
+            win._live_tts_enabled = True
+
+            # live.ready triggers live.start with live_provider
+            win._dispatch_event({"event": "live.ready", "mode": "drive"})
+            self.assertEqual(
+                sent_stdin[0],
+                {"op": "live.start", "provider": "gemini-live:gemini-live-1", "speak": True},
+            )
+
+            # Raw 16 kHz AEC frame resamples to 24 kHz and emits audio.chunk
+            raw_16k = _make_tone_frame(6000, samples=480)
+            win._on_live_raw_frame(raw_16k, False)
+            app.processEvents()
+            audio_msgs = [m for m in sent_stdin if m.get("op") == "audio.chunk"]
+            self.assertEqual(len(audio_msgs), 1)
+            decoded = base64.b64decode(audio_msgs[0]["pcm_b64"])
+            self.assertEqual(len(decoded), 720 * 2)
+
+            # Local STT utterance callback is bypassed in live_multimodal mode
+            with mock.patch("voice_stt.transcribe_wav_bytes") as stt_mock:
+                win._on_live_utterance(b"RIFF...", 0.1, 300)
+                stt_mock.assert_not_called()
+
+            # Incoming voice.out plays PCM16 24 kHz audio
+            out_b64 = base64.b64encode(b"\x01\x02\x03\x04").decode("ascii")
+            win._dispatch_event({"event": "voice.out", "pcm_b64": out_b64, "sample_rate": 24000})
+            self.assertEqual(played_voice, [(b"\x01\x02\x03\x04", 24000)])
+
+            # live.transcript & live.state update UI cleanly
+            win._dispatch_event(
+                {"event": "live.state", "on": True, "provider": "gemini-live:gemini-live-1", "audio_rate": 24000}
+            )
+            win._dispatch_event({"event": "live.transcript", "role": "agent", "text": "Done!", "final": True})
+            self.assertEqual(win._live_last_transcript, "Freefall: Done!")
+
+            win._running = True
+            win._process = mock.MagicMock()
+            win.stop_live_mode(close_process=True)
+            self.assertTrue(any(m.get("op") == "live.stop" for m in sent_stdin))
+            win.close()
+
+
 if __name__ == "__main__":
-    unittest.main()
+    main()

@@ -118,9 +118,9 @@ def test_doctor_runs_cleanly_on_linux(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(
         os.path,
         "isfile",
-        lambda p: p == "/usr/libexec/xdg-desktop-portal-kde"
-        if "portal" in str(p) or "at-spi" in str(p)
-        else real_isfile(p),
+        lambda p: (
+            p == "/usr/libexec/xdg-desktop-portal-kde" if "portal" in str(p) or "at-spi" in str(p) else real_isfile(p)
+        ),
     )
     monkeypatch.setattr(cli, "_port_open", lambda *_a: False)
     monkeypatch.setattr(cli, "chatgpt_plan_check", lambda _cfg: ("not used", None))
@@ -210,13 +210,23 @@ def test_live_prompt_uses_linux_and_ctrl_a(monkeypatch):
         importlib.reload(live_agent)
 
 
-def test_linux_cli_guards_live_and_bench_live(monkeypatch, capsys):
+def test_linux_cli_guards_live_and_bench_live(monkeypatch, capsys, tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('provider = "openai:gpt-6-luna"\ndecider = "local"\npii_redaction = "off"\n', encoding="utf-8")
     monkeypatch.setattr(cli.sys, "platform", "linux")
-    assert cli.main(["run", "--live", "--no-tap", "--provider", "openai:gpt-6-luna", "--text", "hi"]) == 2
+    assert (
+        cli.main(["run", "--config", str(cfg), "--live", "--no-tap", "--provider", "openai:gpt-6-luna", "--text", "hi"])
+        == 2
+    )
     assert "freefall-linux" in capsys.readouterr().err
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
-    assert cli.main(["run", "--live", "--yes-live", "--provider", "openai:gpt-6-luna", "--text", "hi"]) == 2
+    assert (
+        cli.main(
+            ["run", "--config", str(cfg), "--live", "--yes-live", "--provider", "openai:gpt-6-luna", "--text", "hi"]
+        )
+        == 2
+    )
     assert "freefall-linux" in capsys.readouterr().err
 
     assert cli.main(["bench", "live"]) == 2
@@ -252,3 +262,37 @@ def test_doctor_pii_redaction_check(monkeypatch):
     line, fix = cli.pii_redaction_check(Config(pii_redaction="on", pii_redaction_model="rfdetr:v11"))
     assert "on" in line and "installed" in line and "ready" in line
     assert fix is None
+
+
+def test_perm_checks_linux_physical_takeover_ok_and_optional(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: object() if name == "libpipewire-0.3.so.0" else None)
+    monkeypatch.setattr(shutil, "which", _which_both)
+    monkeypatch.setattr(os.path, "isfile", lambda p: p == "/usr/libexec/xdg-desktop-portal-kde")
+
+    fake_dev = tmp_path / "input"
+    fake_dev.mkdir()
+    ev0 = fake_dev / "event0"
+    ev0.write_text("", encoding="utf-8")
+    real_path_cls = Path
+    monkeypatch.setattr(
+        cli,
+        "Path",
+        lambda p: fake_dev if str(p) == "/dev/input" else real_path_cls(p),
+    )
+
+    monkeypatch.setattr(os, "access", lambda _p, _m: False)
+    rows_opt = {name: (status, why) for name, status, why in cli._perm_checks_linux()}
+    assert rows_opt["Physical takeover"][0] == "optional"
+    assert "input" in rows_opt["Physical takeover"][1]
+    assert cli.terminal_permission_fixes(cli._perm_checks_linux(), "Konsole") == []
+
+    monkeypatch.setattr(os, "access", lambda p, _m: str(p).endswith("event0"))
+    rows_ok = {name: (status, why) for name, status, why in cli._perm_checks_linux()}
+    assert rows_ok["Physical takeover"][0] == "ok"
+    assert "/dev/input/event*" in rows_ok["Physical takeover"][1]
+    assert cli.terminal_permission_fixes(cli._perm_checks_linux(), "Konsole") == []

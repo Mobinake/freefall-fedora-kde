@@ -126,7 +126,7 @@ async def probe(url: str, key: str | None = None, timeout: float = 3.0, connect:
         try:
             await ws.close()
         except Exception:
-            pass
+            pass  # why: the handshake outcome is already reported — a failed close must not replace it
     ms = (time.perf_counter() - t0) * 1000
     return f"model {cfg.model or 'unnamed'}, {cfg.control_hz} Hz, handshake {ms:.0f} ms"
 
@@ -329,7 +329,7 @@ class DexterPointer:
                 await ws.send(wire.session("session_end", sid))
                 await self._expect(ws, {"session_ended"}, 2.0)
             except Exception:
-                pass
+                pass  # why: the session is over — an unanswered session_end does not change the result
         return result
 
     async def _play(self, ws, sid, cfg, instruction, frames, frame, img, lane, dispatch, should_stop, result):

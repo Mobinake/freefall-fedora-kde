@@ -213,6 +213,15 @@ ADOPT_NEVER = frozenset(
         # Windows (the executable, as WindowsFrontApp.bundle_id names it)
         "credentialuibroker.exe",
         "consent.exe",
+        # KDE Plasma / Linux privileged prompts, keyrings, pinentry, and portals
+        "polkit-kde-authentication-agent-1",
+        "org.kde.polkit-kde-authentication-agent-1",
+        "kwalletd6",
+        "kwalletmanager5",
+        "pinentry-qt",
+        "pinentry-gtk-2",
+        "pinentry-gnome3",
+        "xdg-desktop-portal-kde",
     }
 )
 RETARGET_POLL_S = 0.05
@@ -350,6 +359,7 @@ def _norm_open_target(text: str) -> str:
         parts = urlsplit(cleaned)
         return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, parts.fragment))
     return " ".join(cleaned.lower().split())
+
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -998,19 +1008,31 @@ def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
 
 
 class FrameSource(Protocol):
-    def latest(self, n: int = 1) -> list[Frame]: ...
-    def newest(self) -> Frame | None: ...
-    async def wait_first(self, timeout: float = 5) -> Frame | None: ...
-    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None: ...
-    async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None: ...
+    def latest(self, n: int = 1) -> list[Frame]:
+        pass
+
+    def newest(self) -> Frame | None:
+        pass
+
+    async def wait_first(self, timeout: float = 5) -> Frame | None:
+        pass
+
+    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
+        pass
+
+    async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None:
+        pass
 
 
 class CommandSink(Protocol):
     held: HeldState
     killswitch: KillSwitch
 
-    async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult: ...
-    def release_all(self) -> list[OSEvent]: ...
+    async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
+        pass
+
+    def release_all(self) -> list[OSEvent]:
+        pass
 
 
 SAY_STREAM_GAP_S = 0.03  # at most one say.partial per this many seconds after the first
@@ -1023,8 +1045,11 @@ class SayStream(Protocol):
     line never ran (stopped, rejected, the reply cut); it does nothing once
     the complete line was sent."""
 
-    async def partial(self, text: str) -> None: ...
-    def withdraw(self) -> None: ...
+    async def partial(self, text: str) -> None:
+        pass
+
+    def withdraw(self) -> None:
+        pass
 
 
 def say_so_far(buffer: str, parser: LineParser) -> str | None:
@@ -1373,6 +1398,12 @@ class Brain:
         self._steered_avoid_action: str | None = None
         self._steered_avoid_element: tuple[str | None, str, str, float | None, float | None] | None = None
         self._steer_skipped_turn: bool = False
+        self._closes_done: int = 0
+        self._last_mutation_closed: bool = False
+        self._closed_turn: bool = False
+        self._skip_mutating_turn: bool = False
+        self._turn_mutating_count: int = 0
+        self._steer_eval_idx: int = 0
         self._turn_start_seq: int | None = None
         self._turn_base_frame: Frame | None = None
         self._effective_max_turns: int = self.cfg.max_turns
@@ -1487,6 +1518,66 @@ class Brain:
             return clean
         cut = clean[: STEER_TITLE_MAX - 1].rsplit(" ", 1)[0]
         return (cut if len(cut) >= STEER_TITLE_MAX // 2 else clean[: STEER_TITLE_MAX - 1]) + "…"
+
+    def _replace_task(self, cleaned: str) -> None:
+        """Replace the active task goal in-place while preserving task_id and frame stream."""
+        self.task = cleaned
+        active_id = self.note_task_id
+        if active_id is None:
+            active = self.tasks.active()
+            active_id = active.id if active is not None else None
+        if active_id is not None:
+            self.tasks.rename(active_id, cleaned)
+        self._steer_updates.clear()
+        self._steer_eval_idx = 0
+        self.feedback.clear()
+        self.confirmed.clear()
+        self._confirmed_named.clear()
+        self.transcript = [cleaned]
+        self._closes_done = 0
+        self._last_mutation_closed = False
+        self._closed_turn = False
+        self._skip_mutating_turn = False
+        self._turn_mutating_count = 0
+        self._steer_skipped_turn = False
+        self._open_counts.clear()
+        self._reset_open_guard()
+        self._last_open_url = None
+        self._open_again_streak = 0
+        self._opened = None
+        self._prev_actions.clear()
+        self._prev_typed_texts.clear()
+        self._prev_turn_lines = None
+        self._repeat_streak = 0
+        self._moved_repeat_streak = 0
+        self._still_streak = 0
+        self._refused_streak = 0
+        self._repeat_reworded = False
+        self._retyped = False
+        self._prev_done = False
+        self._same_line = None
+        self._same_count = 0
+        self._same_changes = None
+        self._same_skipped.clear()
+        self._repeat_tail = None
+        self._replan_streak = 0
+        self._replan_window_sig = None
+        self._steered_avoid_action = None
+        self._steered_avoid_element = None
+        self._done_summary = None
+        self._turn_mutated = False
+        self._commits_allowed.clear()
+        self._sent.clear()
+        self._typed = ""
+        self._typed_since_click = ""
+        table_proof.new_run(self)
+        self._log("task_replaced", task=cleaned, turn=self._turn_no)
+
+    def _judged_task(self) -> str:
+        """Task text plus live steer updates for completion verifiers only."""
+        if not self._steer_updates:
+            return self.task
+        return f"{self.task}\nLive user updates: " + "; ".join(self._steer_updates)
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -2442,15 +2533,15 @@ class Brain:
         try:
             async with asyncio.timeout(LET_GO_TIMEOUT_S):
                 await self._let_go_before_exit(why)
-        except BaseException:
+        except (Exception, asyncio.CancelledError):
             pass  # best effort; held input is released after this either way
         if self._moving_back:
             self._moving_back = False
             try:
                 async with asyncio.timeout(1):
                     await self._release_after_stalled_move()
-            except BaseException:
-                pass
+            except (Exception, asyncio.CancelledError):
+                pass  # why: a stalled release must not hide the error that ended the run
 
     async def _release_after_stalled_move(self) -> None:
         """Send `release mouse` without waiting for it to run. Commands run
@@ -3230,6 +3321,87 @@ class Brain:
             if first:
                 await self._release_held_keys(timing, frame)
             return
+        if not self._releasing and cmd.verb in MUTATING and self._turn_mutating_count >= 6:
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "turn action cap reached"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra.update(verdict="deny", action_capped=True)
+            self._skip_mutating_turn = True
+            self._done_summary = None
+            self.confirmed.append(f"{cmd.as_written} (skipped: turn action limit)")
+            self.feedback.append(
+                f"{cmd.as_written} was skipped because this turn reached the 6-action limit. "
+                "Observe the updated screen before acting further."
+            )
+            self.print(f"  SKIPPED {cmd.raw}: turn action cap reached")
+            self._log("action_capped", line=cmd.raw, turn=self._turn_no, count=self._turn_mutating_count)
+            self._finish_timing(timing)
+            return
+        if not self._releasing and self._closed_turn and cmd.verb in MUTATING:
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "after close in same turn"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra.update(verdict="deny", after_close_skipped=True)
+            self._skip_mutating_turn = True
+            self._done_summary = None
+            self.confirmed.append(f"{cmd.as_written} (skipped: after close in same turn)")
+            self.feedback.append(
+                f"{cmd.as_written} was skipped because a close command already ran in this turn. "
+                "Observe the updated screen before acting further."
+            )
+            self.print(f"  SKIPPED {cmd.raw}: after close in same turn")
+            self._log("after_close_skipped", line=cmd.raw, turn=self._turn_no)
+            self._finish_timing(timing)
+            return
+        if not self._releasing and self._skip_mutating_turn and cmd.verb in MUTATING:
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "close budget exceeded"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra.update(verdict="deny", close_skipped=True)
+            self._done_summary = None
+            self.confirmed.append(f"{cmd.as_written} (skipped: close_skipped)")
+            self.print(f"  SKIPPED {cmd.raw}: mutating turn skipped")
+            self._log("close_skipped", line=cmd.raw, closes_done=self._closes_done, turn=self._turn_no)
+            self._finish_timing(timing)
+            return
+        is_close = not self._releasing and self.gate.closes(cmd) is not None
+        if is_close and self._closes_done >= 1:
+            allowed = False
+            if self.decider is not None:
+                answers = await self._decide(
+                    [dq.close_more()],
+                    text=(
+                        f"Task: {self._judged_task()}\n"
+                        f"Already closed in this request: {self._closes_done}\n"
+                        f"Candidate close command: {cmd.as_written}"
+                    ),
+                    images=[frame],
+                )
+                allowed = bool(answers and answers[0].probability is not None and answers[0].probability > 0.5)
+            if not allowed:
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", "close budget exceeded"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra.update(verdict="deny", close_skipped=True)
+                self._skip_mutating_turn = True
+                self._done_summary = None
+                self.confirmed.append(f"{cmd.as_written} (skipped: close_skipped)")
+                self.feedback.append(
+                    f"{cmd.as_written} was skipped: only one close action is permitted per request "
+                    "unless the user explicitly asked to close another window, tab, or app."
+                )
+                self.print(f"  SKIPPED {cmd.raw}: close budget exceeded")
+                self._log("close_skipped", line=cmd.raw, closes_done=self._closes_done, turn=self._turn_no)
+                self._finish_timing(timing)
+                return
         self._repeat_tail = None
         self._showed = True
         if cmd.verb == "inspect":
@@ -3378,7 +3550,9 @@ class Brain:
             res = await self._wait_line(cmd, frame, verdict)
         else:
             await self._hold_for_start(cmd)
-            if self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            if self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)  # stopped while Start opened
                 return
             start_key = self._starts_windows_search(cmd)
@@ -3417,13 +3591,17 @@ class Brain:
                 timing.extra["risk"] = round(verdict.risk, 3)
             if verdict.action == "deny":
                 res = ExecResult(cmd, error=f"denied: {verdict.reason}")
-            elif self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            elif self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)  # stopped during the re-check: no re-send
                 return
             elif refocus_error := await self._refocus(cmd):  # the re-check may have asked
                 self._restore_gate(held, typed_state)
                 res = ExecResult(cmd, error=refocus_error)
-            elif self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            elif self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)
                 return
             elif refocus_error := await self._still_in_front(cmd):
@@ -3449,13 +3627,17 @@ class Brain:
             timing.extra["verdict"] = verdict.action
             if verdict.action == "deny":
                 res = ExecResult(cmd, error=f"denied: {verdict.reason}")
-            elif self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            elif self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)
                 return
             elif refocus_error := await self._refocus(cmd):  # the question took time
                 self._restore_gate(held, typed_state)
                 res = ExecResult(cmd, error=refocus_error)
-            elif self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            elif self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)
                 return
             elif refocus_error := await self._still_in_front(cmd):
@@ -3467,6 +3649,15 @@ class Brain:
                     self._skip_stopped(cmd, timing, held, typed_state)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
+        if not self._releasing and cmd.verb in MUTATING:
+            self._turn_mutating_count += 1
+            if res.error is None and not kept_open:
+                if is_close:
+                    self._closes_done += 1
+                    self._closed_turn = True
+                    self._last_mutation_closed = True
+                else:
+                    self._last_mutation_closed = False
         if moves_focus(cmd):
             self._note_focus_moved()
             if res.error is None and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0):
@@ -3782,7 +3973,7 @@ class Brain:
                 async with asyncio.timeout(KILL_POLL_S):
                     await self.interrupted.wait()
             except TimeoutError:
-                pass
+                pass  # why: the poll window ended — the loop checks the kill switch again
         if self._reading is not None:
             self._reading.reschedule(0)
 
@@ -4188,7 +4379,7 @@ class Brain:
                 try:
                     await aclose()
                 except Exception:
-                    pass
+                    pass  # why: the turn is already ending — a failed stream close must not hide its result
         pt = getattr(self.provider, "timing", None)
         ttft = None
         if pt is not None and pt.first_token_at is not None:
@@ -5326,9 +5517,7 @@ class Brain:
         steer_task = asyncio.create_task(self._steer_event.wait())
         intr_task = asyncio.create_task(self.interrupted.wait())
         try:
-            done, pending = await asyncio.wait(
-                {wait_task, steer_task, intr_task}, return_when=asyncio.FIRST_COMPLETED
-            )
+            done, pending = await asyncio.wait({wait_task, steer_task, intr_task}, return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()
             if pending:
@@ -5560,7 +5749,7 @@ class Brain:
                 decider_ok=not rec.decider_failed,
             ),
         )
-        text = f"Task: {task}\nExpected effect: everything the task asks for is complete."
+        text = f"Task: {self._judged_task()}\nExpected effect: everything the task asks for is complete."
         text += await self._app_state(frame)
         proved, answers = await table_proof.race(
             lambda: self._decide([dq.step_done()] + settle.wait_questions(), text=text, images=[frame]),
@@ -5604,7 +5793,7 @@ class Brain:
             return None
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            text=f"Task: {self._judged_task()}\nExpected effect: {summary}" + await self._app_state(frame),
             images=[frame],
         )
         wait = self._decide_blip
@@ -5708,6 +5897,9 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._closes_done = 0
+        self._last_mutation_closed = False
+        self._steer_eval_idx = 0
         self._commits_allowed = set()
         table_proof.new_run(self)
         start = self.clock.now()
@@ -5759,12 +5951,29 @@ class Brain:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
                 break
+            while self._steer_eval_idx < len(self._steer_updates):
+                latest_steer = self._steer_updates[-1]
+                self._steer_eval_idx = len(self._steer_updates)
+                if self.decider is not None:
+                    answers = await self._decide(
+                        [dq.steer_replaces()],
+                        text=f"Current task: {self.task}\nNew user message: {latest_steer}",
+                        images=(),
+                    )
+                    if answers and answers[0].probability is not None and answers[0].probability > 0.5:
+                        self._replace_task(latest_steer)
+                        self._steer_event.clear()
+            if self.killswitch.stopped:
+                result.status = "stopped"
+                result.summary = self.killswitch.reason or "stopped"
+                break
             turn += 1
             steer_epoch0 = self._steer_epoch
             early = None
             if (
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
+                and not self._skip_mutating_turn
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and not self._retyped  # typing the same text again is not progress (public #1313)
                 and not self._steer_event.is_set()
@@ -5779,6 +5988,9 @@ class Brain:
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = self._steer_skipped_turn = False
+            self._closed_turn = False
+            self._skip_mutating_turn = False
+            self._turn_mutating_count = 0
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
@@ -5826,9 +6038,7 @@ class Brain:
             if early is not None:
                 steer_task = asyncio.create_task(self._steer_event.wait())
                 try:
-                    done_tasks, pending = await asyncio.wait(
-                        {early, steer_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
+                    done_tasks, pending = await asyncio.wait({early, steer_task}, return_when=asyncio.FIRST_COMPLETED)
                     for pend in pending:
                         pend.cancel()
                     if pending:
@@ -6036,6 +6246,10 @@ class Brain:
                     self._done_summary = None
                     continue
                 if no_change:
+                    if self._last_mutation_closed:
+                        result.status, result.summary = "unverified", summary
+                        result.error = "model said done after a close action, but no visible change was observed"
+                        break
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
@@ -6077,6 +6291,13 @@ class Brain:
                     )
                     break
                 if p is not None and p < self.cfg.done_threshold:
+                    if self._last_mutation_closed:
+                        result.status = "unverified"
+                        result.summary = summary
+                        result.error = (
+                            f"model said done after a close action, but step_done p={p:.2f} < {self.cfg.done_threshold}"
+                        )
+                        break
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):

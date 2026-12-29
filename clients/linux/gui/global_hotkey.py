@@ -115,7 +115,7 @@ class GlobalHotkeyManager(QObject):
             try:
                 self._on_log(message)
             except Exception:
-                pass
+                pass  # why: a failing log callback must not break the hotkey path — the event is already handled
 
     def start(self) -> bool:
         """Start background portal registration. Returns True if worker thread started."""
@@ -167,7 +167,7 @@ class GlobalHotkeyManager(QObject):
         try:
             bus.signal_unsubscribe(sub_id)
         except Exception:
-            pass
+            pass  # why: the bus may already be gone — unsubscribing is best effort during cleanup
         with self._lock:
             if sub_id in self._subscriptions:
                 self._subscriptions.remove(sub_id)
@@ -253,9 +253,7 @@ class GlobalHotkeyManager(QObject):
                 self._active = True
                 self._log(f"GlobalShortcuts active ({SHORTCUT_ID}, trigger={self.trigger})")
 
-            bind_sub_holder.append(
-                self._subscribe(bus, REQUEST_IFACE, "Response", bind_req, _on_bind_response)
-            )
+            bind_sub_holder.append(self._subscribe(bus, REQUEST_IFACE, "Response", bind_req, _on_bind_response))
             shortcuts = [
                 (
                     SHORTCUT_ID,
@@ -318,9 +316,7 @@ class GlobalHotkeyManager(QObject):
                 self._session_handle = session_handle
             _bind_shortcuts(session_handle)
 
-        create_sub_holder.append(
-            self._subscribe(bus, REQUEST_IFACE, "Response", create_req, _on_create_response)
-        )
+        create_sub_holder.append(self._subscribe(bus, REQUEST_IFACE, "Response", create_req, _on_create_response))
         create_args = GLib.Variant(
             "(a{sv})",
             (
@@ -372,7 +368,7 @@ class GlobalHotkeyManager(QObject):
             try:
                 bus.signal_unsubscribe(sub_id)
             except Exception:
-                pass
+                pass  # why: the bus may already be closed — cleanup unsubscribes every id it can
         if session_handle:
             try:
                 from gi.repository import Gio  # noqa: PLC0415
@@ -390,7 +386,7 @@ class GlobalHotkeyManager(QObject):
                     None,
                 )
             except Exception:
-                pass
+                pass  # why: closing the portal session is best effort — the portal may already be gone
 
     def stop(self) -> None:
         """Unsubscribe portal signals, close session handle, and stop GLib loop."""
@@ -403,7 +399,7 @@ class GlobalHotkeyManager(QObject):
             try:
                 loop.quit()
             except Exception:
-                pass
+                pass  # why: the loop may have ended already — stopping must not raise
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.5)
         self._cleanup_bus_state()

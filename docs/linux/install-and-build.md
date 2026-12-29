@@ -82,7 +82,41 @@ If you built locally, install the desktop entry with the default path:
 ./clients/linux/packaging/install-desktop.sh
 ```
 
-## 5. Quick Diagnostics & Troubleshooting
+## 5. Build Native Fedora 45 RPM / COPR Packages
+
+For Fedora 45 KDE Plasma, `clients/linux/packaging/rpm/freefall-fedora-kde.spec` builds a native RPM using system `qt6-qtwayland`, `layer-shell-qt`, `python3-pyside6`, `pipewire-libs`, `xdg-desktop-portal-kde`, `at-spi2-core`, and `wl-clipboard`. The portable AppImage (`build-appimage.sh`) remains supported as a secondary artifact.
+
+Run the containerized build script (requires Docker; builds inside `fedora:45` and writes `.rpm` + `.src.rpm` to `.scratch/rpm/` without modifying host files):
+
+```bash
+./clients/linux/packaging/rpm/build-rpm.sh
+```
+
+What the RPM installs:
+
+- `/usr/bin/freefall-linux` (built `--locked --release --features pipewire`, enabling PipeWire capture and `libei` / `ConnectToEIS`)
+- `/usr/bin/freefall-gui` (launches `/usr/bin/python3` with the installed GUI and `freefall` Python package)
+- `/usr/share/applications/ai.freefall.app.desktop` (`Exec=/usr/bin/freefall-gui`) and hicolor icons (`32..512` PNG + `scalable/apps/freefall.svg`)
+- `/usr/share/freefall/pipewire/freefall-aec.conf` (PipeWire WebRTC acoustic echo cancellation template)
+- `freefall` Python brain package and `clients/linux/gui/*.py` modules
+
+Install on Fedora 45:
+
+```bash
+sudo dnf install ./.scratch/rpm/freefall-fedora-kde-*.x86_64.rpm
+```
+
+Optional PipeWire WebRTC AEC setup after installing the RPM:
+
+```bash
+mkdir -p ~/.config/pipewire/pipewire.conf.d
+cp /usr/share/freefall/pipewire/freefall-aec.conf ~/.config/pipewire/pipewire.conf.d/
+systemctl --user restart pipewire
+```
+
+For Fedora COPR / `mock` offline builds, `build-rpm.sh` creates a self-contained `.src.rpm` with vendored Rust crates (`Source1`). Pass `--no-vendor` to `build-rpm.sh` (or `--without vendor` to `rpmbuild`) to skip crate vendoring.
+
+## 6. Quick Diagnostics & Troubleshooting
 
 ```bash
 # Check Wayland/X11, PipeWire, portal, AT-SPI, API keys, and PII model status

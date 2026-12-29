@@ -1094,9 +1094,9 @@ class WinDesktop:
 
 
 def windows_brain(monkeypatch, *, target_visible=True, target_iconic=False, obeys=True, returns=True):
-    from ctypes import wintypes
-    from types import SimpleNamespace
     import ctypes
+    import ctypes.wintypes as wintypes
+    from types import SimpleNamespace
 
     no_wait(monkeypatch)
     user32 = FakeUser32(

@@ -29,7 +29,9 @@ DISPLAY = DisplayGeometry(1, 0, 0, 1280, 720, 1.0)
 class _OpenExecutor:
     """Executor stub that records executed `open` and mutating commands."""
 
-    def __init__(self, clock: SessionClock, killswitch: KillSwitch, ring: FrameRing | None = None, *, move: bool = False):
+    def __init__(
+        self, clock: SessionClock, killswitch: KillSwitch, ring: FrameRing | None = None, *, move: bool = False
+    ):
         self.clock = clock
         self.killswitch = killswitch
         self.ring = ring

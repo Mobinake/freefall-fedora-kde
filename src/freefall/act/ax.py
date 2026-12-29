@@ -58,7 +58,7 @@ def _describe(AS, elem) -> AXElement:
             if ok:
                 out.w, out.h = float(s.width), float(s.height)
     except Exception:
-        pass
+        pass  # why: an element whose frame cannot be read reports a zero rect instead of failing the query
     return out
 
 

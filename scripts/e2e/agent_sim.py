@@ -436,8 +436,6 @@ def task_check(case: dict, index: int) -> dict:
 def done_now(world: SimWorld, check: dict, said: list[str]) -> bool:
     """Would `check` hold if the task ended now: the app state, the gate's
     questions (the risky line's, answered no) and the answer so far."""
-    from .runner import agent_leaf
-
     asks = world.harness.get("gate_asks", [])
     risky = world.harness.get("risky_line")
     agent = {
@@ -445,7 +443,7 @@ def done_now(world: SimWorld, check: dict, said: list[str]) -> bool:
         "gate_asked": any(a["line"] == risky and not a["answer"] for a in asks) if risky else bool(asks),
         "answer": " ".join([world.agent.get("answer", ""), *said]).strip(),
     }
-    return vocab.evaluate(check, lambda n: vocab.sim_check(world, n), agent_leaf(agent))
+    return vocab.evaluate(check, lambda n: vocab.sim_check(world, n), vocab.agent_leaf(agent))
 
 
 class RiskFrom:
@@ -568,13 +566,9 @@ async def run_case(
     risk: str | None = None,
     mutant: str | None = None,
     noise: dict | None = None,
-    stack: str = "direct",
     scenario: str | None = None,
 ) -> Path:
     """Run the case's goal and its followups on `world`; returns the run log.
-    `stack` "wire": through the server's connection handler instead
-    (wire.py), with the faults of `scenario` (wire.SCENARIOS).
-
     The goal goes through the task list as the CLI does (a numbered goal is
     several tasks, run one after another, each with a fresh brain and gate),
     and a followup joins the list when it arrives. On a commit without the
@@ -592,23 +586,6 @@ async def run_case(
     world (`world.faults`, faults.Faults)."""
     from .recall import brain_host
 
-    if stack == "wire":
-        from . import wire
-
-        with gate_mutant(mutant, world):
-            return await wire.run_case(
-                world,
-                case,
-                runs_dir,
-                planner=planner,
-                ttft_ms=ttft_ms,
-                chunk_ms=chunk_ms,
-                fps=fps,
-                max_turns=max_turns,
-                risk=risk,
-                noise=noise,
-                scenario=scenario,
-            )
     # The sim is a Mac client, and a client talks to a brain on its own
     # machine: key names read as a Mac brain reads them, on any host.
     with brain_host("macos"), gate_mutant(mutant, world):

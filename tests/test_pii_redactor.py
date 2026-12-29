@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import numpy as np
 import pytest
 from PIL import Image
 
 from freefall.capture import pii_redactor
+
+np = pytest.importorskip("numpy")
 
 
 @dataclass
@@ -72,9 +73,11 @@ def test_catalog_constants_and_provider_selection() -> None:
     assert not pii_redactor.is_catalog_spec("/some/custom/model.onnx")
 
     assert pii_redactor.select_providers(["CPUExecutionProvider"]) == ["CPUExecutionProvider"]
-    assert pii_redactor.select_providers(
-        ["CPUExecutionProvider", "DmlExecutionProvider", "CUDAExecutionProvider"]
-    ) == ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+    assert pii_redactor.select_providers(["CPUExecutionProvider", "DmlExecutionProvider", "CUDAExecutionProvider"]) == [
+        "CUDAExecutionProvider",
+        "DmlExecutionProvider",
+        "CPUExecutionProvider",
+    ]
     assert pii_redactor.select_providers(["CoreMLExecutionProvider", "ROCMExecutionProvider"]) == [
         "ROCMExecutionProvider",
         "CoreMLExecutionProvider",
@@ -255,7 +258,9 @@ def test_preprocess_converts_rgb_normalizes_imagenet_and_respects_dtype() -> Non
 
     img = Image.new("RGBA", (80, 40), (255, 128, 0, 200))
 
-    sess_f32 = _FakeSession(boxes, logits, input_name="pixel_values", input_shape=(1, 3, 512, 512), input_type="tensor(float)")
+    sess_f32 = _FakeSession(
+        boxes, logits, input_name="pixel_values", input_shape=(1, 3, 512, 512), input_type="tensor(float)"
+    )
     model_f32 = pii_redactor.OnnxPiiModel(session=sess_f32)
     assert model_f32.detect(img) == []
     assert sess_f32.last_feeds is not None
@@ -519,5 +524,3 @@ def test_detect_rejects_invalid_threshold_and_malformed_outputs() -> None:
     bad_model = pii_redactor.OnnxPiiModel(session=_BadOutputSession())
     with pytest.raises(pii_redactor.PiiRedactionError, match="Malformed"):
         bad_model.detect(img)
-
-

@@ -460,8 +460,25 @@ pub struct ConfirmRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InkDraw {
+    pub shape: String,
+    pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Say {
     pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SayPartial {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -495,18 +512,51 @@ pub struct TaskSteered {
     pub title: Option<String>,
 }
 
-/// A decoded brain event. Events this skeleton does not act on stay `Other`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: String,
+    pub text: String,
+    #[serde(rename = "final", default, skip_serializing_if = "Option::is_none")]
+    pub is_final: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveActivity {
+    pub who: String,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
     SessionCreated(SessionCreated),
     Label(LabelUpdated),
     Commands(Commands),
     ConfirmRequest(ConfirmRequest),
+    InkDraw(InkDraw),
     Say(Say),
+    SayPartial(SayPartial),
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
     TaskSteered(TaskSteered),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -531,11 +581,16 @@ impl BrainEvent {
                 BrainEvent::Commands(batch)
             }
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
+            ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
+            ev::SAY_PARTIAL => BrainEvent::SayPartial(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::TASK_STEERED => BrainEvent::TaskSteered(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -606,6 +661,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_ink_draw_and_say_partial() {
+        let ink = r##"{"type":"ink.draw","id":"e","session":"s","ts":1,
+            "data":{"shape":"rect","params":{"x":10,"y":20,"w":30,"h":40},"color":"#4285ff","ttl_ms":1200}}"##;
+        assert_eq!(
+            BrainEvent::parse(ink).unwrap(),
+            BrainEvent::InkDraw(InkDraw {
+                shape: "rect".into(),
+                params: serde_json::json!({"x": 10, "y": 20, "w": 30, "h": 40}),
+                color: Some("#4285ff".into()),
+                ttl_ms: Some(1200),
+            })
+        );
+        let partial = r#"{"type":"say.partial","id":"e","session":"s","ts":1,
+            "data":{"text":"It says"}}"#;
+        assert_eq!(
+            BrainEvent::parse(partial).unwrap(),
+            BrainEvent::SayPartial(SayPartial {
+                text: "It says".into(),
+                withdrawn: None,
+            })
+        );
+        let withdrawn = r#"{"type":"say.partial","id":"e","session":"s","ts":1,
+            "data":{"text":"","withdrawn":true}}"#;
+        assert_eq!(
+            BrainEvent::parse(withdrawn).unwrap(),
+            BrainEvent::SayPartial(SayPartial {
+                text: String::new(),
+                withdrawn: Some(true),
+            })
+        );
+    }
+
+    #[test]
     fn open_items_carry_activate_and_others_leave_it_out() {
         let text = r#"{"type":"computer.commands","id":"e","session":"s","ts":1,
             "data":{"cmds":[{"cmd_id":"c1","line":"open \"Calendar\"","mode":"background","activate":true},
@@ -618,5 +706,41 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_live_state_transcript_and_activity() {
+        let state = r#"{"type":"live.state","id":"e","session":"s","ts":1,
+            "data":{"on":true,"provider":"gemini-live:gemini-live-1","fps":1,"audio_rate":24000}}"#;
+        assert_eq!(
+            BrainEvent::parse(state).unwrap(),
+            BrainEvent::LiveState(LiveState {
+                on: true,
+                provider: Some("gemini-live:gemini-live-1".into()),
+                fps: Some(1.0),
+                audio_rate: Some(24000),
+                error: None,
+            })
+        );
+        let transcript = r#"{"type":"live.transcript","id":"e","session":"s","ts":1,
+            "data":{"role":"agent","text":"Opening settings","final":false}}"#;
+        assert_eq!(
+            BrainEvent::parse(transcript).unwrap(),
+            BrainEvent::LiveTranscript(LiveTranscript {
+                role: "agent".into(),
+                text: "Opening settings".into(),
+                is_final: Some(false),
+            })
+        );
+        let activity = r#"{"type":"live.activity","id":"e","session":"s","ts":1,
+            "data":{"who":"agent","active":false,"interrupted":true}}"#;
+        assert_eq!(
+            BrainEvent::parse(activity).unwrap(),
+            BrainEvent::LiveActivity(LiveActivity {
+                who: "agent".into(),
+                active: false,
+                interrupted: Some(true),
+            })
+        );
     }
 }

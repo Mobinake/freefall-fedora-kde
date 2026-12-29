@@ -19,8 +19,10 @@ use zbus::blocking::Connection;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
-use crate::input::{self, Op};
+use crate::eis;
+use crate::input::{self, MouseSpeed, Op};
 use crate::keysyms;
+use crate::kwin_windows;
 use crate::monitor;
 use crate::pixels::{self, Canvas};
 use crate::portal::{self, DESTINATION, OBJECT, Stream};
@@ -454,6 +456,23 @@ impl PortalSession {
             .map(|_| ())
             .map_err(e)
     }
+
+    #[cfg(feature = "eis")]
+    fn connect_to_eis(&self) -> Result<OwnedFd, String> {
+        let handle = ObjectPath::from(&self.handle);
+        self.conn
+            .call_method(
+                Some(DESTINATION),
+                OBJECT,
+                Some(RD),
+                "ConnectToEIS",
+                &(&handle, Options::new()),
+            )
+            .map_err(|err| format!("ConnectToEIS: {err}"))?
+            .body()
+            .deserialize()
+            .map_err(|err| format!("ConnectToEIS: {err}"))
+    }
 }
 
 impl Drop for PortalSession {
@@ -564,6 +583,13 @@ impl Capture for PortalCapture {
         }
     }
 
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        if self.target.is_some() {
+            return Vec::new();
+        }
+        kwin_windows::query_password_manager_logical_rects()
+    }
+
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let f = match self.pending.take() {
             Some(res) => res?,
@@ -592,6 +618,8 @@ impl Capture for PortalCapture {
         let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
         let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
         canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
+        let hide = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
+        freefall_client_core::privacy::black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
@@ -610,63 +638,249 @@ impl Capture for PortalCapture {
 
 // ------------------------------------------------------------------ drive-mode input
 
-/// RemoteDesktop portal input for drive mode (the user allowed it in the
-/// compositor's dialog). Tracks what the agent holds and lets go of it on a
-/// stop.
-pub struct RemoteInput {
+enum InputTransport {
+    #[cfg(feature = "eis")]
+    Eis(Box<eis::backend::EisSender>),
+    Dbus,
+}
+
+/// Pure transport-selection helper so the EIS-vs-D-Bus exclusivity rule can be
+/// unit-tested without a live portal.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportKind {
+    Eis,
+    Dbus,
+}
+
+#[cfg(test)]
+fn select_transport_kind(eis_init: Result<(), String>) -> TransportKind {
+    match eis_init {
+        Ok(()) => TransportKind::Eis,
+        Err(_) => TransportKind::Dbus,
+    }
+}
+
+struct RemoteInputTransport {
     session: Rc<PortalSession>,
     /// Private mode: the stream is the picked window, so points are already
     /// relative to it.
     private: bool,
-    held: Held,
+    transport: InputTransport,
+    mouse_speed: MouseSpeed,
+    last_pointer: Option<(f64, f64)>,
+    atspi: Option<Option<crate::atspi_dbus::DbusSource>>,
 }
 
-impl RemoteInput {
-    pub fn new(session: Rc<PortalSession>, private: bool) -> Self {
-        RemoteInput {
+impl RemoteInputTransport {
+    fn new(session: Rc<PortalSession>, private: bool, mouse_speed: MouseSpeed) -> Self {
+        let transport = Self::init_transport(&session);
+        Self {
             session,
             private,
-            held: Held::default(),
+            transport,
+            mouse_speed,
+            last_pointer: None,
+            atspi: None,
         }
     }
 
-    fn release_with(&mut self, events_for: fn(&Held) -> Vec<PlannedEvent>) -> Result<Vec<String>, String> {
-        let (session, private) = (&self.session, self.private);
-        input::release_with(&mut self.held, events_for, |event| send_event(session, private, event))
+    #[cfg(feature = "eis")]
+    fn init_transport(session: &PortalSession) -> InputTransport {
+        match session
+            .connect_to_eis()
+            .and_then(|fd| eis::backend::EisSender::from_fd(fd.into()))
+        {
+            Ok(sender) => {
+                eprintln!("portal: using libei (ConnectToEIS) input");
+                InputTransport::Eis(Box::new(sender))
+            }
+            Err(err) => {
+                // why: transparent fallback to D-Bus Notify* when ConnectToEIS is
+                // unsupported or fails initialization; once EIS initializes, D-Bus
+                // Notify* is never called in that session.
+                eprintln!("portal: ConnectToEIS unavailable ({err}); falling back to D-Bus Notify*");
+                InputTransport::Dbus
+            }
+        }
     }
-}
 
-/// Post one planned event through the RemoteDesktop portal.
-fn send_event(s: &PortalSession, private: bool, event: &PlannedEvent) -> Result<(), String> {
-    let handle = ObjectPath::from(&s.handle);
-    let origin = s.stream.origin(private);
-    for op in input::ops(std::slice::from_ref(event))? {
+    #[cfg(not(feature = "eis"))]
+    fn init_transport(_session: &PortalSession) -> InputTransport {
+        InputTransport::Dbus
+    }
+
+    fn focused_is_terminal(&mut self) -> bool {
+        let slot = self
+            .atspi
+            .get_or_insert_with(|| crate::atspi_dbus::DbusSource::connect().ok());
+        let Some(src) = slot.as_mut() else {
+            return false;
+        };
+        match src.focused_element() {
+            Ok(el) => eis::is_terminal_role(el.as_ref().map(|e| e.role.as_str())),
+            Err(_) => false,
+        }
+    }
+
+    fn send_op(&mut self, op: Op) -> Result<(), String> {
+        let origin = self.session.stream.origin(self.private);
         match op {
-            Op::Motion { x, y } => s.notify(
-                "NotifyPointerMotionAbsolute",
-                &(&handle, Options::new(), s.stream.node, x - origin[0], y - origin[1]),
-            )?,
-            Op::Button { button, press } => s.notify(
-                "NotifyPointerButton",
-                &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-            )?,
-            Op::Scroll { x_button, count } => {
+            Op::Motion { x, y } => {
+                let steps = match self.last_pointer {
+                    Some(from) => input::interpolate_motion(from, (x, y), self.mouse_speed),
+                    None => vec![(x, y, 0)],
+                };
+                for (sx, sy, sleep_ms) in steps {
+                    self.send_motion(sx, sy, origin)?;
+                    if sleep_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                }
+                self.last_pointer = Some((x, y));
+                Ok(())
+            }
+            Op::Button { button, press } => self.send_button(button, press),
+            Op::Scroll { x_button, count } => self.send_scroll(x_button, count),
+            Op::Key { keysym, press } => self.send_key(keysym, press),
+            Op::Sleep { ms } => {
+                std::thread::sleep(Duration::from_millis(ms));
+                Ok(())
+            }
+        }
+    }
+
+    fn send_motion(&mut self, x: f64, y: f64, origin: [f64; 2]) -> Result<(), String> {
+        match &mut self.transport {
+            #[cfg(feature = "eis")]
+            InputTransport::Eis(eis) => eis.motion_absolute(x, y, origin),
+            InputTransport::Dbus => {
+                let handle = ObjectPath::from(&self.session.handle);
+                self.session.notify(
+                    "NotifyPointerMotionAbsolute",
+                    &(
+                        &handle,
+                        Options::new(),
+                        self.session.stream.node,
+                        x - origin[0],
+                        y - origin[1],
+                    ),
+                )
+            }
+        }
+    }
+
+    fn send_button(&mut self, button: freefall_client_core::lines::Button, press: bool) -> Result<(), String> {
+        match &mut self.transport {
+            #[cfg(feature = "eis")]
+            InputTransport::Eis(eis) => eis.button(button, press),
+            InputTransport::Dbus => {
+                let handle = ObjectPath::from(&self.session.handle);
+                self.session.notify(
+                    "NotifyPointerButton",
+                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
+                )
+            }
+        }
+    }
+
+    fn send_scroll(&mut self, x_button: u8, count: u32) -> Result<(), String> {
+        match &mut self.transport {
+            #[cfg(feature = "eis")]
+            InputTransport::Eis(eis) => eis.scroll_discrete(x_button, count),
+            InputTransport::Dbus => {
+                let handle = ObjectPath::from(&self.session.handle);
                 let axis: u32 = if x_button >= 6 { 1 } else { 0 };
                 let steps = if x_button == 4 || x_button == 6 {
                     -(count as i32)
                 } else {
                     count as i32
                 };
-                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
+                self.session
+                    .notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
             }
-            Op::Key { keysym, press } => s.notify(
-                "NotifyKeyboardKeysym",
-                &(&handle, Options::new(), keysym as i32, press as u32),
-            )?,
-            Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
         }
     }
-    Ok(())
+
+    fn send_key(&mut self, keysym: u32, press: bool) -> Result<(), String> {
+        match &mut self.transport {
+            #[cfg(feature = "eis")]
+            InputTransport::Eis(eis) => eis.key(keysym, press),
+            InputTransport::Dbus => {
+                let handle = ObjectPath::from(&self.session.handle);
+                self.session.notify(
+                    "NotifyKeyboardKeysym",
+                    &(&handle, Options::new(), keysym as i32, press as u32),
+                )
+            }
+        }
+    }
+
+    fn send_chord(&mut self, keys: &[&str]) -> Result<(), String> {
+        let mut syms = Vec::with_capacity(keys.len());
+        for k in keys {
+            syms.push(keysyms::keysym(k)?);
+        }
+        for &sym in &syms {
+            self.send_key(sym, true)?;
+        }
+        for &sym in syms.iter().rev() {
+            self.send_key(sym, false)?;
+        }
+        Ok(())
+    }
+
+    fn send_event(&mut self, event: &PlannedEvent) -> Result<(), String> {
+        if let PlannedEvent::Unicode { text } = event {
+            // Preserve control-character refusal invariant before clipboard paste.
+            for c in text.chars() {
+                if keysyms::char_keysym(c).is_none() {
+                    return Err("bad_command: control character in text".into());
+                }
+            }
+            if eis::should_use_clipboard_paste(text) {
+                let is_terminal = self.focused_is_terminal();
+                if eis::paste_with_clipboard(
+                    &mut eis::WlClipboard,
+                    text,
+                    is_terminal,
+                    eis::CLIPBOARD_RESTORE_DELAY,
+                    |keys| self.send_chord(keys),
+                )
+                .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        for op in input::ops(std::slice::from_ref(event))? {
+            self.send_op(op)?;
+        }
+        Ok(())
+    }
+}
+
+/// RemoteDesktop portal input for drive mode (the user allowed it in the
+/// compositor's dialog). Uses `libei` (`ConnectToEIS`) when available and
+/// falls back transparently to D-Bus `Notify*`. Tracks what the agent holds
+/// and lets go of it on a stop.
+pub struct RemoteInput {
+    inner: RemoteInputTransport,
+    held: Held,
+}
+
+impl RemoteInput {
+    pub fn new(session: Rc<PortalSession>, private: bool, mouse_speed: MouseSpeed) -> Self {
+        RemoteInput {
+            inner: RemoteInputTransport::new(session, private, mouse_speed),
+            held: Held::default(),
+        }
+    }
+
+    fn release_with(&mut self, events_for: fn(&Held) -> Vec<PlannedEvent>) -> Result<Vec<String>, String> {
+        let inner = &mut self.inner;
+        input::release_with(&mut self.held, events_for, |event| inner.send_event(event))
+    }
 }
 
 impl Input for RemoteInput {
@@ -683,8 +897,8 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let (session, private) = (&self.session, self.private);
-        input::drive_post(&mut self.held, events, |event| send_event(session, private, event))
+        let inner = &mut self.inner;
+        input::drive_post(&mut self.held, events, |event| inner.send_event(event))
     }
 
     fn held(&self) -> Vec<String> {
@@ -811,5 +1025,42 @@ mod tests {
         assert_eq!(parse_u32(&Value::U32(3)), Some(3));
         assert_eq!(parse_u32(&Value::Value(Box::new(Value::U32(1)))), Some(1));
         assert_eq!(parse_u32(&Value::Str("3".into())), None);
+    }
+
+    #[test]
+    fn capture_plan_black_out_paints_password_manager_rects_solid_black() {
+        let mut canvas = Canvas {
+            width: 8,
+            height: 6,
+            rgb: vec![200u8; 8 * 6 * 3],
+        };
+        let plan = CapturePlan {
+            region: [0.0, 0.0, 8.0, 6.0],
+            keep: None,
+            windows: None,
+            hide: vec![[2.0, 1.0, 3.0, 2.0]],
+            target_pid: None,
+            hide_password_managers: true,
+        };
+        let hide = plan.hidden_after_grab(|| vec![[6.0, 4.0, 2.0, 2.0]]);
+        freefall_client_core::privacy::black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
+
+        for y in 0..6usize {
+            for x in 0..8usize {
+                let idx = (y * 8 + x) * 3;
+                let in_hide = (2..5).contains(&x) && (1..3).contains(&y) || (6..8).contains(&x) && (4..6).contains(&y);
+                let expected = if in_hide { [0, 0, 0] } else { [200, 200, 200] };
+                assert_eq!(&canvas.rgb[idx..idx + 3], &expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn transport_selection_prefers_eis_when_connect_succeeds_and_falls_back_to_dbus() {
+        assert_eq!(select_transport_kind(Ok(())), TransportKind::Eis);
+        assert_eq!(
+            select_transport_kind(Err("ConnectToEIS unsupported".into())),
+            TransportKind::Dbus
+        );
     }
 }

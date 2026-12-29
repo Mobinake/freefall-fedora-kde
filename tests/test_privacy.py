@@ -67,7 +67,7 @@ def test_frame_guard_drops_new_sizes_until_it_learns_their_rects():
 
 
 def test_frames_held_over_two_seconds_trip_the_guard(monkeypatch):
-    import freefall.privacy as privacy
+    from freefall import privacy
 
     now = [100.0]
     monkeypatch.setattr(privacy.time, "monotonic", lambda: now[0])
@@ -80,7 +80,7 @@ def test_frames_held_over_two_seconds_trip_the_guard(monkeypatch):
 
 
 def test_a_passing_frame_resets_the_held_streak(monkeypatch):
-    import freefall.privacy as privacy
+    from freefall import privacy
 
     now = [100.0]
     monkeypatch.setattr(privacy.time, "monotonic", lambda: now[0])

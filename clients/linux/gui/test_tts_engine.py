@@ -8,9 +8,9 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock as mock
 import warnings
 from pathlib import Path
-from unittest import mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
@@ -21,7 +21,9 @@ import tts_engine  # noqa: E402
 
 class TtsHelpersTests(unittest.TestCase):
     def test_find_audio_player_cmd_uses_raw_flags(self) -> None:
-        with mock.patch("tts_engine.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-play", "aplay") else None):
+        with mock.patch(
+            "tts_engine.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-play", "aplay") else None
+        ):
             self.assertEqual(
                 tts_engine.find_audio_player_cmd(24000),
                 ["pw-play", "--raw", "--format=s16", "--rate=24000", "--channels=1", "-"],
@@ -66,9 +68,7 @@ class TtsHelpersTests(unittest.TestCase):
     def test_split_sentences_keeps_short_fragments_natural(self) -> None:
         self.assertEqual(tts_engine.split_sentences(""), [])
         self.assertEqual(tts_engine.split_sentences("Hola."), ["Hola."])
-        parts = tts_engine.split_sentences(
-            "Ok. Ya abrí el navegador Firefox. ¿Qué necesitás ahora?\nListo."
-        )
+        parts = tts_engine.split_sentences("Ok. Ya abrí el navegador Firefox. ¿Qué necesitás ahora?\nListo.")
         # Short trailing "Listo." (<12 chars) attaches naturally to previous sentence.
         self.assertEqual(len(parts), 2)
         self.assertEqual(parts[0], "Ok. Ya abrí el navegador Firefox.")
@@ -219,7 +219,9 @@ class TtsSpeakerTests(unittest.TestCase):
                 captured["port"] = port
                 captured["context"] = context
 
-            def request(self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None) -> None:
+            def request(
+                self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None
+            ) -> None:
                 captured["method"] = method
                 captured["path"] = path
                 captured["body"] = body
@@ -305,6 +307,7 @@ class TtsSpeakerTests(unittest.TestCase):
                 espeak_bin="",
             )
             with mock.patch("tts_engine.subprocess.Popen", side_effect=popen_side):
+
                 def record(label: str, ev: threading.Event | None = None) -> None:
                     with lock:
                         events.append(label)

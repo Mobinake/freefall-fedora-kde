@@ -74,6 +74,21 @@ pub trait Accessibility {
     fn focused_element(&mut self) -> Option<AxElement> {
         None
     }
+    /// Whether this backend can supply a bounded read-only element table for
+    /// the active foreground application in full-screen Drive mode.
+    fn supports_active_window_table(&self) -> bool {
+        false
+    }
+    /// Best-effort read-only element tree for the currently active foreground
+    /// application in full-screen Drive mode (`Ok(Some((binding, app_name, roots)))`),
+    /// or `Ok(None)` when unavailable or the tight time budget elapsed.
+    fn active_window_tree(
+        &mut self,
+        _region: [f64; 4],
+        _frame: [u32; 2],
+    ) -> Result<Option<(TargetBinding, String, Vec<AxNode>)>, String> {
+        Ok(None)
+    }
 }
 
 /// Platform launcher for opening desktop applications or validated HTTP(S) URLs.

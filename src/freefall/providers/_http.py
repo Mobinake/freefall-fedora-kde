@@ -122,7 +122,7 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
         else:
             text = str(err)
     except (ValueError, AttributeError):
-        pass
+        pass  # why: the error body is not JSON — it is reported as raw text
     # Scrub before cutting, so a key is never left half-visible at the limit.
     return redact_provider_text(text)[:limit]
 
@@ -146,7 +146,7 @@ async def drain(rest: AsyncIterator[Any]) -> None:
             async for _ in rest:
                 pass
     except (TimeoutError, httpx.HTTPError, ProviderError):
-        pass
+        pass  # why: the stream ended or timed out — only the remaining bytes are discarded
 
 
 def finish_later(resp: httpx.Response, rest: AsyncIterator[Any]) -> None:

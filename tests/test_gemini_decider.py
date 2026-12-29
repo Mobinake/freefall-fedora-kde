@@ -53,7 +53,7 @@ def server(reply, seen=None):
         return reply(request) if callable(reply) else reply
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
-    with patch("freefall.decide.gemini_decisions.client", return_value=client):
+    with patch("freefall.providers._http.client", return_value=client):
         yield
 
 

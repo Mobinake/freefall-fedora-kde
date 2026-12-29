@@ -24,18 +24,17 @@ from typing import Any
 
 from PIL import Image, ImageChops
 
-from .. import draw
+from .. import draw, platforms
 from ..audio.utterance import is_stop
 from ..commands import MAX_ACT_LINES, POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
-from ..platforms import local_platform
 from ..redact import describe_error
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .echo import TranscriptEcho, word_count
 from .resolve import Found, Resolver
 
-_LIVE_PLATFORM = local_platform()
+_LIVE_PLATFORM = platforms.local_platform()
 _LIVE_OS = {"linux": "Linux", "windows": "Windows PC"}.get(_LIVE_PLATFORM, "Mac")
 _LIVE_MOD = "ctrl" if _LIVE_PLATFORM in ("linux", "windows") else "cmd"
 
@@ -46,7 +45,9 @@ _SPOKEN_TURN = (
     "Avoid narrating routine steps and never read out coordinates."
 )
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {_LIVE_OS}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {
+    _LIVE_OS
+}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 {_DEFAULT_TURN}
 
@@ -849,7 +850,7 @@ class LiveAgent:
             async with asyncio.timeout(VERDICT_WAIT_S):  # never wait_for: see tests/test_no_wait_for.py
                 await asyncio.gather(*map(asyncio.shield, due))
         except TimeoutError:
-            pass
+            pass  # why: a verdict still pending at the deadline reads as "timeout" on the line below
         outcomes = {f.result() if f.done() else "timeout" for f in due}
         if outcomes == {"judged"}:
             return None

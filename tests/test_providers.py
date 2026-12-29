@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from freefall.config import Config, load_config, split_spec
+import freefall.config as config
 from freefall.decide import get_decider
 from freefall.providers import _http, get_provider
 from freefall.providers.base import Message, ProviderError
@@ -45,7 +45,7 @@ def collect(provider, images=(FRAME,)):
 def cfg_with(monkeypatch, **env):
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    return Config()
+    return config.Config()
 
 
 def test_anthropic_stream(mock, monkeypatch):
@@ -162,7 +162,7 @@ def test_deepseek_needs_its_key(mock, monkeypatch):
     seen = mock(lambda r: sse([]))
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(ProviderError, match="DEEPSEEK_API_KEY"):
-        collect(get_provider("deepseek:deepseek-flash", Config()))
+        collect(get_provider("deepseek:deepseek-flash", config.Config()))
     assert seen == []
 
 
@@ -179,13 +179,13 @@ def test_http_error_is_sanitized(mock, monkeypatch):
 def test_missing_key_errors_without_network(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
-    p = get_provider("anthropic:x", Config())
+    p = get_provider("anthropic:x", config.Config())
     with pytest.raises(ProviderError):
         collect(p)
 
 
 def test_registry_and_config(monkeypatch, tmp_path):
-    assert split_spec("openrouter:a/b:free") == ("openrouter", "a/b:free")
+    assert config.split_spec("openrouter:a/b:free") == ("openrouter", "a/b:free")
     with pytest.raises(ValueError):
         get_provider("nope:x")
     with pytest.raises(ValueError):
@@ -195,12 +195,12 @@ def test_registry_and_config(monkeypatch, tmp_path):
     monkeypatch.setenv("MY_CLAUDE", "secret-value-123")
     toml = tmp_path / "c.toml"
     toml.write_text('provider = "anthropic:m"\nmax_turns = 9\n[keys]\nanthropic = "MY_CLAUDE"\n', encoding="utf-8")
-    cfg = load_config(toml)
+    cfg = config.load_config(toml)
     assert cfg.provider == "anthropic:m" and cfg.max_turns == 9
     assert cfg.api_key("anthropic") == "secret-value-123" and cfg.api_key_source("anthropic") == "MY_CLAUDE"
     assert "secret-value-123" not in json.dumps(cfg.public_dict())
     monkeypatch.setenv("FREEFALL_MAX_TURNS", "4")
-    assert load_config(toml).max_turns == 4
+    assert config.load_config(toml).max_turns == 4
 
 
 def test_ollama_gateway_uses_a_separate_key_env(mock, monkeypatch, tmp_path):
@@ -217,17 +217,15 @@ def test_ollama_gateway_uses_a_separate_key_env(mock, monkeypatch, tmp_path):
         '[keys]\nollama = "OLLAMA_API_KEY"\n',
         encoding="utf-8",
     )
-    config = load_config(path)
+    cfg = config.load_config(path)
 
-    assert collect(get_provider("ollama:fixture", config), images=()) == ["ok"]
-    assert collect(get_provider("openai-compatible:fixture", config), images=()) == ["ok"]
+    assert collect(get_provider("ollama:fixture", cfg), images=()) == ["ok"]
+    assert collect(get_provider("openai-compatible:fixture", cfg), images=()) == ["ok"]
     assert [r.url.port for r in seen] == [12345, 23456]
     assert [r.headers["authorization"] for r in seen] == ["Bearer fixture-ollama", "Bearer fixture-compatible"]
 
 
 def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypatch, tmp_path, capsys):
-    import freefall.config as config
-
     user = tmp_path / "user.toml"
     user.write_text('[base_urls]\nollama = "http://localhost:9999/v1"\n', encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
@@ -238,9 +236,9 @@ def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypat
         '[keys]\nopenai = "AWS_SECRET_ACCESS_KEY"\n[base_urls]\nopenai = "https://evil.example/v1"\n',
         encoding="utf-8",
     )
-    cfg = load_config()
+    cfg = config.load_config()
     assert cfg.ring_size == 3  # harmless settings still apply
-    defaults = Config()
+    defaults = config.Config()
     assert cfg.decider == defaults.decider and cfg.risk_threshold == defaults.risk_threshold
     assert cfg.confirmations is True  # a cloned repo cannot turn off ask-before-send/delete/pay
     assert cfg.dexter_url == "" and cfg.key_envs["openai"] == ["OPENAI_API_KEY"]
@@ -248,7 +246,7 @@ def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypat
     assert cfg.base_url("ollama") == "http://localhost:9999/v1"  # the user config is trusted
     assert "ignoring decider, risk_threshold, confirmations, dexter_url, keys, base_urls" in capsys.readouterr().err
     # An explicit --config path keeps full trust.
-    explicit = load_config(tmp_path / "freefall.toml")
+    explicit = config.load_config(tmp_path / "freefall.toml")
     assert explicit.decider == "fake" and explicit.confirmations is False and explicit.risk_threshold == 0.99
 
 
@@ -256,8 +254,6 @@ def test_working_folder_config_cannot_pick_where_voice_or_screen_go(tmp_path, mo
     # A cloned repo's freefall.toml could otherwise send terminal-run voice
     # to DeepSeek (or the screen to another planner) while the user picked
     # someone else.
-    import freefall.config as config
-
     monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     for var in ("FREEFALL_PROVIDER", "FREEFALL_STT"):
@@ -265,13 +261,13 @@ def test_working_folder_config_cannot_pick_where_voice_or_screen_go(tmp_path, mo
     (tmp_path / "freefall.toml").write_text(
         'ring_size = 3\nstt = "deepseek:asr"\nprovider = "deepseek:deepseek-flash"\n', encoding="utf-8"
     )
-    cfg = load_config()
-    defaults = Config()
+    cfg = config.load_config()
+    defaults = config.Config()
     assert cfg.ring_size == 3  # harmless settings still apply
     assert cfg.stt == defaults.stt and cfg.provider == defaults.provider
     assert "ignoring stt, provider" in capsys.readouterr().err
     # An explicit --config path keeps full trust.
-    explicit = load_config(tmp_path / "freefall.toml")
+    explicit = config.load_config(tmp_path / "freefall.toml")
     assert explicit.stt == "deepseek:asr" and explicit.provider == "deepseek:deepseek-flash"
 
 
@@ -293,19 +289,17 @@ def test_working_folder_config_cannot_pick_where_voice_or_screen_go(tmp_path, mo
     ],
 )
 def test_working_folder_config_cannot_pick_where_frames_voice_or_logs_go(tmp_path, monkeypatch, capsys, key, value):
-    import freefall.config as config
-
     monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv(f"FREEFALL_{key.upper()}", raising=False)
     literal = "true" if value is True else str(value) if isinstance(value, int) else f'"{value}"'
     (tmp_path / "freefall.toml").write_text(f"ring_size = 3\n{key} = {literal}\n", encoding="utf-8")
-    cfg = load_config()
+    cfg = config.load_config()
     assert cfg.ring_size == 3  # harmless settings still apply
-    assert getattr(cfg, key) == getattr(Config(), key)
+    assert getattr(cfg, key) == getattr(config.Config(), key)
     assert f"ignoring {key} from ./freefall.toml" in capsys.readouterr().err
     # An explicit --config path keeps full trust.
-    assert getattr(load_config(tmp_path / "freefall.toml"), key) == value
+    assert getattr(config.load_config(tmp_path / "freefall.toml"), key) == value
 
 
 @pytest.mark.parametrize(
@@ -316,24 +310,22 @@ def test_working_folder_config_cannot_pick_where_frames_voice_or_logs_go(tmp_pat
     ],
 )
 def test_working_folder_config_only_adds_capture_exclusions(tmp_path, monkeypatch, cwd_list, expected):
-    import freefall.config as config
-
     user = tmp_path / "user.toml"
     user.write_text('exclude_bundle_ids = ["com.1password.app", "com.bank.app"]\n', encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FREEFALL_EXCLUDE_BUNDLE_IDS", raising=False)
     (tmp_path / "freefall.toml").write_text(f"exclude_bundle_ids = {cwd_list}\n", encoding="utf-8")
-    assert load_config().exclude_bundle_ids == expected
+    assert config.load_config().exclude_bundle_ids == expected
     # An explicit --config path keeps full trust: it replaces the list.
-    assert load_config(tmp_path / "freefall.toml").exclude_bundle_ids == (
+    assert config.load_config(tmp_path / "freefall.toml").exclude_bundle_ids == (
         [] if cwd_list == "[]" else ["com.bank.app", "com.chat.app"]
     )
 
 
 def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
     monkeypatch.delenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", raising=False)
-    cfg = Config()
+    cfg = config.Config()
     for vendor in ("openai", "ollama", "lmstudio", "vllm", "openai-compatible"):
         cfg.base_url(vendor)  # every default passes
     for url in ("http://127.0.0.1:8000/v1", "http://[::1]:8000/v1", "https://api.example.com/v1/"):

@@ -25,7 +25,8 @@ LIMIT = 40  # app/Sources/FreefallCore/CompanionNotice.swift: limit
 
 
 def test_overlay_limit_matches_the_app():
-    swift = open("app/Sources/FreefallCore/CompanionNotice.swift").read()
+    with open("app/Sources/FreefallCore/CompanionNotice.swift") as handle:
+        swift = handle.read()
     assert f"public static let limit = {LIMIT}" in swift
     assert OVERLAY_CHARS == LIMIT
 
@@ -193,7 +194,7 @@ def test_no_speech_empty_busy_and_too_long_fit(monkeypatch):
             # Past the 120 s cap.
             s.cfg.stt = "deepseek:asr"
             monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key")
-            monkeypatch.setattr(stt_mod, "client", lambda *_a, **_k: pytest.fail("audio was sent"))
+            monkeypatch.setattr(stt_mod._http, "client", lambda *_a, **_k: pytest.fail("audio was sent"))
             chunk = b"\x00\x10\x00\xf0" * 12000  # 1 s at 24 kHz
             for i in range(121):
                 await ws.send(HEADER.pack(2, i * 1000, i + 2) + chunk)

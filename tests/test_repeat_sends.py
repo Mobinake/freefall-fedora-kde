@@ -12,7 +12,7 @@ import pytest
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
 from freefall.brain import Brain, BrainConfig
-from freefall.brain.loop import is_search_field
+import freefall.brain.loop as loop
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.decide.fake import FakeDecider
@@ -421,9 +421,9 @@ def test_an_unnamed_icon_after_typing_in_a_chat_is_a_send():
 def test_a_composer_named_for_its_channel_is_not_a_search_field():
     """Live: Slack's "Message #job-search" sent three times with no ask."""
     composer = {"role": "AXTextArea", "title": "Message #job-search"}
-    assert not is_search_field(composer)
-    assert not is_search_field({"role": "AXTextArea", "placeholder": "Reply to the filter thread"})
-    assert is_search_field({"role": "AXTextField", "placeholder": "Search messages"})
+    assert not loop.is_search_field(composer)
+    assert not loop.is_search_field({"role": "AXTextArea", "placeholder": "Reply to the filter thread"})
+    assert loop.is_search_field({"role": "AXTextField", "placeholder": "Search messages"})
     script = [f'type "{m}"\npress return\n' for m in ("hi", "hi!", "hi there")]
     brain, backend, asked, _ = _brain(script, answers=[True, True], max_turns=3)
     brain.frontmost_app = lambda: "Slack"
@@ -547,7 +547,6 @@ def test_an_unacknowledged_send_counts_as_sent():
     """A send the app never acknowledged may have gone out: the next send
     in a later turn asks as a second send."""
     from freefall.act.executor import ExecResult
-    from freefall.brain.loop import NO_ACKNOWLEDGEMENT
 
     brain, backend, asked, _ = _brain([_whatsapp_turn(0), _whatsapp_turn(1)], max_turns=2)
     brain.stops_on_refused_line = False  # go on to the next turn after the unknown line
@@ -557,7 +556,7 @@ def test_an_unacknowledged_send_counts_as_sent():
     async def run(cmd, frame):
         if cmd.verb == "press" and not unacknowledged:
             unacknowledged.append(cmd.as_written)
-            return ExecResult(cmd, error=NO_ACKNOWLEDGEMENT)
+            return ExecResult(cmd, error=loop.NO_ACKNOWLEDGEMENT)
         return await execute(cmd, frame)
 
     brain.executor.execute = run
@@ -786,7 +785,6 @@ def test_a_check_that_fails_counts_the_send(monkeypatch, platform, opener):
 
 @pytest.mark.parametrize("platform, opener", OPENERS)
 def test_an_unknown_platform_counts_the_send(monkeypatch, platform, opener):
-    import freefall.brain.loop as loop
 
     turn = f'{opener}\ntype "Running late"\npress return\n'
     brain, _, asked, _ = _opener_brain(monkeypatch, platform, [turn, turn.replace("late", "later")])
@@ -904,7 +902,6 @@ def test_text_typed_after_a_shortcut_that_opened_nothing_is_kept_for_a_click():
 
 def test_a_check_for_the_launcher_that_fails_counts_the_send(monkeypatch):
     script = [SENT_FIRST, 'press cmd+space\ntype "Running late"\npress return\n']
-    import freefall.brain.loop as loop
 
     brain, _, asked, _ = _opener_brain(monkeypatch, "macos", script, front="Spotlight", seen=False)
 
@@ -1010,7 +1007,6 @@ def test_a_line_break_with_unknown_focus_asks_and_still_counts_as_a_send():
 
 
 def test_a_mail_body_check_that_fails_counts_the_send(monkeypatch):
-    import freefall.brain.loop as loop
 
     class Broken:
         def search(self, text):

@@ -37,6 +37,7 @@ def tearDownModule() -> None:  # noqa: N802
         _TEST_DATA_DIR.cleanup()
         _TEST_DATA_DIR = None
 
+
 import config_store  # noqa: E402
 
 
@@ -443,17 +444,13 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             # 1. Idle -> dispatches task with queue=False and marks turn active.
             win.pill_input.setText("Search trains to Barcelona")
             win._submit_pill_input()
-            self.assertEqual(
-                sent, [{"op": "task", "text": "Search trains to Barcelona", "queue": False}]
-            )
+            self.assertEqual(sent, [{"op": "task", "text": "Search trains to Barcelona", "queue": False}])
             self.assertTrue(win._live_turn_active)
 
             # 2. Active -> typing in pill_input steers instead of spawning/cancelling!
             win.pill_input.setText("Leaving from Madrid instead")
             win._submit_pill_input()
-            self.assertEqual(
-                sent[-1], {"op": "steer", "text": "Leaving from Madrid instead"}
-            )
+            self.assertEqual(sent[-1], {"op": "steer", "text": "Leaving from Madrid instead"})
             self.assertTrue(win._live_turn_active)
             self.assertEqual(win._live_phase, "acting")
             self.assertIn("Steered:", win.subchip_label.text())
@@ -466,9 +463,7 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
 
             # 4. task.steered event updates pill title & sub-chip cleanly.
             win._on_slow_connection_timeout()
-            win._dispatch_event(
-                {"event": "task.steered", "text": "add four units", "title": "4 units from Madrid"}
-            )
+            win._dispatch_event({"event": "task.steered", "text": "add four units", "title": "4 units from Madrid"})
             self.assertEqual(win.pill_task_label.text(), "4 units from Madrid")
             self.assertIn("4 units from Madrid", win.subchip_label.text())
             self.assertTrue(win.slow_conn_badge.isHidden())
@@ -534,7 +529,10 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
                     time.sleep(0.01)
             self.assertFalse(win._live_interim_busy)
             self.assertTrue(
-                any("Interim STT error" in str(c) or "Interim STT warning" in str(c) for c in win._log.write.call_args_list)
+                any(
+                    "Interim STT error" in str(c) or "Interim STT warning" in str(c)
+                    for c in win._log.write.call_args_list
+                )
             )
             win._log.write.reset_mock()
 
@@ -736,10 +734,7 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             self.assertIn({"op": "quit"}, sent)
             self.assertEqual(win._detail, "Live stopped (60s idle)")
             self.assertTrue(
-                any(
-                    "Auto-stopping Live session after 60s inactivity" in str(c)
-                    for c in win._log.write.call_args_list
-                )
+                any("Auto-stopping Live session after 60s inactivity" in str(c) for c in win._log.write.call_args_list)
             )
             self.assertGreaterEqual(len(win._timeline_rows), 1)
         finally:
@@ -794,10 +789,7 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
             )
             self.assertIn("click", win.subchip_label.text())
             self.assertTrue(
-                any(
-                    "verb=click" in str(c) and "Brave window focused" in str(c)
-                    for c in win._log.write.call_args_list
-                )
+                any("verb=click" in str(c) and "Brave window focused" in str(c) for c in win._log.write.call_args_list)
             )
         finally:
             win.close()
@@ -1288,7 +1280,6 @@ class SkydiveSteeringVoiceCuesTests(unittest.TestCase):
                 self.assertEqual(spy_update.call_count, updates_after_decay)
         finally:
             win.close()
-
 
 
 if __name__ == "__main__":

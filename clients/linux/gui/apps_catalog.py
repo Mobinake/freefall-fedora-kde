@@ -118,7 +118,7 @@ def running_proc_names(proc_root: Path = Path("/proc")) -> set[str]:
             if comm:
                 names.add(comm)
         except OSError:
-            pass
+            pass  # why: a process can exit between listdir and reading comm — skip it
         try:
             exe = os.readlink(pdir / "exe")
             if exe.endswith(" (deleted)"):
@@ -127,7 +127,7 @@ def running_proc_names(proc_root: Path = Path("/proc")) -> set[str]:
             if base:
                 names.add(base)
         except OSError:
-            pass
+            pass  # why: the exe link is unreadable for kernel threads and exited processes
     return names
 
 
@@ -283,10 +283,9 @@ def discover_installed_apps(
             localized_name = _localized_value(data, "Name", locales)
             generic_name = _localized_value(data, "GenericName", locales) or data.get("GenericName", "").strip()
             icon_name = data.get("Icon", "").strip()
-            keywords = (
-                _localized_value(data, "Keywords", locales)
-                or data.get("Keywords", "").strip()
-            ).replace(";", " ")
+            keywords = (_localized_value(data, "Keywords", locales) or data.get("Keywords", "").strip()).replace(
+                ";", " "
+            )
             running = _is_entry_running(desktop_id, exec_token, running_lower)
             search_text = " ".join(
                 part for part in (name, localized_name, generic_name, exec_token, desktop_id, keywords) if part

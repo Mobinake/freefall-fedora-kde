@@ -7,9 +7,8 @@ import json
 import sys
 import threading
 import time
-import unittest
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, main, mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
@@ -40,7 +39,7 @@ class _FakeWs:
         self.closed = True
 
 
-class GeminiLiveSttHelpersTests(unittest.TestCase):
+class GeminiLiveSttHelpersTests(TestCase):
     def test_is_live_model_and_language_mapping(self) -> None:
         self.assertTrue(gemini_live_stt.is_gemini_live_stt_model("gemini-transcribe-live-1"))
         self.assertTrue(gemini_live_stt.is_gemini_live_stt_model("models/gemini-3.5-transcribe-live"))
@@ -79,7 +78,7 @@ class GeminiLiveSttHelpersTests(unittest.TestCase):
         self.assertFalse(any(len(t) > gemini_live_stt.MAX_VOCAB_TERM_LEN for t in vocab))
 
 
-class GeminiLiveSttStreamTests(unittest.TestCase):
+class GeminiLiveSttStreamTests(TestCase):
     def test_cancel_closes_ws_and_prevents_stale_final_emission(self) -> None:
         sockets: list[_FakeWs] = []
         done = threading.Event()
@@ -172,11 +171,7 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
 
         def fake_open_json(req, **_kwargs):
             seen_urls.append(req.full_url)
-            return {
-                "candidates": [
-                    {"finishReason": "STOP", "content": {"parts": [{"text": "abre telegram"}]}}
-                ]
-            }
+            return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "abre telegram"}]}}]}
 
         with (
             mock.patch.object(
@@ -269,9 +264,7 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
             deadline = time.monotonic() + 2.0
             while not sockets and time.monotonic() < deadline:
                 time.sleep(0.01)
-            sockets[0]._queue.put_nowait(
-                {"serverContent": {"inputTranscription": {"text": "Quiero "}}}
-            )
+            sockets[0]._queue.put_nowait({"serverContent": {"inputTranscription": {"text": "Quiero "}}})
             time.sleep(0.05)
             # Delayed local VAD onset must not erase words already received from server VAD.
             stream.begin_turn(1, 1)
@@ -332,9 +325,7 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
             self.assertTrue(first_done.wait(timeout=3.0))
             stream.flush_turn(1, 1, 0.08, 700)
             time.sleep(0.08)
-            end_msgs = [
-                m for m in sockets[0].sent if "realtimeInput" in m and m["realtimeInput"].get("audioStreamEnd")
-            ]
+            end_msgs = [m for m in sockets[0].sent if "realtimeInput" in m and m["realtimeInput"].get("audioStreamEnd")]
             self.assertEqual(end_msgs, [])
 
             sockets[0]._queue.put_nowait(
@@ -378,9 +369,7 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
             deadline = time.monotonic() + 2.0
             while not sockets and time.monotonic() < deadline:
                 time.sleep(0.01)
-            sockets[0]._queue.put_nowait(
-                {"serverContent": {"interimInputTranscription": {"text": "Abre"}}}
-            )
+            sockets[0]._queue.put_nowait({"serverContent": {"interimInputTranscription": {"text": "Abre"}}})
             time.sleep(0.05)
             stream.flush_turn(1, 1, 0.08, 400)
             deadline = time.monotonic() + 2.0
@@ -388,9 +377,7 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
                 if any("timed out" in line for line in logs):
                     break
                 time.sleep(0.02)
-            end_msgs = [
-                m for m in sockets[0].sent if "realtimeInput" in m and m["realtimeInput"].get("audioStreamEnd")
-            ]
+            end_msgs = [m for m in sockets[0].sent if "realtimeInput" in m and m["realtimeInput"].get("audioStreamEnd")]
             self.assertEqual(len(end_msgs), 1)
             self.assertTrue(any("timed out" in line for line in logs))
 
@@ -441,8 +428,7 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
             return ws
 
         pcm = b"".join(
-            struct.pack("<h", int(4000 * math.sin(2.0 * math.pi * 440.0 * i / 16000.0)))
-            for i in range(1920)
+            struct.pack("<h", int(4000 * math.sin(2.0 * math.pi * 440.0 * i / 16000.0))) for i in range(1920)
         )
         stream = gemini_live_stt.GeminiLiveSttStream(
             api_key="AIzaSyFakeKeyForUnitTest0123456789",
@@ -496,4 +482,4 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()

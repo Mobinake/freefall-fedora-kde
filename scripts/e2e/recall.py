@@ -320,15 +320,13 @@ def brain_host(platform: str):
     client's like a Mac brain, whatever machine runs this command (as
     tests/brain_host.py does for the tests)."""
     import freefall.act.keys as keys_mod
-    import freefall.brain.prompt as prompt_mod
     import freefall.platforms as platforms_mod
 
     name = {"macos": "darwin", "windows": "win32", "linux": "linux"}[platform]
     own = "windows" if name == "win32" else "macos"
     saved = [(keys_mod, "sys", keys_mod.sys), (platforms_mod, "local_platform", platforms_mod.local_platform)]
-    saved.append((prompt_mod, "local_platform", prompt_mod.local_platform))
     keys_mod.sys = types.SimpleNamespace(platform=name)
-    platforms_mod.local_platform = prompt_mod.local_platform = lambda: own
+    platforms_mod.local_platform = lambda: own
     try:
         yield
     finally:

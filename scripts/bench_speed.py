@@ -1002,7 +1002,7 @@ async def _run_all(args) -> dict:
 
         dispatch.SCRIPTED_VENDORS.clear()  # this process drives only the simulated fixture
     except (ImportError, AttributeError):
-        pass
+        pass  # why: the server dispatch module is optional for this benchmark harness
     rng = random.Random(args.seed)
     stt_holder: dict = {}
     session_mod.make_stt = lambda spec, cfg: stt_holder["stt"]  # the stand-in, for this process only
@@ -1167,8 +1167,8 @@ def loop_table(results: dict) -> str:
     """--loop: median / p90 over runs (per run, per step or per frame, as named)."""
     rows = [
         "| task | success | steps | cancelled turns | commands | decider calls | screenshots per step | task ms | "
-        "idle ms | capture ms (frame) | encode ms (frame) | frame age ms (step) | model ms (step) | "
-        "action ms (command) | app ms (command) | verify ms (step) |",
+        + "idle ms | capture ms (frame) | encode ms (frame) | frame age ms (step) | model ms (step) | "
+        + "action ms (command) | app ms (command) | verify ms (step) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, runs in results.items():
@@ -1200,7 +1200,7 @@ def model_calls_table(results: dict) -> str:
     """--loop: what the model calls of each task look like to a provider (model_call_stats), median / p90."""
     rows = [
         "| task | planner calls | decider calls | prefix kept (planner call) | system prompt same | "
-        "images sent | images unique | repeat images | requests with a frame twice |",
+        + "images sent | images unique | repeat images | requests with a frame twice |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, runs in results.items():

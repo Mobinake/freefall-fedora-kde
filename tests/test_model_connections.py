@@ -124,7 +124,7 @@ async def _sse_server(accepted: list, hold: float = 0.05, closed: list | None = 
                         if await asyncio.wait_for(reader.read(1), hold) == b"":
                             raise ConnectionError
                     except TimeoutError:
-                        pass
+                        pass  # why: the body is held open on purpose — the client closing it is the case under test
                 else:
                     await asyncio.sleep(hold)
                 writer.write(b"0\r\n\r\n")

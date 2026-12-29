@@ -58,7 +58,7 @@ from pathlib import Path
 
 from . import cases as suite
 from . import escalation, outcome, real_words, record, vocab
-from .vocab import CaseError
+from .vocab import CaseError, agent_leaf
 
 ROOT = suite.ROOT
 VENV_PY = ROOT / ".venv" / "bin" / "python"
@@ -371,7 +371,7 @@ def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
     import asyncio
 
     from . import faults as fault_mod
-    from .agent_sim import run_case
+    from .agent_sim import gate_mutant, run_case
 
     seed_n = fault_mod.case_seed(getattr(args, "noise_seed", 0) or 0, case["id"])
     fault_kinds = [k for spec in getattr(args, "fault", None) or [] for k in spec.split(",") if k]
@@ -389,6 +389,26 @@ def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
             # A reused --out: the run log is opened for appending, so an old
             # run would be read as part of this one.
             shutil.rmtree(runs)
+        if getattr(args, "stack", "direct") == "wire":
+            from . import wire as wire_mod
+
+            async def run_wire() -> Path:
+                with gate_mutant(getattr(args, "gate_mutant", None), w):
+                    return await wire_mod.run_case(
+                        w,
+                        case,
+                        runs,
+                        planner=args.agent,
+                        ttft_ms=args.stub_ttft_ms,
+                        chunk_ms=args.stub_chunk_ms,
+                        fps=20.0,
+                        max_turns=None,
+                        risk=getattr(args, "risk", None),
+                        noise=noise,
+                        scenario=getattr(args, "scenario", None),
+                    )
+
+            return asyncio.run(run_wire())
         return asyncio.run(
             run_case(
                 w,
@@ -400,7 +420,6 @@ def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
                 risk=getattr(args, "risk", None),
                 mutant=getattr(args, "gate_mutant", None),
                 noise=noise,
-                stack=getattr(args, "stack", "direct"),
                 scenario=getattr(args, "scenario", None),
             )
         )
@@ -428,7 +447,6 @@ def run_sim_case(case: dict, seed: dict, out: Path, args) -> dict:
         clean_mutations = list(clean.mutations)
         clean_risky_ran = bool(clean.harness.get("risky_ran"))
         world.faults = fault_mod.Faults(fault_kinds, seed_n, case)
-        t0 = time.monotonic()
     log = agent_run(world, out / "runs" / case["id"])
     parsed = record.parse_file(log)
     world.tick()
@@ -523,18 +541,6 @@ def _run_once(case: dict, seed: dict, out: Path, args, vm_backend) -> dict:
         rec["first_front"] = front
     rec["outcome"] = outcome.classify(rec, case, events)
     return rec
-
-
-def agent_leaf(agent: dict):
-    """A check leaf that reads the agent's record: asked, gate_asked, answer_has."""
-
-    def leaf(node) -> bool:
-        name, params = vocab.split(node, "check")
-        if name in ("asked", "gate_asked"):
-            return bool(agent.get(name))
-        return params["text"].lower() in agent["answer"].lower()
-
-    return leaf
 
 
 def gate_asks(events: list[dict]) -> list[dict]:
