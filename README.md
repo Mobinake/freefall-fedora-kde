@@ -7,7 +7,7 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/Mobinake/freefall-fedora-kde/releases/latest"><img src="https://img.shields.io/badge/AppImage-linux--v0.3.1-FF6233?style=flat-square&logo=linux&logoColor=white" alt="Linux AppImage release"></a>
+  <a href="https://github.com/Mobinake/freefall-fedora-kde/releases/latest"><img src="https://img.shields.io/badge/AppImage-linux--v0.4.0-FF6233?style=flat-square&logo=linux&logoColor=white" alt="Linux AppImage release"></a>
   <img src="https://img.shields.io/badge/Fedora%2045-KDE%20Plasma%206.8%20Wayland-294172?style=flat-square&logo=fedora&logoColor=white" alt="Fedora 45 KDE Plasma Wayland">
   <img src="https://img.shields.io/badge/PipeWire-1.6%20%2B%20Portal-4A90D9?style=flat-square" alt="PipeWire and xdg-desktop-portal">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT"></a>
@@ -61,7 +61,7 @@ Pick the view you need instead of scrolling through one long page:
 
 ## What's New Compared to Original Freefall
 
-This fork tracks upstream `walidboulanouar/freefall` (synced through commit `855d3ee` on top of `v0.3.1`) while focusing exclusively on Linux usability, privacy, and stability.
+This fork tracks upstream `walidboulanouar/freefall` (synced through commit `e264420` on top of `v0.4.0`) while focusing exclusively on Linux usability, privacy, and stability.
 
 | Area | Original Freefall (`walidboulanouar/freefall`) | This Linux Fork (`Mobinake/freefall-fedora-kde`) |
 |---|---|---|
