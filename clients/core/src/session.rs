@@ -3432,10 +3432,7 @@ mod tests {
 
         // Active-window AxElements stamps read_t on both full and unchanged tables.
         let (transport, mut brain) = mem_pair();
-        let target = TargetBinding {
-            pid: 7,
-            start_time: 11,
-        };
+        let target = TargetBinding { pid: 7, start_time: 11 };
         let mut backends = fakes::backends(Some(target)).0;
         backends.input = Box::new(OsInput {
             enabled: true,

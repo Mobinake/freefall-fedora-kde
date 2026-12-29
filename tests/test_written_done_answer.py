@@ -102,7 +102,7 @@ def test_a_lineless_answer_from_the_screenshot_goes_back_once_then_is_judged():
     script = ['done "This Mac is in Dark Mode."\n', 'done "This Mac is in Dark Mode."\n']
     result, provider, sent = run(FINDER, script)
     assert len(sent) == 1 and 'nothing on screen shows "dark"' in sent[0]["reason"]
-    assert 'nothing on screen shows "dark"' in provider.calls[-1]["messages"][1].content
+    assert 'nothing on screen shows "dark"' in provider.calls[-1]["messages"][-1].content
     assert result.status == "done" and len(provider.calls) == 2, result  # the second done is judged as always
 
 

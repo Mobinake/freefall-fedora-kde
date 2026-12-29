@@ -79,7 +79,7 @@ def test_an_interrupt_closes_a_silent_stream_and_plans_again(before):
     assert took < 5 and provider.closed == 1
     assert result.turns == 2 and len(provider.calls) == 2
     assert result.commands == (2 if before else 1)  # nothing of the reply after the interrupt ran
-    assert "no valid command lines" not in provider.calls[1]["messages"][1].content
+    assert "no valid command lines" not in provider.calls[1]["messages"][-1].content
 
 
 def test_the_kill_switch_from_another_thread_ends_a_silent_stream():

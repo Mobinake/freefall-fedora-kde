@@ -222,7 +222,7 @@ def test_frame_captured_before_the_click_is_no_change_for_done():
     # is refused and the model is told, as for a click that changed nothing.
     result, provider = click_then_done_brain(captured=1.4)
     assert len(provider.calls) == 2, result
-    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
+    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][-1].content
     # Nothing changed since, so done alone is refused too: not done (public #1297).
     assert result.status == "no_effect" and "click 746 519 changed nothing" in result.error
 
@@ -308,7 +308,7 @@ def test_a_frame_captured_before_the_click_is_still_no_change_after_a_later_fail
     # change passed, this one included.
     result, provider = click_then_failed_type_brain(captured=1.4, failed_at=None)
     assert len(provider.calls) == 2, result
-    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
+    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][-1].content
     # Nothing changed since, so done alone is refused too: not done (public #1297).
     assert result.status == "no_effect" and "click 746 519 changed nothing" in result.error
 

@@ -212,7 +212,7 @@ def test_the_model_sees_an_apps_notes_only_while_that_app_is_in_front(store):
     brain.app_notes = store
     brain.frontmost_app = lambda: fronts.pop(0) if len(fronts) > 1 else fronts[0]
     assert asyncio.run(brain.run("reply to Anna")).status == "done"
-    first, second = (c["messages"][1].content for c in provider.calls)
+    first, second = (c["messages"][-1].content for c in provider.calls)
     assert MAIL_NOTE in first and "Reply in the thread" not in first
     assert MAIL_NOTE not in second and "notes for" not in second  # the user switched to Notes
 
@@ -225,7 +225,7 @@ def test_notes_reach_the_model_but_never_the_run_log(store):
     logged = []
     brain._log = lambda type_, **fields: logged.append((type_, fields))
     assert asyncio.run(brain.run("reply to Anna")).status == "done"
-    assert MAIL_NOTE in provider.calls[0]["messages"][1].content
+    assert MAIL_NOTE in provider.calls[0]["messages"][-1].content
     assert logged and all(MAIL_NOTE not in json.dumps(f, default=str) for _, f in logged)
 
 
@@ -237,8 +237,8 @@ def test_no_store_or_unknown_app_means_no_notes(store):
     brain2, provider2, _, _ = make('done "ok"\n')
     brain2.frontmost_app = lambda: "Mail"  # no store
     asyncio.run(brain2.run("t"))
-    assert "notes for" not in provider.calls[0]["messages"][1].content
-    assert "notes for" not in provider2.calls[0]["messages"][1].content
+    assert "notes for" not in provider.calls[0]["messages"][-1].content
+    assert "notes for" not in provider2.calls[0]["messages"][-1].content
 
 
 # ---------------------------------------------------------------- session
@@ -291,7 +291,7 @@ def test_private_notes_use_the_windows_executable_name_only_as_a_fallback(
         provider = FakeProvider(script='done "ok"\n')
         brain = s.brain(planning=True, model=provider)
         assert asyncio.run(brain.run("check")).status == "done"
-        context = provider.calls[0]["messages"][1].content
+        context = provider.calls[0]["messages"][-1].content
         seen = [note for note in ("short note", "specific note", "unrelated note") if note in context]
         assert seen == ([expected] if expected else [])
         assert s.target_app == target

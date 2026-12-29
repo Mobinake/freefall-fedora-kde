@@ -29,7 +29,7 @@ def test_inspect_numbers_crops_after_the_actual_screen_frames(screens):
     asyncio.run(brain.run("Explain the fields"))
 
     call = brain.provider.calls[1]
-    context = call["messages"][1].content
+    context = call["messages"][-1].content
     assert call["images"] == screens + 2
     assert f"image {screens} for screen coordinates" in context
     assert f"Image {screens + 1} shows inspect (96, 64, 128, 96)" in context
@@ -63,7 +63,7 @@ def test_outside_inspect_does_not_report_an_unrelated_edge_control():
     assert not seen
     call = brain.provider.calls[1]
     assert call["images"] == 1
-    assert "outside the screenshot" in call["messages"][1].content
+    assert "outside the screenshot" in call["messages"][-1].content
 
 
 @pytest.mark.parametrize("change_on_call", [None, 1, 2], ids=["same-frame", "during-inspect", "during-error"])

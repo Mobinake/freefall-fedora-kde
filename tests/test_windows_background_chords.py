@@ -65,7 +65,7 @@ def test_windows_background_refuses_a_chord_and_replans(monkeypatch, chord):
     # stopped).
     assert result.turns >= 2 and result.status != "stopped"
     assert any(e.kind != "key_down" for e in backend.posted)
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     refusal = next(x for x in ctx2.splitlines() if f"press {chord} refused:" in x)
     assert "in Background mode on Windows, keys with ctrl, alt, shift or win are not sent" in refusal
     assert "menu items or buttons" in refusal and "The rest of that turn was skipped." in refusal
@@ -75,7 +75,7 @@ def test_windows_background_refuses_a_chord_and_replans(monkeypatch, chord):
 def test_windows_background_system_shortcut_keeps_its_own_words(monkeypatch):
     scripts = ['press alt+tab\ndone "switched"\n', 'click 10 10\ndone "ok"\n']
     _, provider, _ = run(monkeypatch, "windows", True, scripts)
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     refusal = next(x for x in ctx2.splitlines() if "press alt+tab refused:" in x)
     assert "system shortcuts (app search, the app switcher) do nothing" in refusal
     assert "menu items" not in refusal
@@ -93,7 +93,7 @@ def test_foreground_and_macos_still_send_the_chord(monkeypatch, platform, backgr
     scripts = [f'press {chord}\ndone "saved"\n', 'done "saved"\n']
     _, provider, backend = run(monkeypatch, platform, background, scripts)
     assert down in keys_down(backend)
-    assert not any("refused" in c["messages"][1].content for c in provider.calls[1:])
+    assert not any("refused" in c["messages"][-1].content for c in provider.calls[1:])
 
 
 @pytest.mark.parametrize("platform", [None, "macos"])
@@ -107,4 +107,4 @@ def test_a_session_not_named_windows_sends_the_chord_on_a_windows_brain(monkeypa
     scripts = ['press ctrl+s\ndone "saved"\n', 'done "saved"\n']
     _, provider, backend = run(monkeypatch, platform, True, scripts, host="windows")
     assert "control" in keys_down(backend)
-    assert not any("refused" in c["messages"][1].content for c in provider.calls[1:])
+    assert not any("refused" in c["messages"][-1].content for c in provider.calls[1:])

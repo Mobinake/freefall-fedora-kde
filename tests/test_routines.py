@@ -151,7 +151,7 @@ def test_changed_label_hands_only_the_remaining_work_to_normal_planning(tmp_path
             assert done["state"] == "done" and "routine" not in done
             assert client.lines == ['type #1 "Jev"', "press #5", 'done "found"']
             assert len(planner.calls) == 1
-            prompt = planner.calls[0]["messages"][1].content
+            prompt = planner.calls[0]["messages"][-1].content
             assert "search for Jev" in prompt and "1 of 2 actions already completed" in prompt
             assert "Find" in prompt
             assert "actions already completed" not in client.session.telemetry.path.read_text()
@@ -373,7 +373,7 @@ def test_stale_refusal_uses_the_new_frame_and_replans_instead_of_skipping(tmp_pa
             done = await client.ask()
             assert done["state"] == "done" and len(planner.calls) == 1
             assert client.lines == ['type #1 "Jev"', 'done "checked the current screen"']
-            prompt = planner.calls[0]["messages"][1].content
+            prompt = planner.calls[0]["messages"][-1].content
             assert "0 of 2 actions already completed" in prompt and "Replacement" in prompt
 
     asyncio.run(run())

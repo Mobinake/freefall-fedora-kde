@@ -118,7 +118,7 @@ def test_a_reply_that_starts_over_with_another_plan_stops_the_turn():
     brain.provider = Restarting()
     asyncio.run(brain.run("search"))
     assert _clicks(backend) == 1 and _typed(backend) == []
-    feedback = brain.provider.calls[1]["messages"][1].content
+    feedback = brain.provider.calls[1]["messages"][-1].content
     assert "started over with different lines" in feedback
 
 

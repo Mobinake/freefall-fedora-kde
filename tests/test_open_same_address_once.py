@@ -72,7 +72,7 @@ async def run_task(monkeypatch, script, task="Safari, open YouTube", max_turns=4
                         await send(ws, "media.frame.meta", seq=seq, display=7)
                 elif kind == "task.updated" and data.get("state") in ("done", "failed", "stopped", "cancelled"):
                     state = (data["state"], " ".join(data.get("notes") or []))
-    prompts = [str(c["messages"][1].content) for c in planner.calls]
+    prompts = [str(c["messages"][-1].content) for c in planner.calls]
     return ran, prompts, state
 
 

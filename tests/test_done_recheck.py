@@ -129,7 +129,7 @@ def test_a_done_on_the_results_list_goes_back_once_then_the_next_done_is_judged(
     assert result.status == "done" and result.summary == "Opened the Eiffel Tower place.", result
     checks = [f for k, f in events if k == "done_check"]
     assert len(checks) == 1 and "search results" in checks[0]["reason"]
-    assert "open the matching result" in provider.calls[1]["messages"][1].content
+    assert "open the matching result" in provider.calls[1]["messages"][-1].content
 
 
 def test_a_second_results_done_is_judged_as_before():

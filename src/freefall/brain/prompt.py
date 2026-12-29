@@ -283,9 +283,7 @@ def _guide_prompt(platform: str, draw: bool = True) -> str:
     prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
     if platform == "macos":
         return prompt
-    return prompt.replace(
-        "things on their computer", f"things on their {platforms.PLATFORM_NAMES[platform]} computer"
-    )
+    return prompt.replace("things on their computer", f"things on their {platforms.PLATFORM_NAMES[platform]} computer")
 
 
 MEDIA_SECTION = """
@@ -323,7 +321,9 @@ def _format_os_state(os_state: dict | None) -> str | None:
         title = plain_note(win.get("title", ""))[:80]
         wm_class = plain_note(win.get("wm_class", ""))[:40]
         pid = win.get("pid")
-        details = [p for p in (wm_class, f"pid={pid}" if isinstance(pid, int) and not isinstance(pid, bool) else "") if p]
+        details = [
+            p for p in (wm_class, f"pid={pid}" if isinstance(pid, int) and not isinstance(pid, bool) else "") if p
+        ]
         suffix = f" ({', '.join(details)})" if details else ""
         if title or suffix:
             parts.append(f'active_window="{title}"{suffix}')

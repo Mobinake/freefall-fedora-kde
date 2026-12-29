@@ -189,7 +189,7 @@ def test_the_planner_tells_the_model_its_reply_ended_inside_the_thinking():
     brain, provider, backend, _ = make([cut, 'done "nothing to do"\n'], verify_done=False)
     asyncio.run(brain.run("save the document"))
     assert posted(backend) == []
-    feedback = provider.calls[1]["messages"][1].content
+    feedback = provider.calls[1]["messages"][-1].content
     assert f"rejected {THINK_OPEN!r}: the reply ended inside this thinking block" in feedback
     assert "no valid command lines" in feedback
 

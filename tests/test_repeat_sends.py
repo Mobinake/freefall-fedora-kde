@@ -209,7 +209,7 @@ def test_a_box_alone_does_not_do_an_action_task():
     result = asyncio.run(brain.run("Hey, can you skip the ad, please?"))
     # Refused each turn, then the third copy of the box is skipped: stuck.
     assert result.status == "stuck" and result.turns == 3
-    feedback = brain.provider.calls[1]["messages"][1].content
+    feedback = brain.provider.calls[1]["messages"][-1].content
     assert "you only drew on the screen" in feedback
 
 
@@ -516,7 +516,7 @@ def test_find_or_mark_with_an_action_is_not_done_by_a_drawing(task):
 def test_the_refusal_says_to_answer_when_the_task_only_asked_to_show():
     brain, _, _, _ = _brain([BOX_DONE, 'answer "The export button is boxed."\ndone "Showed it."\n'], step_done=0.9)
     result = asyncio.run(brain.run("the export button, please"))
-    feedback = brain.provider.calls[1]["messages"][1].content
+    feedback = brain.provider.calls[1]["messages"][-1].content
     assert "If the task only asked to show it, say so with answer and done" in feedback
     assert "do it with click, type or press" in feedback
     # The model said so with answer and done: the drawing is the reply.
@@ -799,7 +799,6 @@ def test_a_check_that_fails_counts_the_send(monkeypatch, platform, opener):
 
 @pytest.mark.parametrize("platform, opener", OPENERS)
 def test_an_unknown_platform_counts_the_send(monkeypatch, platform, opener):
-
     turn = f'{opener}\ntype "Running late"\npress return\n'
     brain, _, asked, _ = _opener_brain(monkeypatch, platform, [turn, turn.replace("late", "later")])
     monkeypatch.setattr(loop, "resolve_platform", lambda p: "plan9")
@@ -1021,7 +1020,6 @@ def test_a_line_break_with_unknown_focus_asks_and_still_counts_as_a_send():
 
 
 def test_a_mail_body_check_that_fails_counts_the_send(monkeypatch):
-
     class Broken:
         def search(self, text):
             raise RuntimeError("cannot read the app name")

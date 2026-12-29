@@ -50,7 +50,7 @@ def run(*replies, max_turns=4):
 
 def turn_of(call) -> str:
     """The "Turn N of M" the planner was told in that call."""
-    text = call["messages"][1].content
+    text = call["messages"][-1].content
     return text[text.rindex("Turn ") :].split(".")[0]
 
 
@@ -69,7 +69,7 @@ def test_an_unreadable_reply_before_any_line_is_planned_once_more():
     assert result.status != "error", result.error
     # The same turn again, with the reason; it does not use up a turn.
     assert turn_of(provider.calls[0]) == turn_of(provider.calls[1]) == "Turn 1 of 1"
-    note = provider.calls[1]["messages"][1].content
+    note = provider.calls[1]["messages"][-1].content
     assert "could not be read by the model server" in note and "plain command lines" in note
     assert result.turns == 1
 

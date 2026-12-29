@@ -713,7 +713,7 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
     assert [c["line"] for c in cmds][:1] == ["press cmd+t"] and all(c["mode"] == "dry-run" for c in cmds)
     prompt = planner.calls[0]["messages"][0].content
     assert "the user speaks Spanish" in prompt
-    assert planner.calls[0]["messages"][1].content.startswith(f"Task: {SPANISH}")
+    assert planner.calls[0]["messages"][-1].content.startswith(f"Task: {SPANISH}")
     assert offline == []
 
 

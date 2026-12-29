@@ -1252,10 +1252,7 @@ mod tests {
             }
         );
         assert_eq!(parse("media.next").unwrap(), Line::MediaNext { player: None });
-        assert_eq!(
-            parse("media.previous").unwrap(),
-            Line::MediaPrevious { player: None }
-        );
+        assert_eq!(parse("media.previous").unwrap(), Line::MediaPrevious { player: None });
         assert_eq!(
             parse(r#"media.seek -10.5 "vlc""#).unwrap(),
             Line::MediaSeek {
@@ -1263,7 +1260,13 @@ mod tests {
                 player: Some("vlc".into())
             }
         );
-        assert_eq!(parse("media.seek 30").unwrap(), Line::MediaSeek { seconds: 30.0, player: None });
+        assert_eq!(
+            parse("media.seek 30").unwrap(),
+            Line::MediaSeek {
+                seconds: 30.0,
+                player: None
+            }
+        );
         assert_eq!(parse("window.list").unwrap(), Line::WindowList);
         assert_eq!(
             parse(r#"window.focus "Dolphin""#).unwrap(),

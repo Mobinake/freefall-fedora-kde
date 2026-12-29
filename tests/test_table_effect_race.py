@@ -78,7 +78,7 @@ def run(
 
     brain.executor.execute = execute
     result = asyncio.run(brain.run(task))
-    second = planner.calls[1]["messages"][1].content if len(planner.calls) > 1 else ""
+    second = planner.calls[1]["messages"][-1].content if len(planner.calls) > 1 else ""
     judged = [c["text"] for c in decider.calls if "step_done" in c["questions"]]
     return result, planner, second, judged
 

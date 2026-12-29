@@ -48,7 +48,7 @@ def test_background_refusal_on_windows_does_not_suggest_open(monkeypatch):
     )
     brain.cfg.dry_run = False
     asyncio.run(brain.run("switch to Notepad"))
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     refusal = next(line for line in ctx2.splitlines() if "refused: in Background mode" in line)
     assert "open" not in refusal.split("refused:")[1]
 
@@ -73,7 +73,7 @@ def test_background_refuses_spotlight_and_skips_the_rest_of_the_turn(monkeypatch
     # Nothing from the Spotlight turn reached the app, and its done was not taken.
     assert backend.posted == []
     assert result.status == "done" and result.turns == 2
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "refused: in Background mode" in ctx2 and 'open "App Name"' in ctx2
     assert "(skipped: an earlier line was refused)" in ctx2
 
@@ -104,7 +104,7 @@ def test_done_after_open_is_refused_while_another_app_is_in_front():
     brain.frontmost_app = lambda: "Safari"
     result = asyncio.run(brain.run("open Google Chrome"))
     assert result.status == "unverified" and result.verified_p == 0.0
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert '"Google Chrome" is not in front (the frontmost app is "Safari")' in ctx2
 
 

@@ -227,7 +227,7 @@ def run(after, *, early=None, p=0.95):
 
 
 def told(planner):
-    return "\n".join(c["messages"][1].content for c in planner.calls[1:])
+    return "\n".join(c["messages"][-1].content for c in planner.calls[1:])
 
 
 def test_a_written_done_on_a_15_minute_timer_is_sent_back_then_ends_not_done():

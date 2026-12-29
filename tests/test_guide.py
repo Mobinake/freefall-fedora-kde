@@ -227,7 +227,7 @@ def test_a_turn_of_only_refused_lines_gets_another_turn():
     result = asyncio.run(brain.run("search for Jev"))
     assert result.status == "done" and result.turns == 2
     assert rec.seen == ['say "Click the field at the top."', "point 40 18"]
-    second = brain.provider.calls[1]["messages"][1].content
+    second = brain.provider.calls[1]["messages"][-1].content
     assert "refused: Guide mode never acts" in second
 
 
@@ -316,7 +316,7 @@ def test_where_do_i_search_points_at_the_search_field(monkeypatch):
                 await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             assert c["line"] == "point #2" and c["element"]["n"] == 2
             await until(ws, "task.updated", state="done")
-            follow = planner.calls[1]["messages"][1].content
+            follow = planner.calls[1]["messages"][-1].content
             assert "User asked: 'where do I search'" in follow and "Type your search" in follow
 
     asyncio.run(run())

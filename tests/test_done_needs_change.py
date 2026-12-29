@@ -45,7 +45,7 @@ def test_the_1297_run_ends_not_done(verify_done):
     assert "click 102 390 left changed nothing on screen" in result.error
     assert "not done" in result.error
     # The model was told after the first done, and why.
-    assert "done is accepted only after an action that changes the screen" in provider.calls[1]["messages"][1].content
+    assert "done is accepted only after an action that changes the screen" in provider.calls[1]["messages"][-1].content
 
 
 @pytest.mark.parametrize(
@@ -168,7 +168,7 @@ def test_a_type_that_shows_nothing_on_screen_is_not_done():
     assert result.status == "no_effect", result
     assert result.error.startswith("type [redacted] changed nothing on screen")
     assert "KIEMTRA" not in result.error and "private" not in result.error
-    assert "the text did not appear anywhere on screen" in provider.calls[1]["messages"][1].content
+    assert "the text did not appear anywhere on screen" in provider.calls[1]["messages"][-1].content
 
 
 def test_a_type_that_shows_up_is_done_as_before():

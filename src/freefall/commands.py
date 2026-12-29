@@ -55,28 +55,32 @@ CLIPBOARD_VERBS = frozenset({"clipboard.read", "clipboard.write"})
 OS_VERBS = MEDIA_VERBS | WINDOW_VERBS | CLIPBOARD_VERBS
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
 INK_VERBS = draw.DRAW_VERBS
-VERBS = {
-    "move",
-    "click",
-    "double",
-    "drag",
-    "scroll",
-    "type",
-    "press",
-    "hold",
-    "release",
-    "wait",
-    "inspect",
-    "say",
-    "done",
-    "task",
-    "note",
-    "point",
-    "focus",
-    "open",
-    "ink",
-    "copy",
-} | INK_VERBS | OS_VERBS
+VERBS = (
+    {
+        "move",
+        "click",
+        "double",
+        "drag",
+        "scroll",
+        "type",
+        "press",
+        "hold",
+        "release",
+        "wait",
+        "inspect",
+        "say",
+        "done",
+        "task",
+        "note",
+        "point",
+        "focus",
+        "open",
+        "ink",
+        "copy",
+    }
+    | INK_VERBS
+    | OS_VERBS
+)
 VERB_ALIASES = {
     "doubleclick": "double",
     "double_click": "double",

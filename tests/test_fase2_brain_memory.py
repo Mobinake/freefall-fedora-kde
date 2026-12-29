@@ -36,7 +36,9 @@ from freefall.tasks import TaskStore
 from freefall.types import Frame
 
 
-def _make_jpeg(width: int = 1920, height: int = 1080, *, quality: int = 75, marker_xy: tuple[int, int] | None = None) -> bytes:
+def _make_jpeg(
+    width: int = 1920, height: int = 1080, *, quality: int = 75, marker_xy: tuple[int, int] | None = None
+) -> bytes:
     img = Image.new("RGB", (width, height), (36, 48, 64))
     draw = ImageDraw.Draw(img)
     for x in range(0, width, 160):
@@ -149,27 +151,39 @@ def test_should_attach_before_crop_rules():
     assert not should_attach_before_crop(None)
     # Spatial action with empty / <3% change -> True
     assert should_attach_before_crop(
-        TurnRecord(turn=1, actions=["click 400 300"], outcome="no_change", last_spatial_xy=(400, 300), changed_area_ratio=0.0)
+        TurnRecord(
+            turn=1, actions=["click 400 300"], outcome="no_change", last_spatial_xy=(400, 300), changed_area_ratio=0.0
+        )
     )
     assert should_attach_before_crop(
-        TurnRecord(turn=1, actions=["double 400 300"], outcome="small", last_spatial_xy=(400, 300), changed_area_ratio=0.029)
+        TurnRecord(
+            turn=1, actions=["double 400 300"], outcome="small", last_spatial_xy=(400, 300), changed_area_ratio=0.029
+        )
     )
     assert should_attach_before_crop(
-        TurnRecord(turn=1, actions=["drag 10 10 50 50"], outcome="small", last_spatial_xy=(10, 10), changed_area_ratio=0.01)
+        TurnRecord(
+            turn=1, actions=["drag 10 10 50 50"], outcome="small", last_spatial_xy=(10, 10), changed_area_ratio=0.01
+        )
     )
     assert should_attach_before_crop(
         TurnRecord(turn=1, actions=["move 10 10"], outcome="small", last_spatial_xy=(10, 10), changed_area_ratio=0.01)
     )
     assert should_attach_before_crop(
-        TurnRecord(turn=1, actions=["scroll 10 10 0 100"], outcome="small", last_spatial_xy=(10, 10), changed_area_ratio=0.02)
+        TurnRecord(
+            turn=1, actions=["scroll 10 10 0 100"], outcome="small", last_spatial_xy=(10, 10), changed_area_ratio=0.02
+        )
     )
     # >= 3% change -> False
     assert not should_attach_before_crop(
-        TurnRecord(turn=1, actions=["click 400 300"], outcome="big", last_spatial_xy=(400, 300), changed_area_ratio=0.03)
+        TurnRecord(
+            turn=1, actions=["click 400 300"], outcome="big", last_spatial_xy=(400, 300), changed_area_ratio=0.03
+        )
     )
     # Unknown ratio -> False
     assert not should_attach_before_crop(
-        TurnRecord(turn=1, actions=["click 400 300"], outcome="unknown", last_spatial_xy=(400, 300), changed_area_ratio=None)
+        TurnRecord(
+            turn=1, actions=["click 400 300"], outcome="unknown", last_spatial_xy=(400, 300), changed_area_ratio=None
+        )
     )
     # Missing coordinates -> False
     assert not should_attach_before_crop(
@@ -315,7 +329,9 @@ def test_config_cwd_refuses_os_capability_flags(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     for f in fields(Config):
         monkeypatch.delenv(f"FREEFALL_{f.name.upper()}", raising=False)
-    (tmp_path / "freefall.toml").write_text("can_media = true\ncan_window = true\ncan_clipboard = true\n", encoding="utf-8")
+    (tmp_path / "freefall.toml").write_text(
+        "can_media = true\ncan_window = true\ncan_clipboard = true\n", encoding="utf-8"
+    )
     cfg = load_config()
     assert cfg.can_media is False
     assert cfg.can_window is False

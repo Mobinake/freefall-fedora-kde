@@ -70,7 +70,7 @@ def test_a_number_written_after_the_layout_change_acts_on_this_turns_element(mon
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await ack(ws, c)
             await until(ws, "task.updated", state="done")
-            text = planner.calls[2]["messages"][1].content
+            text = planner.calls[2]["messages"][-1].content
             # The model sees what its number pressed, and where Exposure is now.
             assert '#2 group "Histogram" was pressed (ok)' in text
             assert '#5 slider "Exposure"' in text and '#2 group "Histogram"' in text
@@ -100,7 +100,7 @@ def test_a_number_planned_before_the_layout_change_keeps_its_table_and_replans(m
             assert c["line"] == 'done "replanned"' and c["seq"] >= 18
             await ack(ws, c)
             await until(ws, "task.updated", state="done")
-            text = planner.calls[1]["messages"][1].content
+            text = planner.calls[1]["messages"][-1].content
             assert "stale_target" in text and '#5 slider "Exposure"' in text
 
     asyncio.run(run())
@@ -157,6 +157,6 @@ def test_a_turn_whose_table_read_is_late_still_names_the_older_table(monkeypatch
             assert c["line"] == 'done "replanned"'
             await ack(ws, c)
             await until(ws, "task.updated", state="done")
-            assert '#5 slider "Exposure"' in planner.calls[2]["messages"][1].content
+            assert '#5 slider "Exposure"' in planner.calls[2]["messages"][-1].content
 
     asyncio.run(run())

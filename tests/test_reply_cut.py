@@ -39,7 +39,7 @@ def test_the_finished_line_runs_and_the_cut_line_does_not():
     brain, backend, logged = _run("click 640 300\nclick 640 3")
     assert _clicks(backend) == 1
     assert ("reply_cut", {"turn": 1, "raw": "click 640 3"}) in logged
-    told = brain.provider.calls[1]["messages"][1].content
+    told = brain.provider.calls[1]["messages"][-1].content
     assert "cut off at the token limit" in told and "'click 640 3' did not run" in told
     assert "no valid command lines" not in told
 
@@ -47,7 +47,7 @@ def test_the_finished_line_runs_and_the_cut_line_does_not():
 def test_a_reply_cut_before_any_newline_runs_nothing():
     brain, backend, _ = _run("click 640 3")
     assert _clicks(backend) == 0
-    told = brain.provider.calls[1]["messages"][1].content
+    told = brain.provider.calls[1]["messages"][-1].content
     assert "cut off at the token limit" in told and "no valid command lines" not in told
 
 

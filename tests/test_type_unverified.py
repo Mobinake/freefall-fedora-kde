@@ -152,6 +152,6 @@ def test_the_planner_is_told_an_unverified_type_is_not_proof(monkeypatch):
                         return
 
     asyncio.run(run())
-    turn2 = planner.calls[1]["messages"][1].content
+    turn2 = planner.calls[1]["messages"][-1].content
     assert 'type "hello" (sent, not verified (read_failed))' in turn2
     assert "could not be read back, so it is not known that the text arrived" in turn2

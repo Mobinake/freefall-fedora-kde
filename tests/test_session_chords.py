@@ -71,7 +71,7 @@ def test_a_lock_chord_is_refused_with_the_rest_of_its_turn(monkeypatch, mode):
     result = asyncio.run(brain.run("lock the screen"))
     assert backend.posted == []
     assert result.turns == 2
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "ctrl+cmd+q refused" in ctx2
     assert "(skipped: an earlier line was refused)" in ctx2
 
@@ -88,6 +88,6 @@ def test_private_drive_feedback_off_macos_does_not_claim_keys_go_to_the_app(monk
     )
     brain.cfg.dry_run = False
     asyncio.run(brain.run("open the run box"))
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "refused: in Private mode system shortcuts and screenshots are not sent" in ctx2
     assert "keys go only to the shared app" not in ctx2

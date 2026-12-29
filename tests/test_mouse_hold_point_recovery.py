@@ -224,7 +224,7 @@ def test_a_move_cut_by_an_interrupt_gives_the_next_turns_hold_no_point(reason):
     asyncio.run(brain.run("select the height on the page"))
     assert len(provider.calls) == 3, printed
     # Turn 2's bare hold was refused for having no point; turn 3 moved first.
-    assert MOVE_FIRST in provider.calls[2]["messages"][1].content
+    assert MOVE_FIRST in provider.calls[2]["messages"][-1].content
     assert any("hold mouse needs a move or click first" in line for line in printed), printed
 
 

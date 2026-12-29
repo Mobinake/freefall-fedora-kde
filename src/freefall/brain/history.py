@@ -68,8 +68,10 @@ def format_turn_outcome(
     if errors:
         parts.extend(f"error={e}" for e in errors)
     ratio = area_ratio if area_ratio is not None else changed_area_ratio(changed_rect, width, height)
-    if isinstance(changed_rect, list) and len(changed_rect) == 4 and all(
-        isinstance(v, (int, float)) and not isinstance(v, bool) for v in changed_rect
+    if (
+        isinstance(changed_rect, list)
+        and len(changed_rect) == 4
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in changed_rect)
     ):
         coords = ",".join(str(int(round(v))) for v in changed_rect)
         pct = f" ({(ratio or 0.0) * 100:.1f}%)" if ratio is not None else ""
@@ -156,7 +158,9 @@ def make_before_crop(
     """Crop a clamped `size x size` JPEG box centered around `(x, y)` from `prev_frame`."""
     if prev_frame is None or not prev_frame.jpeg or xy is None or size <= 0:
         return None
-    if len(xy) != 2 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in xy):
+    if len(xy) != 2 or not all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in xy
+    ):
         return None
     try:
         with Image.open(BytesIO(prev_frame.jpeg)) as img:

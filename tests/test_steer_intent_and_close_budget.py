@@ -293,7 +293,7 @@ def test_midflight_steer_replaces_task_in_place_without_session_restart(monkeypa
         assert len(sr_calls) == 1
         assert sr_calls[0]["images"] == 0
 
-        turn2_ctx = brain.provider.calls[1]["messages"][1].content
+        turn2_ctx = brain.provider.calls[1]["messages"][-1].content
         assert "Task: Open Calculator instead" in turn2_ctx
         assert "LIVE USER UPDATE" not in turn2_ctx
         assert "ctrl+w" not in turn2_ctx
@@ -332,7 +332,7 @@ def test_midflight_steer_below_or_equal_half_stays_steer_and_aligns_verifier(mon
     assert brain._judged_task() == "Close window\nLive user updates: also click Save"
     assert brain.gate.request == "Close window"
 
-    turn2_ctx = provider.calls[1]["messages"][1].content
+    turn2_ctx = provider.calls[1]["messages"][-1].content
     assert "Task: Close window" in turn2_ctx
     assert "LIVE USER UPDATE" in turn2_ctx
     assert "also click Save" in turn2_ctx
@@ -431,7 +431,7 @@ def test_close_budget_gates_second_close_and_preserves_non_mutating_commands(
         ]
         assert len(turn2_trailing) == 3
         assert all(t.extra.get("verdict") != "deny" for t in turn2_trailing)
-        turn3_ctx = provider.calls[2]["messages"][1].content
+        turn3_ctx = provider.calls[2]["messages"][-1].content
         assert "close" in turn3_ctx.lower()
 
     if isinstance(decider, FakeDecider):
@@ -556,8 +556,8 @@ def test_six_mutating_actions_cap_per_turn(monkeypatch):
     assert capped.extra.get("action_capped") is True
     assert brain.said == ["after cap"]
     assert (
-        "observe" in provider.calls[1]["messages"][1].content.lower()
-        or "screen" in provider.calls[1]["messages"][1].content.lower()
+        "observe" in provider.calls[1]["messages"][-1].content.lower()
+        or "screen" in provider.calls[1]["messages"][-1].content.lower()
     )
 
 
@@ -630,7 +630,7 @@ def test_steer_arriving_during_steer_replaces_decide_is_not_lost(monkeypatch):
         brain._settle = steer_then_race
         result = await brain.run("Initial task")
         assert result.status == "done"
-        turn2_ctx = provider.calls[1]["messages"][1].content
+        turn2_ctx = provider.calls[1]["messages"][-1].content
         assert "also set dark mode" in turn2_ctx or "also set dark mode" in brain.transcript
 
     asyncio.run(run())

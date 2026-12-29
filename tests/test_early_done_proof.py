@@ -535,7 +535,7 @@ def test_a_written_done_that_looks_unfinished_goes_back_to_the_planner_once():
     sent = [f for k, f in events if k == "done_sent_back"]
     assert len(sent) == 1 and "no line of this run saved" in sent[0]["reason"]
     assert result.status == "unverified" and "no line of this run saved" in result.error, result
-    assert "no line of this run saved" in provider.calls[-1]["messages"][1].content
+    assert "no line of this run saved" in provider.calls[-1]["messages"][-1].content
 
 
 def _play_run(after_send_back, first_why=None, at_send_back=None):
