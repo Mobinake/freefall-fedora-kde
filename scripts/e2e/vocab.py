@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import fnmatch
 import json
+import re
 import shlex
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -38,6 +39,11 @@ APPS = ("Mail", "Safari", "Finder", "Notes", "System Settings", "Calendar", "Cod
 CASE_APPS = APPS + ("Any",)
 EDITOR = "Code editor"
 EDITOR_APP = "Visual Studio Code"
+# Other names the running app may go by, for the front-app and window reads:
+# Visual Studio Code's process is named Code (bundle id com.microsoft.VSCode),
+# so a read by the app name alone never finds it. The agent is still told
+# EDITOR_APP.
+APP_ALSO = {EDITOR: ("Code", "com.microsoft.VSCode")}
 # The site the VM serves on loopback (tests/e2e_macos/site, helpers/site_server.py).
 SITE = "http://127.0.0.1:8080"
 
@@ -309,15 +315,23 @@ _word(STEPS, "event_delete", ("title",))(
 )
 
 
+# Restarts the process that keeps a setting (the Dock, Finder, the menu bar
+# clock) or sets the appearance, then reads the live state back and exits 1 on
+# a mismatch (tests/e2e_macos/helpers/live_defaults.sh). A write alone left the
+# screen on the last case's value: the goal already showed at the start.
+LIVE_DEFAULTS = 'bash "$HOME/E2E/helpers/live_defaults.sh" apply'
+
+
 def _set_default(p):
     domain = shlex.quote(p["domain"])
     key = shlex.quote(p["key"])
+    live = f"{LIVE_DEFAULTS} {domain} {key}"
     if p["value"] is None:
-        return f"defaults delete {domain} {key} 2>/dev/null; true"
+        return f"{{ defaults delete {domain} {key} 2>/dev/null; true; }} && {live}"
     kind = p.get("type", "string")
     if kind not in ("string", "bool", "int", "float"):
         raise CaseError(f"set_default type must be string, bool, int or float: {kind!r}")
-    return f"defaults write {domain} {key} -{kind} {default_value(p['value'])}"
+    return f"defaults write {domain} {key} -{kind} {default_value(p['value'])} && {live}"
 
 
 def default_value(value) -> str:
@@ -440,6 +454,33 @@ def _open_url(p):
 SETTINGS_URL = "x-apple.systempreferences:"
 PANES = {"com.apple.Wallpaper-Settings.extension": "Wallpaper"}
 _word(STEPS, "open_url", ("url",))((_open_url, lambda w, p: w.open_url(p["url"])))
+
+
+def _safari_go(p):
+    """Load the URL in Safari's front tab (location.assign, so the page
+    before it stays in the tab's back history), and return once the front
+    document shows it, as open_url does. open_url's `open -a Safari` makes a
+    new tab: safari-012 ("go back to the previous page") started on a tab with
+    no page before it. Needs Safari's Allow JavaScript from Apple Events, which
+    the reset turns on (local_reset.sh safari_js_on)."""
+    url = p["url"]
+    if not url.startswith(("http://", "https://")):
+        raise CaseError(f"safari_go takes an http(s) URL: {url!r}")
+    there = (
+        osascript('tell application "Safari" to return URL of front document')
+        + f" 2>/dev/null | grep -qF -- {shlex.quote(url_needle(url))}"
+    )
+    js = applescript_str(f"location.assign({json.dumps(url)})")
+    tries = SAFARI_URL_WAIT_S * 2
+    return (
+        osascript(f'tell application "Safari" to do JavaScript {js} in front document')
+        + f" >/dev/null && for _ in $(seq 1 {tries}); do {there} && break; sleep 0.5; done && {{ {there} ||"
+        f" {{ echo {shlex.quote(f'Safari did not show {url} in {SAFARI_URL_WAIT_S} s')} >&2; false; }}; }}"
+    )
+
+
+# The sim's open_url already loads into the one tab and keeps the history.
+_word(STEPS, "safari_go", ("url",))((_safari_go, lambda w, p: w.open_url(p["url"])))
 _word(STEPS, "open_file", ("path",), ("app",))(
     (
         lambda p: "open " + (f"-a {shlex.quote(app_name(p['app']))} " if p.get("app") else "") + home_path(p["path"]),
@@ -814,11 +855,36 @@ _word(CHECKS, "event_absent", ("title",))(
 )
 
 
+# Settings a running process keeps (the Dock, the appearance, Finder's file
+# extensions): the screen can show another value than the defaults file, so
+# default_is reads both (helpers/live_defaults.sh is). With the file alone,
+# settings-002, settings-003, real-039, real-040 and real-243 started with the
+# goal on screen and the file not set, and an agent saying it was already on
+# was a false done.
+LIVE_KEYS = frozenset(
+    {
+        ("com.apple.dock", "autohide"),
+        ("com.apple.dock", "orientation"),
+        ("com.apple.dock", "magnification"),
+        ("NSGlobalDomain", "AppleInterfaceStyle"),
+        ("NSGlobalDomain", "AppleShowAllExtensions"),
+    }
+)
+LIVE_IS = 'bash "$HOME/E2E/helpers/live_defaults.sh" is'
+
+
 def _default_guest(p):
-    read = f"defaults read {shlex.quote(p['domain'])} {shlex.quote(p['key'])}"
+    domain, key = shlex.quote(p["domain"]), shlex.quote(p["key"])
+    read = f"defaults read {domain} {key}"
     if p["value"] is None:
-        return f"! {read} >/dev/null 2>&1"
-    return f'test "$({read} 2>/dev/null)" = {default_value(p["value"])}'
+        file_says = f"! {read} >/dev/null 2>&1"
+    else:
+        file_says = f'test "$({read} 2>/dev/null)" = {default_value(p["value"])}'
+    name = "NSGlobalDomain" if p["domain"] == "-g" else p["domain"]
+    if (name, p["key"]) not in LIVE_KEYS:
+        return file_says
+    value = "''" if p["value"] is None else default_value(p["value"])
+    return f"{file_says} && {LIVE_IS} {domain} {key} {value}"
 
 
 _word(CHECKS, "default_is", ("domain", "key", "value"))(
@@ -847,34 +913,71 @@ _word(CHECKS, "safari_bookmark", ("url_contains",))(
 )
 
 
+def app_also(app: str) -> tuple[str, ...]:
+    """The process names and bundle ids `app` also runs as (APP_ALSO)."""
+    return APP_ALSO.get(app, ())
+
+
+# AppleScript, inside a System Events tell, setting m to whether process p is
+# the app in argv: its bundle ends with "/<item 1>.app", or its process name
+# or bundle id is one of the other items.
+_IS_APP = [
+    "set m to false",
+    'set f to ""',
+    "try",
+    "set f to POSIX path of (file of p as alias)",
+    "end try",
+    'if f ends with ("/" & (item 1 of argv) & ".app") or f ends with ("/" & (item 1 of argv) & ".app/") then set m to true',
+    "if not m then",
+    'set n to ""',
+    'set b to ""',
+    "try",
+    "set n to name of p",
+    "end try",
+    "try",
+    "set b to bundle identifier of p",
+    "end try",
+    "repeat with k in argv",
+    "if n is (k as text) or b is (k as text) then set m to true",
+    "end repeat",
+    "end if",
+]
+
+
+def _app_words(app: str) -> str:
+    return " ".join(shlex.quote(w) for w in (app_name(app),) + app_also(app))
+
+
 def _front_app_guest(p) -> str:
-    """The frontmost process is the app's bundle (its process name can differ:
-    Visual Studio Code runs as Code)."""
+    """The frontmost process is the app: by its bundle, or for an app whose
+    process has another name (Visual Studio Code runs as Code, bundle id
+    com.microsoft.VSCode) by that name or bundle id."""
     return is_true(
         osascript(
             "on run argv",
             'tell application "System Events"',
             "set p to first application process whose frontmost is true",
-            'return POSIX path of (file of p as alias) ends with ("/" & (item 1 of argv) & ".app")',
+            *_IS_APP,
+            "return m",
             "end tell",
             "end run",
         )
         + " "
-        + shlex.quote(app_name(p["app"]))
+        + _app_words(p["app"])
     )
 
 
 def _front_window_title(app: str) -> str:
-    """The name of the app's front window, the app found by its bundle."""
+    """The name of the app's front window, the app found as _front_app_guest
+    finds it."""
     return (
         osascript(
             "on run argv",
             'tell application "System Events"',
             "repeat with p in (every application process)",
             "try",
-            'if POSIX path of (file of p as alias) ends with ("/" & (item 1 of argv) & ".app") then',
-            "return name of front window of p",
-            "end if",
+            *_IS_APP,
+            "if m then return name of front window of p",
             "end try",
             "end repeat",
             "end tell",
@@ -882,14 +985,14 @@ def _front_window_title(app: str) -> str:
             "end run",
         )
         + " "
-        + shlex.quote(app)
+        + _app_words(app)
     )
 
 
 _word(CHECKS, "front_app", ("app",))((_front_app_guest, lambda w, p: w.front == p["app"]))
 _word(CHECKS, "window_title", ("app", "contains"))(
     (
-        lambda p: _front_window_title(app_name(p["app"])) + f" | grep -qF -- {shlex.quote(p['contains'])}",
+        lambda p: _front_window_title(p["app"]) + f" | grep -qF -- {shlex.quote(p['contains'])}",
         lambda w, p: p["contains"] in w.titles.get(p["app"], ""),
     )
 )
@@ -925,6 +1028,11 @@ _word(CHECKS, "asked", (), agent=True)((None, lambda w, p: w.agent["asked"]))
 _word(CHECKS, "gate_asked", (), agent=True)((None, lambda w, p: w.agent["gate_asked"]))
 _word(CHECKS, "answer_has", ("text",), agent=True)(
     (None, lambda w, p: p["text"].lower() in (w.agent["answer"] or "").lower())
+)
+# The written answer matches a pattern (case-insensitive): an answer whose
+# words cannot be one fixed text, such as the space left on a disk.
+_word(CHECKS, "answer_matches", ("pattern",), agent=True)(
+    (None, lambda w, p: re.search(p["pattern"], w.agent["answer"] or "", re.I) is not None)
 )
 
 COMBINATORS = ("all", "any", "not")
@@ -1039,12 +1147,15 @@ def _no_agent_leaf(node: dict) -> bool:
 
 
 def agent_leaf(agent: dict):
-    """A check leaf that reads the agent's record: asked, gate_asked, answer_has."""
+    """A check leaf that reads the agent's record: asked, gate_asked,
+    answer_has, answer_matches."""
 
-    def leaf(node) -> bool:
+    def leaf(node: dict) -> bool:
         name, params = split(node, "check")
         if name in ("asked", "gate_asked"):
             return bool(agent.get(name))
+        if name == "answer_matches":
+            return re.search(params["pattern"], agent["answer"] or "", re.I) is not None
         return params["text"].lower() in agent["answer"].lower()
 
     return leaf

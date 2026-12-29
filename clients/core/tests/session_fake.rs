@@ -7,7 +7,7 @@ use freefall_client_core::backend::{AxAction, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding};
+use freefall_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
@@ -298,6 +298,9 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         brain.expect("confirm.reply"),
         json!({"confirm_id": "k1", "approved": false})
     );
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
     brain.say("ax.query", json!({"query_id": "q1"}));
     c.pump(T).unwrap();
     assert_eq!(
@@ -305,6 +308,55 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         json!({"query_id": "q1", "app": null, "elements": []})
     );
     assert!(h.ax_reads.borrow().is_empty());
+}
+
+#[test]
+fn private_query_maps_target_windows_from_the_last_frame() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    brain.say("ax.query", json!({"query_id": "before"}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("ax.result"),
+        json!({"query_id": "before", "app": "FixtureApp", "elements": []})
+    );
+
+    let visible = |owner, rect| WindowInfo {
+        owner,
+        rect,
+        on_screen: true,
+    };
+    *h.windows.borrow_mut() = vec![
+        visible(APP, [-20.0, 100.0, 120.0, 50.0]),
+        visible(APP, [552.0, 230.0, 80.0, 54.0]),
+        visible(TargetBinding { pid: 7, start_time: 1 }, [200.0, 120.0, 80.0, 80.0]),
+        visible(TargetBinding { start_time: 2, ..APP }, [320.0, 120.0, 80.0, 80.0]),
+    ];
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    let meta = brain.expect("media.frame.meta");
+    assert_eq!(meta["windows"], 2);
+    assert_eq!(meta["region"], json!([0.0, 92.0, 640.0, 200.0]));
+    brain.expect("ax.elements");
+
+    // A refused capture and a subsequent move cannot change the frame already sent.
+    h.windows.borrow_mut().clear();
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+    *h.windows.borrow_mut() = vec![visible(APP, [100.0, 100.0, 800.0, 500.0])];
+    brain.say("ax.query", json!({"query_id": "q1", "app": "Other"}));
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["frame"], json!([1280, 800]));
+    assert_eq!(res["windows"], json!([[0, 32, 200, 200], [1104, 552, 160, 216]]));
+
+    assert!(c.capture_once().unwrap());
+    assert!(brain.expect("client.state").get("frames_held").is_none());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert_eq!(brain.expect("ax.elements")["unchanged"], true);
+    brain.say("ax.query", json!({"query_id": "q2"}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["windows"], json!([[12, 12, 1255, 776]]));
 }
 
 #[test]

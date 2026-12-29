@@ -98,6 +98,16 @@ pub trait Launcher: Send {
     fn open(&self, target: &str) -> Result<String, String>;
 }
 
+/// What a typed text line's read-back told (`observed.verified`, public #3454).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedCheck {
+    /// A fresh read of the target control shows the typed text.
+    Verified,
+    /// The text went out, but nothing showed that it arrived; the reason is
+    /// `observed.unverified` (a short code, never field or typed text).
+    Unverified(&'static str),
+}
+
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
@@ -109,6 +119,12 @@ pub trait Input {
     /// launcher configured, `Ok(Some(opened))` on success.
     fn open_target(&mut self, _target: &str) -> Result<Option<String>, String> {
         Ok(None)
+    }
+    /// The read-back of the text the last `post` typed: `None` when it typed
+    /// none, when the target is a password field (never read), or when this
+    /// backend does not read typed text back. Taken once per post.
+    fn take_typed_check(&mut self) -> Option<TypedCheck> {
+        None
     }
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
