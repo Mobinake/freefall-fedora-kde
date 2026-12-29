@@ -41,16 +41,108 @@ pub fn role(name: &str) -> (&'static str, bool) {
     }
 }
 
+/// Numeric AtspiRole constants from `atspi-constants.h` (checked before
+/// localized `GetRoleName` strings so non-English desktop locales resolve
+/// controls accurately).
+pub const ROLE_ALERT: u32 = 2;
+pub const ROLE_CHECK_BOX: u32 = 7;
+pub const ROLE_CHECK_MENU_ITEM: u32 = 8;
+pub const ROLE_COMBO_BOX: u32 = 11;
+pub const ROLE_DIALOG: u32 = 16;
+pub const ROLE_FILE_CHOOSER: u32 = 19;
+pub const ROLE_FRAME: u32 = 22;
+pub const ROLE_ICON: u32 = 24;
+pub const ROLE_IMAGE: u32 = 26;
+pub const ROLE_LABEL: u32 = 28;
+pub const ROLE_LIST_ITEM: u32 = 30;
+pub const ROLE_MENU_ITEM: u32 = 33;
+pub const ROLE_PAGE_TAB: u32 = 37;
 /// ATSPI_ROLE_PASSWORD_TEXT in AtspiRole (the numeric role, checked as well
 /// as the name so a translated role name can not hide a password field).
 pub const ROLE_PASSWORD_TEXT: u32 = 40;
+pub const ROLE_PUSH_BUTTON: u32 = 43;
+pub const ROLE_RADIO_BUTTON: u32 = 44;
+pub const ROLE_RADIO_MENU_ITEM: u32 = 45;
+pub const ROLE_SLIDER: u32 = 51;
+pub const ROLE_SPIN_BUTTON: u32 = 53;
+pub const ROLE_TABLE_CELL: u32 = 56;
+pub const ROLE_TERMINAL: u32 = 60;
+pub const ROLE_TEXT: u32 = 61;
+pub const ROLE_TOGGLE_BUTTON: u32 = 62;
+pub const ROLE_WINDOW: u32 = 68;
+pub const ROLE_PARAGRAPH: u32 = 71;
+pub const ROLE_APPLICATION: u32 = 75;
+pub const ROLE_ENTRY: u32 = 78;
+pub const ROLE_HEADING: u32 = 81;
+pub const ROLE_LINK: u32 = 88;
+pub const ROLE_TABLE_ROW: u32 = 90;
+pub const ROLE_TREE_ITEM: u32 = 91;
+pub const ROLE_STATIC: u32 = 117;
 
-/// AtspiRole values of a dialog, an alert and a file chooser: containers
-/// whose title and text are the context of the buttons in them (checked as
-/// well as the role names, which can be translated).
-pub const ROLE_ALERT: u32 = 2;
-pub const ROLE_DIALOG: u32 = 16;
-pub const ROLE_FILE_CHOOSER: u32 = 19;
+/// Map an AT-SPI numeric role code first, falling back to `role(role_name)`
+/// when `code` is 0 or unrecognized.
+pub fn role_from_code(code: u32, role_name: &str) -> (&'static str, bool) {
+    match code {
+        ROLE_PASSWORD_TEXT => ("field", true),
+        ROLE_PUSH_BUTTON | ROLE_TOGGLE_BUTTON => ("button", false),
+        ROLE_TEXT | ROLE_ENTRY => ("field", false),
+        ROLE_TERMINAL => ("terminal", false),
+        ROLE_LINK => ("link", false),
+        ROLE_PAGE_TAB => ("tab", false),
+        ROLE_MENU_ITEM | ROLE_CHECK_MENU_ITEM | ROLE_RADIO_MENU_ITEM => ("menuitem", false),
+        ROLE_TABLE_CELL => ("cell", false),
+        ROLE_LIST_ITEM | ROLE_TABLE_ROW | ROLE_TREE_ITEM => ("row", false),
+        ROLE_CHECK_BOX => ("checkbox", false),
+        ROLE_RADIO_BUTTON => ("radio", false),
+        ROLE_COMBO_BOX => ("combobox", false),
+        ROLE_SLIDER | ROLE_SPIN_BUTTON => ("slider", false),
+        ROLE_LABEL | ROLE_STATIC | ROLE_PARAGRAPH | ROLE_HEADING => ("text", false),
+        ROLE_IMAGE | ROLE_ICON => ("image", false),
+        ROLE_FRAME | ROLE_WINDOW | ROLE_DIALOG => ("window", false),
+        _ => role(role_name),
+    }
+}
+
+/// Canonical untranslated AT-SPI role name for a numeric role code, used when
+/// populating `NodeInfo` from `org.a11y.atspi.Cache.GetItems` without an extra
+/// `GetRoleName` D-Bus roundtrip.
+pub fn role_name_hint(code: u32) -> &'static str {
+    match code {
+        ROLE_ALERT => "alert",
+        ROLE_CHECK_BOX => "check box",
+        ROLE_CHECK_MENU_ITEM => "check menu item",
+        ROLE_COMBO_BOX => "combo box",
+        ROLE_DIALOG => "dialog",
+        ROLE_FILE_CHOOSER => "file chooser",
+        ROLE_FRAME => "frame",
+        ROLE_ICON => "icon",
+        ROLE_IMAGE => "image",
+        ROLE_LABEL => "label",
+        ROLE_LIST_ITEM => "list item",
+        ROLE_MENU_ITEM => "menu item",
+        ROLE_PAGE_TAB => "page tab",
+        ROLE_PASSWORD_TEXT => "password text",
+        ROLE_PUSH_BUTTON => "push button",
+        ROLE_RADIO_BUTTON => "radio button",
+        ROLE_RADIO_MENU_ITEM => "radio menu item",
+        ROLE_SLIDER => "slider",
+        ROLE_SPIN_BUTTON => "spin button",
+        ROLE_TABLE_CELL => "table cell",
+        ROLE_TERMINAL => "terminal",
+        ROLE_TEXT => "text",
+        ROLE_TOGGLE_BUTTON => "toggle button",
+        ROLE_WINDOW => "window",
+        ROLE_PARAGRAPH => "paragraph",
+        ROLE_APPLICATION => "application",
+        ROLE_ENTRY => "entry",
+        ROLE_HEADING => "heading",
+        ROLE_LINK => "link",
+        ROLE_TABLE_ROW => "table row",
+        ROLE_TREE_ITEM => "tree item",
+        ROLE_STATIC => "static",
+        _ => "",
+    }
+}
 
 /// A dialog, alert or file chooser, by numeric role or role name. Web
 /// dialogs (role="dialog", role="alertdialog") map to these in browsers.
@@ -80,6 +172,7 @@ pub fn has_state(states: &[u32], bit: u32) -> bool {
 
 #[derive(Debug, Clone, Default)]
 pub struct Accessible {
+    pub role: u32,
     pub role_name: String,
     pub name: String,
     pub description: String,
@@ -101,7 +194,7 @@ pub struct Accessible {
 /// passes the application's binding (D-Bus connection pid plus /proc start
 /// time); the tree of any other application is never walked.
 pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
-    let (role, secure) = role(&a.role_name);
+    let (role, secure) = role_from_code(a.role, &a.role_name);
     AxNode {
         role: role.to_string(),
         title: some(&a.name),
@@ -301,16 +394,24 @@ impl Walk<'_> {
             return None;
         }
         let secure = info.secure();
-        let rect = info
-            .extents
-            .map(|e| to_frame(e, self.region, self.frame))
-            .unwrap_or([0, 0, 0, 0]);
+        // why: GTK4 on Wayland frequently reports [0, 0, 0, 0] (or non-positive
+        // dimensions) for wrapper/unmapped accessibles; zeroing degenerate
+        // rects lets element_table drop them while still walking children.
+        let rect = match info.extents {
+            Some(e) if e[2] > 0 && e[3] > 0 => {
+                let r = to_frame(e, self.region, self.frame);
+                if r[2] > 0 && r[3] > 0 { r } else { [0, 0, 0, 0] }
+            }
+            _ => [0, 0, 0, 0],
+        };
+        let degenerate_rect = rect[2] <= 0 || rect[3] <= 0;
+        let role_code = if secure { ROLE_PASSWORD_TEXT } else { info.role };
         let role_name = if secure {
             "password text".to_string()
         } else {
             info.role_name.clone()
         };
-        let (norm, _) = role(&role_name);
+        let (norm, _) = role_from_code(role_code, &role_name);
         // Password text: no Text call, no children, never listed.
         let text = if !secure && matches!(norm, "field" | "terminal") && info.has("Text") {
             self.src.text(obj, MAX_TEXT)
@@ -319,6 +420,7 @@ impl Walk<'_> {
         };
         let enabled = has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE);
         let mut a = Accessible {
+            role: role_code,
             role_name,
             name: info.name.clone(),
             description: info.description.clone(),
@@ -332,22 +434,26 @@ impl Walk<'_> {
         if secure {
             // Listed by role and frame only (focus #N, press #N, a confirmed
             // type #N); its children are never asked for.
+            if !degenerate_rect {
+                self.listed.push(Listed {
+                    role: SECURE_ROLE.to_string(),
+                    title: None,
+                    label: None,
+                    rect,
+                    obj: obj.clone(),
+                });
+            }
+            return Some(a);
+        }
+        if !degenerate_rect {
             self.listed.push(Listed {
-                role: SECURE_ROLE.to_string(),
-                title: None,
-                label: None,
+                role: norm.to_string(),
+                title: some(&a.name),
+                label: some(&a.description),
                 rect,
                 obj: obj.clone(),
             });
-            return Some(a);
         }
-        self.listed.push(Listed {
-            role: norm.to_string(),
-            title: some(&a.name),
-            label: some(&a.description),
-            rect,
-            obj: obj.clone(),
-        });
         for child in self.src.children(obj).unwrap_or_default() {
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
@@ -955,5 +1061,121 @@ pub mod tests {
             ..Default::default()
         };
         assert!(info.secure(), "the numeric role wins over a translated name");
+    }
+
+    #[test]
+    fn numeric_roles_resolve_spanish_localized_role_names() {
+        assert_eq!(role_from_code(ROLE_PUSH_BUTTON, "botón"), ("button", false));
+        assert_eq!(
+            role_from_code(ROLE_TOGGLE_BUTTON, "botón conmutador"),
+            ("button", false)
+        );
+        assert_eq!(
+            role_from_code(ROLE_CHECK_BOX, "casilla de verificación"),
+            ("checkbox", false)
+        );
+        assert_eq!(role_from_code(ROLE_PAGE_TAB, "pestaña"), ("tab", false));
+        assert_eq!(
+            role_from_code(ROLE_PASSWORD_TEXT, "campo de contraseña"),
+            ("field", true)
+        );
+        assert_eq!(role_from_code(ROLE_ENTRY, "entrada de texto"), ("field", false));
+        assert_eq!(role_from_code(ROLE_LINK, "enlace"), ("link", false));
+        assert_eq!(role_from_code(0, "push button"), ("button", false));
+
+        let mut bus = FakeBus::fixture();
+        bus.add(
+            obj(":1.5", "/es_btn"),
+            "botón",
+            ROLE_PUSH_BUTTON,
+            "Guardar",
+            [120, 260, 90, 28],
+            vec![],
+            None,
+        );
+        bus.add(
+            obj(":1.5", "/es_chk"),
+            "casilla de verificación",
+            ROLE_CHECK_BOX,
+            "Recordarme",
+            [120, 300, 120, 24],
+            vec![],
+            None,
+        );
+        bus.add(
+            obj(":1.5", "/es_tab"),
+            "pestaña",
+            ROLE_PAGE_TAB,
+            "General",
+            [220, 110, 90, 24],
+            vec![],
+            None,
+        );
+        bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.extend([
+            obj(":1.5", "/es_btn"),
+            obj(":1.5", "/es_chk"),
+            obj(":1.5", "/es_tab"),
+        ]);
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let (roots, listed) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        let role_of = |title: &str| {
+            table
+                .iter()
+                .find(|e| e.title.as_deref() == Some(title))
+                .map(|e| e.role.as_str())
+        };
+        assert_eq!(role_of("Guardar"), Some("button"));
+        assert_eq!(role_of("Recordarme"), Some("checkbox"));
+        assert_eq!(role_of("General"), Some("tab"));
+        assert!(find(&listed, "button", Some(&"Guardar".to_string()), None, [20, 160, 90, 28]).is_some());
+    }
+
+    #[test]
+    fn gtk4_degenerate_extents_do_not_emit_origin_coordinates_and_still_walk_children() {
+        let mut bus = FakeBus::fixture();
+        bus.add(
+            obj(":1.5", "/gtk4_wrapper"),
+            "push button",
+            ROLE_PUSH_BUTTON,
+            "Ghost",
+            [0, 0, 0, 0],
+            vec![obj(":1.5", "/gtk4_child")],
+            None,
+        );
+        bus.add(
+            obj(":1.5", "/gtk4_negative"),
+            "push button",
+            ROLE_PUSH_BUTTON,
+            "Negative",
+            [120, 120, -10, 20],
+            vec![],
+            None,
+        );
+        bus.add(
+            obj(":1.5", "/gtk4_child"),
+            "push button",
+            ROLE_PUSH_BUTTON,
+            "RealChild",
+            [140, 250, 80, 28],
+            vec![],
+            None,
+        );
+        bus.nodes
+            .get_mut(&obj(":1.5", "/w"))
+            .unwrap()
+            .1
+            .extend([obj(":1.5", "/gtk4_wrapper"), obj(":1.5", "/gtk4_negative")]);
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let (roots, listed) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        assert!(table.iter().all(|e| e.title.as_deref() != Some("Ghost")));
+        assert!(table.iter().all(|e| e.title.as_deref() != Some("Negative")));
+        assert!(table.iter().all(|e| e.w > 0 && e.h > 0));
+        assert!(listed.iter().all(|l| l.rect[2] > 0 && l.rect[3] > 0));
+        let child = table.iter().find(|e| e.title.as_deref() == Some("RealChild")).unwrap();
+        assert_eq!([child.x, child.y, child.w, child.h], [40, 150, 80, 28]);
     }
 }
