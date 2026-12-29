@@ -34,6 +34,7 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod clipboard;
 pub mod display;
 pub mod eis;
 pub mod evdev_monitor;
@@ -43,6 +44,7 @@ pub mod keysyms;
 pub mod kwin_windows;
 pub mod launcher;
 pub mod monitor;
+pub mod mpris;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
@@ -50,6 +52,7 @@ pub mod restore;
 pub mod stopfile;
 pub mod target;
 pub mod windows;
+pub mod wm;
 
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
@@ -904,11 +907,15 @@ mod linux {
     use crate::proc::ProcProbe;
     use crate::target::{self, Candidate};
 
-    /// Decorates any Linux `Input` backend with the shell-free desktop/URL launcher.
+    /// Decorates any Linux `Input` backend with the shell-free desktop/URL
+    /// launcher and native OS primitives (MPRIS2, WM, clipboard).
     struct LaunchableInput {
         inner: Box<dyn Input>,
         launcher: Box<dyn Launcher>,
+        os_state_cache: Option<(Instant, Option<freefall_client_core::protocol::OsState>)>,
     }
+
+    const OS_STATE_TTL: Duration = Duration::from_millis(300);
 
     impl Input for LaunchableInput {
         fn name(&self) -> &'static str {
@@ -918,7 +925,107 @@ mod linux {
             true
         }
         fn open_target(&mut self, target: &str) -> Result<Option<String>, String> {
+            self.os_state_cache = None;
             self.launcher.open(target).map(Some)
+        }
+        fn supports_os_primitives(&self) -> bool {
+            true
+        }
+        fn os_state(&mut self) -> Option<freefall_client_core::protocol::OsState> {
+            if let Some((at, ref cached)) = self.os_state_cache
+                && at.elapsed() < OS_STATE_TTL
+            {
+                return cached.clone();
+            }
+            let state = freefall_client_core::protocol::OsState {
+                active_window: wm::active_window(),
+                media: mpris::list_players(),
+                audio_active: mpris::audio_active(),
+            };
+            let result = if state.active_window.is_none() && state.media.is_empty() && state.audio_active.is_none() {
+                None
+            } else {
+                Some(state)
+            };
+            self.os_state_cache = Some((Instant::now(), result.clone()));
+            result
+        }
+        fn run_os_primitive(
+            &mut self,
+            op: &freefall_client_core::backend::OsPrimitive,
+        ) -> Result<serde_json::Value, String> {
+            use freefall_client_core::backend::OsPrimitive;
+            use serde_json::json;
+            match op {
+                OsPrimitive::MediaPlay { player } => {
+                    let p = mpris::play(player.as_deref())?;
+                    self.os_state_cache = None;
+                    Ok(json!({"via": "mpris", "action": "play", "player": p}))
+                }
+                OsPrimitive::MediaPause { player } => {
+                    let p = mpris::pause(player.as_deref())?;
+                    self.os_state_cache = None;
+                    Ok(json!({"via": "mpris", "action": "pause", "player": p}))
+                }
+                OsPrimitive::MediaNext { player } => {
+                    let p = mpris::next(player.as_deref())?;
+                    self.os_state_cache = None;
+                    Ok(json!({"via": "mpris", "action": "next", "player": p}))
+                }
+                OsPrimitive::MediaPrevious { player } => {
+                    let p = mpris::previous(player.as_deref())?;
+                    self.os_state_cache = None;
+                    Ok(json!({"via": "mpris", "action": "previous", "player": p}))
+                }
+                OsPrimitive::MediaSeek { seconds, player } => {
+                    let p = mpris::seek(*seconds, player.as_deref())?;
+                    self.os_state_cache = None;
+                    Ok(json!({"via": "mpris", "action": "seek", "player": p, "seconds": seconds}))
+                }
+                OsPrimitive::WindowList => {
+                    let windows: Vec<serde_json::Value> = wm::list_windows()
+                        .into_iter()
+                        .map(|w| {
+                            json!({
+                                "title": w.title,
+                                "wm_class": w.wm_class,
+                                "pid": w.pid,
+                                "active": w.active,
+                            })
+                        })
+                        .collect();
+                    Ok(json!({"via": "wm", "windows": windows}))
+                }
+                OsPrimitive::WindowFocus { query } => {
+                    let w = wm::focus_window(query)?;
+                    self.os_state_cache = None;
+                    Ok(json!({
+                        "via": "wm",
+                        "focused": {
+                            "title": w.title,
+                            "wm_class": w.wm_class,
+                            "pid": w.pid,
+                        }
+                    }))
+                }
+                OsPrimitive::ClipboardRead => {
+                    let r = clipboard::read()?;
+                    Ok(json!({
+                        "via": "clipboard",
+                        "text": r.text,
+                        "truncated": r.truncated,
+                        "chars": r.chars,
+                    }))
+                }
+                OsPrimitive::ClipboardWrite { text } => {
+                    let r = clipboard::write(text)?;
+                    Ok(json!({
+                        "via": "clipboard",
+                        "chars": r.chars,
+                        "bytes": r.bytes,
+                    }))
+                }
+            }
         }
         fn post(
             &mut self,
@@ -1000,6 +1107,7 @@ mod linux {
                     Box::new(LaunchableInput {
                         inner: Box::new(x11::XTestInput::new(x11::X11::connect()?)?),
                         launcher: Box::new(launcher::LinuxLauncher),
+                        os_state_cache: None,
                     })
                 } else {
                     Box::new(input::ElementsOnly)
@@ -1047,6 +1155,7 @@ mod linux {
                     Box::new(LaunchableInput {
                         inner: Box::new(portal_dbus::RemoteInput::new(session, target.is_some(), mouse_speed)),
                         launcher: Box::new(launcher::LinuxLauncher),
+                        os_state_cache: None,
                     })
                 } else {
                     Box::new(input::ElementsOnly)

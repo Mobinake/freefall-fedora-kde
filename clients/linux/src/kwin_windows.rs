@@ -27,6 +27,10 @@ pub struct KWinWindow {
     pub caption: String,
     /// Logical `[x, y, width, height]` in compositor global coordinates.
     pub rect: [f64; 4],
+    /// Process ID reported by KWin, when available.
+    pub pid: Option<u32>,
+    /// Whether this window is currently focused/active in KWin.
+    pub active: bool,
 }
 
 /// Whether `w` belongs to a password manager or system keyring dialog.
@@ -347,6 +351,8 @@ impl<'a> JsonParser<'a> {
         let mut resource_class = String::new();
         let mut caption = String::new();
         let mut rect = [0.0; 4];
+        let mut pid = None;
+        let mut active = false;
         self.skip_ws();
         if self.peek() != Some(b'}') {
             loop {
@@ -358,6 +364,17 @@ impl<'a> JsonParser<'a> {
                     "resourceClass" => resource_class = self.parse_string()?,
                     "caption" => caption = self.parse_string()?,
                     "rect" => rect = self.parse_rect()?,
+                    "pid" => {
+                        if self.bytes[self.pos..].starts_with(b"null") {
+                            self.pos += 4;
+                        } else {
+                            let v = self.parse_f64()?;
+                            if v.is_finite() && v > 0.0 && v <= u32::MAX as f64 {
+                                pid = Some(v as u32);
+                            }
+                        }
+                    }
+                    "active" => active = self.parse_bool()?,
                     _ => self.skip_value()?,
                 }
                 self.skip_ws();
@@ -376,6 +393,8 @@ impl<'a> JsonParser<'a> {
             resource_class,
             caption,
             rect,
+            pid,
+            active,
         })
     }
 
@@ -642,6 +661,7 @@ mod linux_query {
     var wins = stacked ? workspace.stackingOrder : (typeof workspace.windowList === "function" ? workspace.windowList() : []);
     var curDesk = workspace.currentDesktop;
     var curAct = workspace.currentActivity;
+    var aw = workspace.activeWindow || workspace.activeClient || null;
     var out = [];
     for (var i = 0; i < wins.length; i++) {{
         var w = wins[i];
@@ -666,7 +686,9 @@ mod linux_query {
         out.push({{
             resourceClass: String(w.resourceClass || ""),
             caption: String(w.caption || ""),
-            rect: [Number(g.x || 0), Number(g.y || 0), Number(g.width || 0), Number(g.height || 0)]
+            rect: [Number(g.x || 0), Number(g.y || 0), Number(g.width || 0), Number(g.height || 0)],
+            pid: (typeof w.pid === "number" && w.pid > 0) ? Math.floor(w.pid) : null,
+            active: (aw && w === aw) ? true : false
         }});
     }}
     callDBus("{dest}", "{REPORT_PATH}", "{REPORT_IFACE}", "Report", JSON.stringify({{stacked: stacked, windows: out}}));
@@ -675,7 +697,7 @@ mod linux_query {
         )
     }
 
-    fn query_via_kwin_dbus(started: Instant) -> Result<Vec<[f64; 4]>, String> {
+    fn query_windows_via_kwin_dbus(started: Instant) -> Result<(Vec<KWinWindow>, bool), String> {
         let conn = zbus::blocking::connection::Builder::session()
             .map_err(|e| e.to_string())?
             .method_timeout(QUERY_TIMEOUT)
@@ -763,8 +785,48 @@ mod linux_query {
             .map_err(|_| "KWin window query timed out".to_string())?;
         drop(guard);
 
-        let (windows, stacked) = parse_kwin_json(&payload)?;
+        parse_kwin_json(&payload)
+    }
+
+    fn query_via_kwin_dbus(started: Instant) -> Result<Vec<[f64; 4]>, String> {
+        let (windows, stacked) = query_windows_via_kwin_dbus(started)?;
         Ok(visible_password_manager_logical_rects(&windows, stacked))
+    }
+
+    struct CachedAllWindows {
+        at: Instant,
+        windows: Vec<KWinWindow>,
+    }
+
+    static ALL_WINDOWS_CACHE: Mutex<Option<CachedAllWindows>> = Mutex::new(None);
+
+    pub fn query_all_windows() -> Vec<KWinWindow> {
+        let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        if !is_kde_desktop(xdg.as_deref(), wayland.as_deref()) {
+            return Vec::new();
+        }
+        if let Ok(guard) = ALL_WINDOWS_CACHE.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.at.elapsed() < CACHE_TTL
+        {
+            return cached.windows.clone();
+        }
+        let started = Instant::now();
+        let windows = match query_windows_via_kwin_dbus(started) {
+            Ok((wins, _)) => wins,
+            Err(err) => {
+                log_failure_once(&err);
+                Vec::new()
+            }
+        };
+        if let Ok(mut guard) = ALL_WINDOWS_CACHE.lock() {
+            *guard = Some(CachedAllWindows {
+                at: Instant::now(),
+                windows: windows.clone(),
+            });
+        }
+        windows
     }
 
     fn run_kdotool(args: &[&str], deadline: Instant) -> Result<String, String> {
@@ -807,6 +869,8 @@ mod linux_query {
                     resource_class: class_name.trim().to_string(),
                     caption: caption.trim().to_string(),
                     rect,
+                    pid: None,
+                    active: false,
                 });
             }
         }
@@ -1040,6 +1104,18 @@ pub fn query_active_monitor_context() -> Option<KWinMonitorContext> {
     None
 }
 
+/// Query all visible KWin windows (including `pid` and `active` flags) on KDE
+/// Plasma Wayland (cached 250 ms, <= 150 ms budget).
+#[cfg(target_os = "linux")]
+pub fn query_all_windows() -> Vec<KWinWindow> {
+    linux_query::query_all_windows()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn query_all_windows() -> Vec<KWinWindow> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1125,8 @@ mod tests {
             resource_class: resource_class.into(),
             caption: caption.into(),
             rect,
+            pid: None,
+            active: false,
         }
     }
 
@@ -1111,8 +1189,8 @@ mod tests {
         let raw = r#"{
             "stacked": true,
             "windows": [
-                {"resourceClass": "kwalletd6", "caption": "KDE \"Wallet\"\nPrompt", "rect": [10.5, 20, 300.25, 200]},
-                {"resourceClass": "org.kde.konsole", "caption": "Shell \u00e1", "rect": [0, 0, 800, 600], "extra": {"ignored": [1, 2]}}
+                {"resourceClass": "kwalletd6", "caption": "KDE \"Wallet\"\nPrompt", "rect": [10.5, 20, 300.25, 200], "pid": 4242, "active": false},
+                {"resourceClass": "org.kde.konsole", "caption": "Shell \u00e1", "rect": [0, 0, 800, 600], "pid": null, "active": true, "extra": {"ignored": [1, 2]}}
             ]
         }"#;
         let (windows, stacked) = parse_kwin_json(raw).unwrap();
@@ -1121,7 +1199,11 @@ mod tests {
         assert_eq!(windows[0].resource_class, "kwalletd6");
         assert_eq!(windows[0].caption, "KDE \"Wallet\"\nPrompt");
         assert_eq!(windows[0].rect, [10.5, 20.0, 300.25, 200.0]);
+        assert_eq!(windows[0].pid, Some(4242));
+        assert!(!windows[0].active);
         assert_eq!(windows[1].caption, "Shell \u{00e1}");
+        assert_eq!(windows[1].pid, None);
+        assert!(windows[1].active);
     }
 
     #[test]
