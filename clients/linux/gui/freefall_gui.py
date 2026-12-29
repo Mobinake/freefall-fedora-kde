@@ -1939,6 +1939,34 @@ class SettingsDialog(QDialog):
         width_row.addWidget(self.max_width_spin)
         privacy_body.addLayout(width_row)
 
+        mouse_row = QHBoxLayout()
+        mouse_lbl = QLabel("Mouse Speed")
+        mouse_lbl.setObjectName("fieldLabel")
+        mouse_hint = QLabel("Drive cursor motion speed")
+        mouse_hint.setObjectName("muted")
+        mouse_col = QVBoxLayout()
+        mouse_col.setSpacing(1)
+        mouse_col.addWidget(mouse_lbl)
+        mouse_col.addWidget(mouse_hint)
+
+        self.mouse_speed_box = QComboBox()
+        for code, label in (
+            ("fast", "Fast (instant)"),
+            ("balanced", "Balanced (smooth)"),
+            ("deliberate", "Deliberate (slow)"),
+        ):
+            self.mouse_speed_box.addItem(label, code)
+        cur_speed = config_store.normalize_mouse_speed(
+            cfg.get("mouse_speed", config_store.DEFAULT_MOUSE_SPEED)
+        )
+        speed_idx = self.mouse_speed_box.findData(cur_speed)
+        self.mouse_speed_box.setCurrentIndex(speed_idx if speed_idx >= 0 else 0)
+        self.mouse_speed_box.setMinimumWidth(160)
+        mouse_row.addLayout(mouse_col)
+        mouse_row.addStretch()
+        mouse_row.addWidget(self.mouse_speed_box)
+        privacy_body.addLayout(mouse_row)
+
         pii_divider = QFrame()
         pii_divider.setFixedHeight(1)
         pii_divider.setStyleSheet("background-color: rgba(255, 255, 255, 18); border: none;")
@@ -2045,6 +2073,7 @@ class SettingsDialog(QDialog):
         self.gemini_key_input.textChanged.connect(lambda _t: self._refresh_section_summaries())
         self.remove_gemini_key_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
         self.max_width_spin.valueChanged.connect(lambda _v: self._refresh_section_summaries())
+        self.mouse_speed_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
         self.pii_checkbox.toggled.connect(lambda _c: self._refresh_section_summaries())
 
         if focus_key:
@@ -2093,7 +2122,10 @@ class SettingsDialog(QDialog):
         )
 
         pii_state = "On" if self.pii_checkbox.isChecked() else "Off"
-        self.privacy_section.set_summary(f"{self.max_width_spin.value()} px · PII {pii_state}")
+        speed_val = config_store.normalize_mouse_speed(self.mouse_speed_box.currentData())
+        self.privacy_section.set_summary(
+            f"{self.max_width_spin.value()} px · {speed_val} · PII {pii_state}"
+        )
 
     def _refit_dialog_height(self) -> None:
         content = self._scroll.widget()
@@ -2340,6 +2372,7 @@ class SettingsDialog(QDialog):
         tts_enabled = bool(self.tts_enabled_cb.isChecked())
         tts_rate = config_store.clamp_tts_rate(self.tts_rate_spin.value())
         max_width = int(self.max_width_spin.value())
+        mouse_speed = config_store.normalize_mouse_speed(self.mouse_speed_box.currentData())
         pii_redaction = "on" if self.pii_checkbox.isChecked() else "off"
         pii_model = self._selected_pii_model()
         pii_threshold = round(float(self.pii_threshold_spin.value()), 2)
@@ -2364,6 +2397,7 @@ class SettingsDialog(QDialog):
                 stt=stt,
                 stt_language=stt_language,
                 vad_backend=vad_backend,
+                mouse_speed=mouse_speed,
                 tts=tts,
                 tts_enabled=tts_enabled,
                 tts_rate=tts_rate,
@@ -2385,6 +2419,7 @@ class SettingsDialog(QDialog):
             "confirmations": confirm_active,
             "confirm_close": confirm_active,
             "max_width": max_width,
+            "mouse_speed": mouse_speed,
             "stt": stt,
             "stt_language": stt_language,
             "vad_backend": vad_backend,
@@ -2655,6 +2690,7 @@ class FreefallWindow(QWidget):
                 "confirmations": config_store.DEFAULT_CONFIRMATIONS,
                 "confirm_close": config_store.DEFAULT_CONFIRM_CLOSE,
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
+                "mouse_speed": config_store.DEFAULT_MOUSE_SPEED,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
                 "vad_backend": config_store.DEFAULT_VAD_BACKEND,
@@ -2695,6 +2731,11 @@ class FreefallWindow(QWidget):
     def _active_vad_backend(self) -> str:
         return config_store.normalize_vad_backend(
             self._cfg.get("vad_backend", config_store.DEFAULT_VAD_BACKEND)
+        )
+
+    def _active_mouse_speed(self) -> str:
+        return config_store.normalize_mouse_speed(
+            self._cfg.get("mouse_speed", config_store.DEFAULT_MOUSE_SPEED)
         )
 
     def _build_ui(self) -> None:
@@ -4819,6 +4860,8 @@ class FreefallWindow(QWidget):
             str(TASK_TIMEOUT_SECONDS),
             "--max-width",
             str(max_width),
+            "--mouse-speed",
+            self._active_mouse_speed(),
         ]
         if effective_mode == "drive":
             args.append("--drive-consent")
@@ -5879,6 +5922,8 @@ class FreefallWindow(QWidget):
             str(TASK_TIMEOUT_SECONDS),
             "--max-width",
             str(max_width),
+            "--mouse-speed",
+            self._active_mouse_speed(),
         ]
         if effective_mode == "drive":
             args.append("--drive-consent")
@@ -6814,6 +6859,7 @@ def main(argv: list[str] | None = None) -> int:
                 "provider": config_store.DEFAULT_PROVIDER,
                 "decider": config_store.DEFAULT_DECIDER,
                 "max_width": config_store.DEFAULT_MAX_WIDTH,
+                "mouse_speed": config_store.DEFAULT_MOUSE_SPEED,
                 "stt": config_store.DEFAULT_STT,
                 "stt_language": config_store.DEFAULT_STT_LANGUAGE,
                 "vad_backend": config_store.DEFAULT_VAD_BACKEND,

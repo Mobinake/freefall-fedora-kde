@@ -35,6 +35,7 @@
 pub mod atspi;
 pub mod ax;
 pub mod display;
+pub mod eis;
 pub mod frames;
 pub mod input;
 pub mod keysyms;
@@ -187,6 +188,10 @@ pub const DRIVE_CONSENT_USAGE: &str =
 /// Persistent multi-turn live session flag for GUI launchers.
 pub const STDIN_TASKS_USAGE: &str = "       [--stdin-tasks]  keep one session open for task/cancel/quit JSONL commands (requires --events-json and --confirm-stdin)";
 
+/// Pointer speed preset flag for drive mode.
+pub const MOUSE_SPEED_USAGE: &str =
+    "       [--mouse-speed fast|balanced|deliberate]  pointer motion speed in drive mode (default fast)";
+
 /// `freefall-linux stop`, after the flags in `--help`.
 pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on any desktop (or kill -USR1 <pid>)";
 
@@ -201,11 +206,12 @@ pub struct LinuxFlags {
     pub confirm_stdin: bool,
     pub drive_consent: bool,
     pub stdin_tasks: bool,
+    pub mouse_speed: input::MouseSpeed,
 }
 
 /// Take Linux-specific flags (`--max-width N`, `--events-json`,
-/// `--confirm-stdin`, `--drive-consent`, `--stdin-tasks`) out of `args` before
-/// passing the rest to the shared parser.
+/// `--confirm-stdin`, `--drive-consent`, `--stdin-tasks`, `--mouse-speed ...`)
+/// out of `args` before passing the rest to the shared parser.
 pub fn take_linux_flags(args: Vec<String>) -> Result<(Vec<String>, LinuxFlags), String> {
     let mut rest = Vec::with_capacity(args.len());
     let mut flags = LinuxFlags::default();
@@ -226,6 +232,11 @@ pub fn take_linux_flags(args: Vec<String>) -> Result<(Vec<String>, LinuxFlags), 
                         )
                     })?;
                 flags.max_width = Some(w);
+            }
+            "--mouse-speed" => {
+                let value = it.next().ok_or("--mouse-speed needs a value")?;
+                flags.mouse_speed =
+                    input::MouseSpeed::parse(&value).ok_or("--mouse-speed must be fast, balanced, or deliberate")?;
             }
             "--events-json" => flags.events_json = true,
             "--confirm-stdin" => flags.confirm_stdin = true,
@@ -501,7 +512,7 @@ fn emit_json(ev: &LiveEvent) {
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
-    run_real_with_io(a, RunIo::default(), None, None, output)
+    run_real_with_io(a, RunIo::default(), None, None, input::MouseSpeed::default(), output)
 }
 
 fn run_real_with_io(
@@ -509,9 +520,10 @@ fn run_real_with_io(
     io: RunIo,
     stdin_ctl: Option<&StdinControl>,
     stdin_monitor: Option<ChannelMonitor>,
+    mouse_speed: input::MouseSpeed,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
-    let real = real_backends(a.mode, a.private.as_deref())?;
+    let real = real_backends_with_speed(a.mode, a.private.as_deref(), mouse_speed)?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
         output(line);
@@ -586,6 +598,7 @@ pub fn main() -> i32 {
             println!("{CONFIRM_STDIN_USAGE}");
             println!("{DRIVE_CONSENT_USAGE}");
             println!("{STDIN_TASKS_USAGE}");
+            println!("{MOUSE_SPEED_USAGE}");
             println!("{STOP_USAGE}");
             return 0;
         }
@@ -598,6 +611,7 @@ pub fn main() -> i32 {
                 eprintln!("{CONFIRM_STDIN_USAGE}");
                 eprintln!("{DRIVE_CONSENT_USAGE}");
                 eprintln!("{STDIN_TASKS_USAGE}");
+                eprintln!("{MOUSE_SPEED_USAGE}");
                 eprintln!("{STOP_USAGE}");
             }
             if flags.events_json {
@@ -650,7 +664,7 @@ pub fn main() -> i32 {
         }
         runner::run_with_io(CLIENT_NAME, &a, backends, hooks, io, print)
     } else {
-        run_real_with_io(&a, io, stdin_ctl.as_ref(), stdin_monitor, print)
+        run_real_with_io(&a, io, stdin_ctl.as_ref(), stdin_monitor, flags.mouse_speed, print)
     };
     let err_msg = result.as_ref().err().cloned();
     let code = runner::exit_code(result);
@@ -694,13 +708,22 @@ pub fn stop_command(rest: &[String], path: Option<std::path::PathBuf>, output: &
 
 /// The Linux backends for this session.
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    real_backends_with_speed(mode, private, input::MouseSpeed::default())
+}
+
+/// The Linux backends for this session with an explicit pointer speed preset.
+pub fn real_backends_with_speed(
+    mode: Mode,
+    private: Option<&str>,
+    mouse_speed: input::MouseSpeed,
+) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, mouse_speed)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private);
+        let _ = (mode, private, mouse_speed);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
@@ -773,7 +796,7 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    pub fn build(mode: Mode, private: Option<&str>, mouse_speed: input::MouseSpeed) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (keys_monitor, tx) = ChannelMonitor::new();
@@ -853,7 +876,7 @@ mod linux {
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(LaunchableInput {
-                        inner: Box::new(portal_dbus::RemoteInput::new(session, target.is_some())),
+                        inner: Box::new(portal_dbus::RemoteInput::new(session, target.is_some(), mouse_speed)),
                         launcher: Box::new(launcher::LinuxLauncher),
                     })
                 } else {
@@ -973,6 +996,8 @@ mod tests {
             "--stdin-tasks",
             "--max-width",
             "1280",
+            "--mouse-speed",
+            "balanced",
             "--text",
             "hi",
         ]))
@@ -986,10 +1011,14 @@ mod tests {
                 confirm_stdin: true,
                 drive_consent: true,
                 stdin_tasks: true,
+                mouse_speed: input::MouseSpeed::Balanced,
             }
         );
         assert!(validate_linux_flags(&flags).is_ok());
         assert!(runner::parse_args(&rest).is_ok());
+        assert!(take_linux_flags(s(&["--mouse-speed", "deliberate"])).is_ok());
+        assert!(take_linux_flags(s(&["--mouse-speed", "turbo"])).is_err());
+        assert!(take_linux_flags(s(&["--mouse-speed"])).is_err());
         let (rest, flags) = take_linux_flags(s(&["--fake"])).unwrap();
         assert_eq!(rest, s(&["--fake"]));
         assert_eq!(flags, LinuxFlags::default());
@@ -997,6 +1026,7 @@ mod tests {
         assert!(CONFIRM_STDIN_USAGE.contains("--confirm-stdin"));
         assert!(DRIVE_CONSENT_USAGE.contains("--drive-consent"));
         assert!(STDIN_TASKS_USAGE.contains("--stdin-tasks"));
+        assert!(MOUSE_SPEED_USAGE.contains("--mouse-speed"));
     }
 
     #[test]

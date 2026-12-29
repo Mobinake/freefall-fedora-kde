@@ -47,6 +47,8 @@ WINDOW_WIDTH_MAX = 1600
 WINDOW_HEIGHT_MIN = 280
 WINDOW_HEIGHT_MAX = 1200
 DEFAULT_MAX_WIDTH = 1920
+DEFAULT_MOUSE_SPEED = "fast"
+MOUSE_SPEED_CHOICES: tuple[str, ...] = ("fast", "balanced", "deliberate")
 DEFAULT_PII_REDACTION = "off"
 DEFAULT_PII_MODEL = "rfdetr:v11"
 DEFAULT_PII_THRESHOLD = 0.30
@@ -307,6 +309,14 @@ def normalize_vad_backend(value: Any) -> str:
     return DEFAULT_VAD_BACKEND
 
 
+def normalize_mouse_speed(value: Any) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in MOUSE_SPEED_CHOICES:
+            return cleaned
+    return DEFAULT_MOUSE_SPEED
+
+
 def normalize_pii_redaction(value: Any) -> str:
     if isinstance(value, bool):
         return "on" if value else "off"
@@ -393,6 +403,7 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "confirmations": DEFAULT_CONFIRMATIONS,
         "confirm_close": DEFAULT_CONFIRM_CLOSE,
         "max_width": DEFAULT_MAX_WIDTH,
+        "mouse_speed": DEFAULT_MOUSE_SPEED,
         "stt": DEFAULT_STT,
         "stt_language": DEFAULT_STT_LANGUAGE,
         "vad_backend": DEFAULT_VAD_BACKEND,
@@ -422,6 +433,8 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["confirm_close"] = data["confirm_close"]
     if "max_width" in data:
         result["max_width"] = clamp_max_width(data["max_width"])
+    if "mouse_speed" in data:
+        result["mouse_speed"] = normalize_mouse_speed(data["mouse_speed"])
     if isinstance(data.get("stt"), str) and data["stt"].strip():
         result["stt"] = data["stt"].strip()
     if isinstance(data.get("stt_language"), str):
@@ -464,6 +477,7 @@ def write_config(
     stt: str | None = None,
     stt_language: str | None = None,
     vad_backend: str | None = None,
+    mouse_speed: str | None = None,
     tts: str | None = None,
     tts_enabled: bool | None = None,
     tts_rate: float | None = None,
@@ -493,6 +507,8 @@ def write_config(
         updates["stt_language"] = _toml_string(stt_language.strip())
     if vad_backend is not None:
         updates["vad_backend"] = _toml_string(normalize_vad_backend(vad_backend))
+    if mouse_speed is not None:
+        updates["mouse_speed"] = _toml_string(normalize_mouse_speed(mouse_speed))
     if tts is not None:
         updates["tts"] = _toml_string(tts.strip() or DEFAULT_TTS)
     if tts_enabled is not None:
@@ -753,6 +769,7 @@ def build_child_env(
             "confirmations": DEFAULT_CONFIRMATIONS,
             "confirm_close": DEFAULT_CONFIRM_CLOSE,
             "max_width": DEFAULT_MAX_WIDTH,
+            "mouse_speed": DEFAULT_MOUSE_SPEED,
             "stt": DEFAULT_STT,
             "stt_language": DEFAULT_STT_LANGUAGE,
             "pii_redaction": DEFAULT_PII_REDACTION,

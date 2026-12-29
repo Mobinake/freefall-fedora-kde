@@ -14,6 +14,62 @@ use freefall_client_core::protocol::Mode;
 
 use crate::keysyms;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MouseSpeed {
+    #[default]
+    Fast,
+    Balanced,
+    Deliberate,
+}
+
+impl MouseSpeed {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::Fast),
+            "balanced" => Some(Self::Balanced),
+            "deliberate" => Some(Self::Deliberate),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Deliberate => "deliberate",
+        }
+    }
+}
+
+/// Interpolate absolute pointer motion between `from` and `to` with an
+/// ease-out curve, returning `(x, y, sleep_ms)` steps.
+///
+/// - `Fast` jumps directly in 1 step (`delay = 0`).
+/// - `Balanced` uses 8 ease-out steps (~10 ms each).
+/// - `Deliberate` uses 16 ease-out steps (~12 ms each).
+pub fn interpolate_motion(from: (f64, f64), to: (f64, f64), speed: MouseSpeed) -> Vec<(f64, f64, u64)> {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let (steps, delay_ms) = match speed {
+        MouseSpeed::Fast => return vec![(to.0, to.1, 0)],
+        MouseSpeed::Balanced => (8usize, 10u64),
+        MouseSpeed::Deliberate => (16usize, 12u64),
+    };
+    if dx.hypot(dy) < 0.5 {
+        return vec![(to.0, to.1, 0)];
+    }
+    let mut out = Vec::with_capacity(steps);
+    for step in 1..=steps {
+        let t = step as f64 / steps as f64;
+        let eased = 1.0 - (1.0 - t).powi(2);
+        let x = if step == steps { to.0 } else { from.0 + dx * eased };
+        let y = if step == steps { to.1 } else { from.1 + dy * eased };
+        let ms = if step == steps { 0 } else { delay_ms };
+        out.push((x, y, ms));
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     /// Absolute pointer position in global points (X11 root pixels).
@@ -422,5 +478,29 @@ mod tests {
         assert!(!left.contains(&shift));
         assert_eq!(left.len(), keysyms::MODIFIERS.len() - 1);
         assert!(left.contains(&keysyms::keysym("ctrl").unwrap()));
+    }
+
+    #[test]
+    fn mouse_speed_parse_and_ease_out_interpolation() {
+        assert_eq!(MouseSpeed::parse("fast"), Some(MouseSpeed::Fast));
+        assert_eq!(MouseSpeed::parse("Balanced"), Some(MouseSpeed::Balanced));
+        assert_eq!(MouseSpeed::parse("DELIBERATE"), Some(MouseSpeed::Deliberate));
+        assert_eq!(MouseSpeed::parse("turbo"), None);
+
+        let fast = interpolate_motion((0.0, 0.0), (200.0, 100.0), MouseSpeed::Fast);
+        assert_eq!(fast, vec![(200.0, 100.0, 0)]);
+
+        let balanced = interpolate_motion((0.0, 0.0), (200.0, 100.0), MouseSpeed::Balanced);
+        assert!((6..=10).contains(&balanced.len()));
+        assert_eq!(balanced.last().copied(), Some((200.0, 100.0, 0)));
+        assert!(balanced[0].0 > 20.0 && balanced[0].2 == 10);
+
+        let deliberate = interpolate_motion((0.0, 0.0), (400.0, 0.0), MouseSpeed::Deliberate);
+        assert!((14..=20).contains(&deliberate.len()));
+        assert_eq!(deliberate.last().copied(), Some((400.0, 0.0, 0)));
+        // Ease-out makes early steps larger than late steps.
+        let first_dx = deliberate[0].0;
+        let last_dx = deliberate[deliberate.len() - 1].0 - deliberate[deliberate.len() - 2].0;
+        assert!(first_dx > last_dx);
     }
 }
