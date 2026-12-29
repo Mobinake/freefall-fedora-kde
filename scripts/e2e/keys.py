@@ -34,7 +34,7 @@ Stdlib only.
 
 from __future__ import annotations
 
-from . import scripted, vocab
+from . import vocab
 
 SITE = vocab.SITE
 
@@ -197,7 +197,7 @@ def _step_lines(case: dict, step: dict) -> tuple[list[str], bool]:
         pane = vocab.PANES.get(p["url"][len(vocab.SETTINGS_URL) :].split("?")[0])
         if pane:
             return ['open "System Settings"', f"press #{{System Settings|AXRow|{pane}}}"], False
-        return ['open "System Settings"', f"type {_q(scripted.encode(step))}"], True
+        return ['open "System Settings"', f"type {_q(vocab.encode(step))}"], True
     if name == "open_url":
         return [f"open {_q(p['url'])}"], False
     if name == "open_file" and p.get("app") == vocab.EDITOR:
@@ -259,7 +259,7 @@ def _step_lines(case: dict, step: dict) -> tuple[list[str], bool]:
         return ["press cmd+d", "press return"], False
     if name == "set_clipboard":
         return ["press cmd+l", "press cmd+c"], False
-    return [f"type {_q(scripted.encode(step))}"], True
+    return [f"type {_q(vocab.encode(step))}"], True
 
 
 def case_clipboard(case: dict) -> str | None:
@@ -306,8 +306,8 @@ def lines_for(case: dict, steps: list[dict], front: list[str | None] | None = No
         if name == "settle":
             ms = int(float(p["seconds"]) * 1000)
             while ms > 0:
-                lines.append(f"wait {min(ms, scripted.MAX_WAIT_MS)}")
-                ms -= scripted.MAX_WAIT_MS
+                lines.append(f"wait {min(ms, vocab.MAX_WAIT_MS)}")
+                ms -= vocab.MAX_WAIT_MS
         elif name == "agent_answer":
             lines.append(f"done {_q(p['text'])}")
             finished = True

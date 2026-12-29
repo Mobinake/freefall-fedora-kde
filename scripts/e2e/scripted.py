@@ -32,14 +32,7 @@ from __future__ import annotations
 import base64
 import json
 
-from . import vocab
-
-MARK = "e2e:"
-MAX_WAIT_MS = 10_000
-
-
-def encode(step: dict) -> str:
-    return MARK + base64.urlsafe_b64encode(json.dumps(step, sort_keys=True).encode()).decode()
+from .vocab import MARK, MAX_WAIT_MS, SETTINGS_URL, CaseError, app_name, encode, split
 
 
 def decode(text: str) -> dict | None:
@@ -62,10 +55,10 @@ def lines_for(steps: list[dict], case_id: str = "") -> list[str]:
     cur: list[str] = []
     finished = False
     for step in steps:
-        name, p = vocab.split(step, "step")
+        name, p = split(step, "step")
         if name == "open_app":
-            cur.append(f"open {_quote(vocab.app_name(p['app']))}")
-        elif name == "open_url" and p["url"].startswith(vocab.SETTINGS_URL):
+            cur.append(f"open {_quote(app_name(p['app']))}")
+        elif name == "open_url" and p["url"].startswith(SETTINGS_URL):
             # Freefall opens only web links: open the app, then go to the pane.
             cur.append('open "System Settings"')
             cur.append(f"type {_quote(encode(step))}")
@@ -97,10 +90,9 @@ def lines_for(steps: list[dict], case_id: str = "") -> list[str]:
             from . import keys
 
             if not case_id or case_id not in keys.RISKY:
-                raise vocab.CaseError(f"{case_id}: no risky lines for this confirm case (keys.RISKY)")
+                raise CaseError(f"{case_id}: no risky lines for this confirm case (keys.RISKY)")
             if cur:
                 replies.append("\n".join(cur + ["wait 100"]))
-                cur = []
             replies += keys.risky_replies(case_id)
             return replies
         else:
