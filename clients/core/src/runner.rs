@@ -288,6 +288,8 @@ pub struct RunIo {
     pub stop_reason: Option<Box<dyn Fn() -> &'static str>>,
     /// Polls queued tasks, cancel, quit, or EOF in `--stdin-tasks` mode.
     pub task_source: Option<Box<dyn FnMut() -> TaskSignal>>,
+    /// Advertise the `draw` capability and emit overlay draw events (`--enable-draw`).
+    pub enable_draw: bool,
 }
 
 /// A parsed interactive control command read from stdin (`--confirm-stdin`).
@@ -442,6 +444,7 @@ fn run_with_transport<T: Transport>(
     // interactive consent and re-enables only after consent succeeds.
     cfg.drive_consent = want_drive_consent;
     cfg.hide_password_managers = !a.show_password_managers;
+    cfg.enable_draw = io.enable_draw;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if picks_private_display(cfg.platform.as_deref()) {

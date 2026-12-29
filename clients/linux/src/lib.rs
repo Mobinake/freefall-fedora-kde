@@ -197,6 +197,10 @@ pub const MOUSE_SPEED_USAGE: &str =
 pub const EVDEV_TAKEOVER_USAGE: &str =
     "       [--evdev-takeover]  watch physical /dev/input/event* on Wayland for user takeover and Esc twice (opt-in)";
 
+/// Enable overlay drawing capability (`draw`) and emit overlay JSONL events.
+pub const ENABLE_DRAW_USAGE: &str =
+    "       [--enable-draw]     advertise the `draw` capability and emit overlay draw events";
+
 /// `freefall-linux stop`, after the flags in `--help`.
 pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on any desktop (or kill -USR1 <pid>)";
 
@@ -213,6 +217,7 @@ pub struct LinuxFlags {
     pub stdin_tasks: bool,
     pub mouse_speed: input::MouseSpeed,
     pub evdev_takeover: bool,
+    pub enable_draw: bool,
 }
 
 /// Take Linux-specific flags (`--max-width N`, `--events-json`,
@@ -249,6 +254,7 @@ pub fn take_linux_flags(args: Vec<String>) -> Result<(Vec<String>, LinuxFlags), 
             "--drive-consent" => flags.drive_consent = true,
             "--stdin-tasks" => flags.stdin_tasks = true,
             "--evdev-takeover" => flags.evdev_takeover = true,
+            "--enable-draw" => flags.enable_draw = true,
             _ => rest.push(arg),
         }
     }
@@ -616,6 +622,7 @@ pub fn main() -> i32 {
             println!("{STDIN_TASKS_USAGE}");
             println!("{MOUSE_SPEED_USAGE}");
             println!("{EVDEV_TAKEOVER_USAGE}");
+            println!("{ENABLE_DRAW_USAGE}");
             println!("{STOP_USAGE}");
             return 0;
         }
@@ -630,6 +637,7 @@ pub fn main() -> i32 {
                 eprintln!("{STDIN_TASKS_USAGE}");
                 eprintln!("{MOUSE_SPEED_USAGE}");
                 eprintln!("{EVDEV_TAKEOVER_USAGE}");
+                eprintln!("{ENABLE_DRAW_USAGE}");
                 eprintln!("{STOP_USAGE}");
             }
             if flags.events_json {
@@ -642,7 +650,10 @@ pub fn main() -> i32 {
     a.drive_consent = allow_drive;
     a.stdin_tasks = flags.stdin_tasks;
     let saw_error = Arc::new(AtomicBool::new(false));
-    let mut io = RunIo::default();
+    let mut io = RunIo {
+        enable_draw: flags.enable_draw,
+        ..RunIo::default()
+    };
     if flags.events_json {
         let saw_error = saw_error.clone();
         io.events = Some(Box::new(move |ev| {
@@ -1051,6 +1062,7 @@ mod tests {
             "--mouse-speed",
             "balanced",
             "--evdev-takeover",
+            "--enable-draw",
             "--text",
             "hi",
         ]))
@@ -1066,6 +1078,7 @@ mod tests {
                 stdin_tasks: true,
                 mouse_speed: input::MouseSpeed::Balanced,
                 evdev_takeover: true,
+                enable_draw: true,
             }
         );
         assert!(validate_linux_flags(&flags).is_ok());

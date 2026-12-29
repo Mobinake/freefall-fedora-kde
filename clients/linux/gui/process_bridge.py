@@ -499,6 +499,7 @@ class ProcessBridge:
             *prefix_args,
             "--events-json",
             "--confirm-stdin",
+            "--enable-draw",
             "--mode",
             effective_mode,
             "--text",
@@ -542,6 +543,9 @@ class ProcessBridge:
         win.consent_banner.setVisible(False)
         win.confirm_banner.setVisible(False)
         win._is_doctor = False
+        if hasattr(win, "_overlay"):
+            win._overlay.set_screen(win.screen())
+            win._overlay.clear()
         win._set_state("connecting", "Starting...")
         if effective_mode == "drive":
             win.prompt_input.clearFocus()
@@ -626,6 +630,11 @@ class ProcessBridge:
 
     def start_process(self, program: str, args: list[str], env_map: dict[str, str]) -> None:
         win = self._win
+        launch_args = list(args)
+        if not win._is_doctor and "--events-json" in launch_args and "--enable-draw" not in launch_args:
+            launch_args.append("--enable-draw")
+        if hasattr(win, "_overlay"):
+            win._overlay.set_screen(win.screen())
         win._stdout_buf = ""
         win._stderr_buf = ""
         win._stderr_lines = []
@@ -643,7 +652,7 @@ class ProcessBridge:
         win._running = True
         win._stop_requested = False
         win._refresh_status_display()
-        proc.start(program, args)
+        proc.start(program, launch_args)
 
     def write_stdin_json(self, payload: dict[str, Any]) -> None:
         proc = self._win._process
@@ -824,7 +833,10 @@ class ProcessBridge:
             "consent.required",
             "confirm.request",
             "command.result",
+            "draw",
+            "ink.draw",
             "say",
+            "say.partial",
             "turn.done",
             "stopped",
             "error",
@@ -956,8 +968,28 @@ class ProcessBridge:
             win._focus_banner_soon(win.confirm_banner)
             return
 
+        if kind == "draw":
+            if hasattr(win, "_overlay"):
+                win._overlay.apply_draw_event(ev)
+            return
+
+        if kind == "ink.draw":
+            if hasattr(win, "_overlay"):
+                win._overlay.apply_ink_event(ev)
+            return
+
+        if kind == "say.partial":
+            if hasattr(win, "_overlay"):
+                win._overlay.apply_say_partial(
+                    str(ev.get("text") or ""),
+                    withdrawn=bool(ev.get("withdrawn", False)),
+                )
+            return
+
         if kind == "say":
             text = str(ev.get("text") or ev.get("message") or "").strip()
+            if hasattr(win, "_overlay"):
+                win._overlay.apply_say_complete(text)
             if text:
                 win._turn_said = True
                 win._clear_slow_connection()
@@ -1054,6 +1086,8 @@ class ProcessBridge:
 
         if kind == "stopped":
             msg = str(ev.get("reason") or ev.get("text") or "Stopped")
+            if hasattr(win, "_overlay"):
+                win._overlay.clear()
             win._live_queued_count = 0
             win._live_turn_active = False
             win._live_task_title = ""

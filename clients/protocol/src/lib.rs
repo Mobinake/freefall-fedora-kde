@@ -460,8 +460,25 @@ pub struct ConfirmRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InkDraw {
+    pub shape: String,
+    pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Say {
     pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SayPartial {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -495,14 +512,15 @@ pub struct TaskSteered {
     pub title: Option<String>,
 }
 
-/// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
     SessionCreated(SessionCreated),
     Label(LabelUpdated),
     Commands(Commands),
     ConfirmRequest(ConfirmRequest),
+    InkDraw(InkDraw),
     Say(Say),
+    SayPartial(SayPartial),
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
@@ -531,7 +549,9 @@ impl BrainEvent {
                 BrainEvent::Commands(batch)
             }
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
+            ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
+            ev::SAY_PARTIAL => BrainEvent::SayPartial(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
@@ -602,6 +622,39 @@ mod tests {
         assert_eq!(
             BrainEvent::parse(r#"{"type":"model.call","data":{"source":"planner","images":1}}"#).unwrap(),
             BrainEvent::Other("model.call".into())
+        );
+    }
+
+    #[test]
+    fn parses_ink_draw_and_say_partial() {
+        let ink = r##"{"type":"ink.draw","id":"e","session":"s","ts":1,
+            "data":{"shape":"rect","params":{"x":10,"y":20,"w":30,"h":40},"color":"#4285ff","ttl_ms":1200}}"##;
+        assert_eq!(
+            BrainEvent::parse(ink).unwrap(),
+            BrainEvent::InkDraw(InkDraw {
+                shape: "rect".into(),
+                params: serde_json::json!({"x": 10, "y": 20, "w": 30, "h": 40}),
+                color: Some("#4285ff".into()),
+                ttl_ms: Some(1200),
+            })
+        );
+        let partial = r#"{"type":"say.partial","id":"e","session":"s","ts":1,
+            "data":{"text":"It says"}}"#;
+        assert_eq!(
+            BrainEvent::parse(partial).unwrap(),
+            BrainEvent::SayPartial(SayPartial {
+                text: "It says".into(),
+                withdrawn: None,
+            })
+        );
+        let withdrawn = r#"{"type":"say.partial","id":"e","session":"s","ts":1,
+            "data":{"text":"","withdrawn":true}}"#;
+        assert_eq!(
+            BrainEvent::parse(withdrawn).unwrap(),
+            BrainEvent::SayPartial(SayPartial {
+                text: String::new(),
+                withdrawn: Some(true),
+            })
         );
     }
 

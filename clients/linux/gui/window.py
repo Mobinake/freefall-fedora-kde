@@ -39,6 +39,7 @@ import config_store
 import doctor_parser
 import global_hotkey
 import icons
+import overlay
 import voice_stt
 from process_bridge import (
     _DOCTOR_SECTION_DISPLAY,
@@ -303,6 +304,7 @@ class FreefallWindow(QWidget):
         self._apps_cache_ts = 0.0
         self._app_picker = AppPickerPopup(self)
         self._app_picker.app_selected.connect(self._on_app_picked)
+        self._overlay = overlay.SkydiveOverlayWindow(parent=self)
 
         self._build_ui()
         self._apply_window_dimensions()
@@ -1934,6 +1936,9 @@ class FreefallWindow(QWidget):
             return
         if not self.confirm_banner.isHidden():
             self._reply_confirm(False)
+            return
+        if self._overlay.state.has_content():
+            self._overlay.clear()
 
     # ---- Installed Apps Picker (Background Mode) ----
     def _ensure_apps_catalog(self, *, refresh_running: bool = False) -> list[apps_catalog.AppEntry]:
@@ -2645,6 +2650,8 @@ class FreefallWindow(QWidget):
 
     def shutdown_process(self) -> None:
         self._hide_app_picker()
+        if hasattr(self, "_overlay"):
+            self._overlay.close()
         self._process_bridge.shutdown_process()
 
     def quit_app(self) -> None:

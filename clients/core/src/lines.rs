@@ -20,7 +20,11 @@
 //! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
 //! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
 //! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Draw lines (`box`, `circle`, `ellipse`, `line`, `arrow`, `stroke`, `step`,
+//! `label`, `card`, `text`, `pen`, `marker`, `erase`, `clear`, `answer`) are
+//! parsed here as `Line::Draw` so the session can route them to the overlay.
+
+use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -87,6 +91,13 @@ pub enum Line {
     Open {
         target: String,
     },
+    /// Draw shapes, ink, labels, cards, or answers onto the client overlay.
+    Draw {
+        verb: String,
+        raw: String,
+        element_n: Option<u32>,
+        args: Value,
+    },
     /// say, done, note, task, inspect, point: nothing is posted.
     NoInput {
         verb: String,
@@ -104,6 +115,9 @@ impl Line {
             Line::PressElement { .. } | Line::TypeElement { .. } | Line::FocusElement { .. }
         )
     }
+    pub fn is_draw(&self) -> bool {
+        matches!(self, Line::Draw { .. })
+    }
     /// The frame-pixel point a pointer line acts on (first point for drag).
     pub fn point(&self) -> Option<(i64, i64)> {
         match *self {
@@ -115,7 +129,7 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw { .. })
     }
 }
 
@@ -309,6 +323,355 @@ fn canonical(verb: &str) -> &str {
     }
 }
 
+fn draw_canonical(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "box" | "rect" | "rectangle" => "box",
+        "highlight" => "highlight",
+        "circle" => "circle",
+        "ellipse" | "oval" => "ellipse",
+        "line" => "line",
+        "arrow" => "arrow",
+        "stroke" | "polyline" => "stroke",
+        "step" | "badge" => "step",
+        "label" => "label",
+        "card" | "callout" => "card",
+        "text" => "text",
+        "pen" => "pen",
+        "marker" | "highlighter" => "marker",
+        "erase" | "eraser" => "erase",
+        "clear" => "clear",
+        "answer" => "answer",
+        _ => return None,
+    })
+}
+
+const DRAW_COLORS: &[&str] = &[
+    "red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray",
+    "white", "black",
+];
+
+fn draw_tokens(rest: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = rest.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ',') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        let q = chars[i];
+        if q == '"' || q == '\'' {
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == q {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if chars[i] == '\\' {
+                    if i + 1 >= chars.len() {
+                        return Err("unterminated quoted string".into());
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated quoted string".into());
+            }
+        } else {
+            while i < chars.len() && !(chars[i].is_whitespace() || matches!(chars[i], ',' | '"' | '\'')) {
+                i += 1;
+            }
+        }
+        out.push(chars[start..i].iter().collect());
+    }
+    Ok(out)
+}
+
+fn valid_draw_id(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_hex_color(c: &str) -> Result<bool, String> {
+    let Some(hex) = c.strip_prefix('#') else {
+        return Ok(false);
+    };
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    if hex.len() == 8 && u8::from_str_radix(&hex[6..8], 16).unwrap_or(0) < 0x40 {
+        return Err(format!("color {c:?} is nearly invisible"));
+    }
+    Ok(true)
+}
+
+fn parse_draw_options(verb: &str, opts: &[String], args: &mut Map<String, Value>) -> Result<usize, String> {
+    let mut count = 0usize;
+    let labeled_icons = matches!(verb, "label" | "card" | "step" | "answer");
+    let has_width = matches!(
+        verb,
+        "line" | "arrow" | "stroke" | "pen" | "marker" | "box" | "highlight" | "circle" | "ellipse"
+    );
+    let paced = matches!(verb, "stroke" | "pen" | "marker");
+    for o in opts {
+        let (key, eq, value) = match o.split_once('=') {
+            Some((k, v)) => (k.to_ascii_lowercase(), true, v),
+            None => (o.to_ascii_lowercase(), false, ""),
+        };
+        if o.starts_with('@') || (key == "id" && eq) {
+            let name = o.strip_prefix('@').unwrap_or(value);
+            if !valid_draw_id(name) {
+                return Err(format!("bad draw id {o:?}"));
+            }
+            args.insert("id".into(), json!(name));
+        } else if key == "keep" && !eq {
+            args.insert("keep".into(), json!(true));
+        } else if key == "straight" && !eq && verb == "arrow" {
+            args.insert("straight".into(), json!(true));
+        } else if ((key == "color" || key == "colour") && eq) || (!eq && DRAW_COLORS.contains(&key.as_str())) {
+            let c = if eq { value } else { key.as_str() };
+            let lower = c.to_ascii_lowercase();
+            if DRAW_COLORS.contains(&lower.as_str()) || valid_hex_color(&lower)? {
+                args.insert("color".into(), json!(lower));
+            } else {
+                return Err(format!("unknown draw color {c:?}"));
+            }
+        } else if key == "icon" && eq && labeled_icons {
+            if !(1..=48).contains(&value.len())
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.')
+                || matches!(value, "apple.logo" | "applelogo")
+            {
+                return Err(format!("bad draw icon {value:?}"));
+            }
+            args.insert("icon".into(), json!(value));
+        } else if key == "width" && eq && has_width {
+            let w = int(Some(value))?;
+            if !(1..=24).contains(&w) {
+                return Err("draw width must be 1-24".into());
+            }
+            args.insert("width".into(), json!(w));
+        } else if key == "speed" && eq && paced {
+            let s = match value.to_ascii_lowercase().as_str() {
+                "slow" => 300,
+                "normal" => 700,
+                "fast" => 1600,
+                _ => {
+                    let n = int(Some(value))?;
+                    if !(50..=4000).contains(&n) {
+                        return Err("draw speed must be 50-4000".into());
+                    }
+                    n
+                }
+            };
+            args.insert("speed".into(), json!(s));
+        } else {
+            return Err(format!("unknown {verb} option {o:?}"));
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn parse_draw(verb: &str, rest: &str, raw: &str) -> Result<Line, String> {
+    if verb == "clear" {
+        if !rest.is_empty() {
+            return Err("clear takes no arguments".into());
+        }
+        return Ok(Line::Draw {
+            verb: "clear".into(),
+            raw: raw.into(),
+            element_n: None,
+            args: json!({}),
+        });
+    }
+
+    let mut toks = draw_tokens(rest)?;
+    if verb == "answer" && !toks.is_empty() && toks[0].starts_with(':') {
+        let stripped = toks[0].trim_start_matches(':').to_string();
+        if stripped.is_empty() {
+            toks.remove(0);
+        } else {
+            toks[0] = stripped;
+        }
+    }
+    if toks.is_empty() {
+        return Err(format!("{verb} missing arguments"));
+    }
+    if verb == "answer" {
+        let first = toks[0].as_str();
+        let starts = int(Some(first)).is_ok() || element_id(first).is_ok() || is_quoted(first);
+        if !starts {
+            let body = rest.trim_start_matches(':').trim();
+            if body.is_empty() {
+                return Err("answer needs text".into());
+            }
+            return Ok(Line::Draw {
+                verb: "answer".into(),
+                raw: raw.into(),
+                element_n: None,
+                args: json!({ "text": body }),
+            });
+        }
+    }
+
+    let mut args = Map::new();
+    let mut i = 0usize;
+    if verb == "step" {
+        let k = int(toks.get(i).map(String::as_str))?;
+        if !(1..=99).contains(&k) {
+            return Err("step number must be 1-99".into());
+        }
+        args.insert("n".into(), json!(k));
+        i += 1;
+    }
+
+    let mut element_n = None;
+    let mut nums = Vec::new();
+    if let Some(tok) = toks.get(i)
+        && tok.starts_with('#')
+    {
+        let allows_el = matches!(
+            verb,
+            "box" | "highlight" | "circle" | "ellipse" | "arrow" | "step" | "label" | "card" | "answer"
+        );
+        if !allows_el {
+            return Err(format!("{verb} takes coordinates, not #N"));
+        }
+        let (n, tail) = element_id(tok)?;
+        if !tail.is_empty() {
+            return Err("bad element id".into());
+        }
+        element_n = Some(n);
+        args.insert("el".into(), json!(n));
+        i += 1;
+    } else {
+        while let Some(tok) = toks.get(i) {
+            let Ok(v) = int(Some(tok.as_str())) else {
+                break;
+            };
+            nums.push(v);
+            i += 1;
+        }
+    }
+
+    let needs_text = matches!(verb, "label" | "card" | "text" | "answer");
+    let allows_label = matches!(verb, "box" | "highlight" | "circle" | "ellipse" | "arrow" | "step");
+    let mut has_text = false;
+    if let Some(tok) = toks.get(i)
+        && is_quoted(tok)
+    {
+        if !needs_text && !allows_label {
+            return Err(format!("{verb} takes no text"));
+        }
+        let text = unquote(tok)?;
+        if needs_text && text.trim().is_empty() {
+            return Err(format!("{verb} needs text"));
+        }
+        args.insert(if needs_text { "text" } else { "label" }.into(), json!(text));
+        has_text = true;
+        i += 1;
+    }
+    if needs_text && !has_text {
+        return Err(format!("{verb} needs text"));
+    }
+
+    let opts_count = parse_draw_options(verb, &toks[i..], &mut args)?;
+
+    if element_n.is_none() {
+        let n = nums.len();
+        match verb {
+            "box" | "highlight" | "ellipse" => {
+                if n != 4 || nums[2] <= 0 || nums[3] <= 0 {
+                    return Err(format!("{verb} needs X Y W H"));
+                }
+                args.insert("x".into(), json!(nums[0]));
+                args.insert("y".into(), json!(nums[1]));
+                args.insert("w".into(), json!(nums[2]));
+                args.insert("h".into(), json!(nums[3]));
+            }
+            "circle" => {
+                if n != 3 || nums[2] <= 0 {
+                    return Err("circle needs X Y R".into());
+                }
+                args.insert("x".into(), json!(nums[0]));
+                args.insert("y".into(), json!(nums[1]));
+                args.insert("r".into(), json!(nums[2]));
+            }
+            "line" | "arrow" => {
+                if n != 4 || (nums[0], nums[1]) == (nums[2], nums[3]) {
+                    return Err(format!("{verb} needs two distinct points"));
+                }
+                args.insert("x1".into(), json!(nums[0]));
+                args.insert("y1".into(), json!(nums[1]));
+                args.insert("x2".into(), json!(nums[2]));
+                args.insert("y2".into(), json!(nums[3]));
+            }
+            "stroke" => {
+                if n < 4 || n % 2 != 0 || n > 96 {
+                    return Err("stroke needs 2-48 points".into());
+                }
+                let pts: Vec<Value> = nums.chunks_exact(2).map(|c| json!([c[0], c[1]])).collect();
+                args.insert("pts".into(), Value::Array(pts));
+            }
+            "pen" | "marker" => {
+                if n < 4 || n % 2 != 0 || n > 130 {
+                    return Err(format!("{verb} needs X Y then 1-64 DX DY moves"));
+                }
+                args.insert("x".into(), json!(nums[0]));
+                args.insert("y".into(), json!(nums[1]));
+                let moves: Vec<Value> = nums[2..].chunks_exact(2).map(|c| json!([c[0], c[1]])).collect();
+                args.insert("moves".into(), Value::Array(moves));
+            }
+            "step" | "label" | "card" | "text" => {
+                if n != 2 {
+                    return Err(format!("{verb} needs X Y"));
+                }
+                args.insert("x".into(), json!(nums[0]));
+                args.insert("y".into(), json!(nums[1]));
+            }
+            "erase" => {
+                if n == 0 && args.contains_key("id") && opts_count == 1 {
+                    // erase @id
+                } else if n == 4 && opts_count == 0 && nums[2] > 0 && nums[3] > 0 {
+                    args.insert("x".into(), json!(nums[0]));
+                    args.insert("y".into(), json!(nums[1]));
+                    args.insert("w".into(), json!(nums[2]));
+                    args.insert("h".into(), json!(nums[3]));
+                } else {
+                    return Err("erase needs @id or X Y W H".into());
+                }
+            }
+            "answer" => {
+                if n == 2 {
+                    args.insert("x".into(), json!(nums[0]));
+                    args.insert("y".into(), json!(nums[1]));
+                } else if n != 0 {
+                    return Err("answer needs text or X Y text".into());
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    Ok(Line::Draw {
+        verb: verb.into(),
+        raw: raw.into(),
+        element_n,
+        args: Value::Object(args),
+    })
+}
+
 pub fn parse(line: &str) -> Result<Line, String> {
     let line = line.trim();
     let end = line
@@ -325,6 +688,9 @@ pub fn parse(line: &str) -> Result<Line, String> {
     let right = matches!(word.as_str(), "rightclick" | "right_click");
     let verb = canonical(&word);
     let rest = rest.trim();
+    if let Some(draw_verb) = draw_canonical(verb) {
+        return parse_draw(draw_verb, rest, line);
+    }
     if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
         return element(verb, right, rest);
     }
@@ -689,5 +1055,83 @@ mod tests {
             }
         );
         assert_eq!(parse("press \u{212a}").unwrap(), Line::Press { keys: vec!["k".into()] });
+    }
+
+    #[test]
+    fn parses_draw_commands_options_and_elements() {
+        let b = parse(r#"box 10 20 100 40 "Save" @b1 color=blue keep"#).unwrap();
+        assert!(b.is_draw());
+        assert!(!b.posts_input());
+        assert_eq!(
+            b,
+            Line::Draw {
+                verb: "box".into(),
+                raw: r#"box 10 20 100 40 "Save" @b1 color=blue keep"#.into(),
+                element_n: None,
+                args: json!({
+                    "x": 10,
+                    "y": 20,
+                    "w": 100,
+                    "h": 40,
+                    "label": "Save",
+                    "id": "b1",
+                    "color": "blue",
+                    "keep": true,
+                }),
+            }
+        );
+
+        assert_eq!(
+            parse(r#"rect #4 "Target" color=#4285ff"#).unwrap(),
+            Line::Draw {
+                verb: "box".into(),
+                raw: r#"rect #4 "Target" color=#4285ff"#.into(),
+                element_n: Some(4),
+                args: json!({"el": 4, "label": "Target", "color": "#4285ff"}),
+            }
+        );
+        assert!(matches!(
+            parse(r#"arrow 10 20 100 200 "Next" straight width=3"#).unwrap(),
+            Line::Draw { verb, .. } if verb == "arrow"
+        ));
+        assert!(matches!(
+            parse("stroke 10 10 20 30 40 20 speed=fast").unwrap(),
+            Line::Draw { verb, .. } if verb == "stroke"
+        ));
+        assert!(matches!(
+            parse("marker 10 20 30 0 10 5 speed=slow width=12").unwrap(),
+            Line::Draw { verb, .. } if verb == "marker"
+        ));
+        assert!(matches!(
+            parse(r#"step 3 #7 "Click here""#).unwrap(),
+            Line::Draw { verb, element_n: Some(7), .. } if verb == "step"
+        ));
+        assert!(matches!(
+            parse("erase @b1").unwrap(),
+            Line::Draw { verb, .. } if verb == "erase"
+        ));
+        assert!(matches!(
+            parse("clear").unwrap(),
+            Line::Draw { verb, .. } if verb == "clear"
+        ));
+        assert!(matches!(
+            parse(r#"answer "Line 1\nLine 2""#).unwrap(),
+            Line::Draw { verb, .. } if verb == "answer"
+        ));
+
+        for bad in [
+            "clear extra",
+            "box 10 20 0 10",
+            "circle 10 20 0",
+            "arrow 10 20 10 20",
+            "stroke 10 20",
+            "stroke #1",
+            "step 0 10 20",
+            r#"label 10 20 """#,
+            "erase",
+            "box 10 20 30 40 color=#11223310",
+        ] {
+            assert!(parse(bad).is_err(), "should reject {bad}");
+        }
     }
 }

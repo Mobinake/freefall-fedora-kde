@@ -22,19 +22,27 @@ if str(_GUI_DIR) not in sys.path:
 import config_store  # noqa: E402
 import doctor_parser  # noqa: E402
 import live_voice  # noqa: E402
+import overlay  # noqa: E402
 import tts_engine  # noqa: E402
 
 
 def _configure_qt_platform(argv: list[str]) -> None:
-    """Prefer XWayland (xcb) on KDE Plasma Wayland for exact drag & stay-on-top."""
+    """Prefer native Wayland when layer-shell-qt is available, with --xcb fallback."""
     if "QT_QPA_PLATFORM" in os.environ:
         return
-    if ("--smoke-screenshot" in argv or "--smoke-settings-screenshot" in argv) and not (
+    if ("--smoke-screenshot" in argv or "--smoke-resized-screenshot" in argv or "--smoke-settings-screenshot" in argv) and not (
         os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
     ):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         return
+    if "--xcb" in argv:
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+        return
     if "--wayland" in argv:
+        os.environ["QT_QPA_PLATFORM"] = "wayland"
+        return
+    if os.environ.get("WAYLAND_DISPLAY") and overlay.is_layer_shell_available():
+        # why: keep FreefallWindow as normal xdg-toplevel; only SkydiveOverlayWindow uses layer-shell.
         os.environ["QT_QPA_PLATFORM"] = "wayland"
         return
     if os.environ.get("DISPLAY"):
@@ -87,6 +95,7 @@ from settings_dialog import (  # noqa: E402
     _settings_icon_paths,
 )
 from tray import TrayController  # noqa: E402
+from overlay import SkydiveOverlayWindow  # noqa: E402
 from voice_controller import (  # noqa: E402
     LIVE_COALESCE_CONTINUE_MS,
     LIVE_COALESCE_FAST_MS,
@@ -165,6 +174,7 @@ __all__ = [
     "STT_PRESETS",
     "SettingsDialog",
     "SkydiveOrbBadge",
+    "SkydiveOverlayWindow",
     "TASK_TIMEOUT_SECONDS",
     "TASK_TITLE_MAX_LEN",
     "TIMELINE_MAX_HEIGHT",
@@ -211,6 +221,7 @@ __all__ = [
     "icons",
     "live_voice",
     "main",
+    "overlay",
     "sound_cues",
     "summarize_task_title",
     "tts_engine",
@@ -221,6 +232,7 @@ __all__ = [
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Freefall floating desktop GUI (Linux)")
     parser.add_argument("--wayland", action="store_true", help="Force native Wayland QPA instead of xcb")
+    parser.add_argument("--xcb", action="store_true", help="Force XWayland (xcb) QPA instead of native Wayland")
     parser.add_argument("--doctor", action="store_true", help="Run system doctor immediately on launch")
     parser.add_argument("--expanded", action="store_true", help="Start with the command popover expanded")
     parser.add_argument(

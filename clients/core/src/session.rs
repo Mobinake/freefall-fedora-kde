@@ -41,6 +41,8 @@ pub struct ClientConfig {
     /// Black out password manager windows in every frame (on by default;
     /// `--show-password-managers` turns it off).
     pub hide_password_managers: bool,
+    /// Advertise the `draw` capability and emit overlay draw events (`--enable-draw`).
+    pub enable_draw: bool,
 }
 
 impl ClientConfig {
@@ -54,6 +56,7 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
+            enable_draw: false,
         }
     }
 }
@@ -145,6 +148,26 @@ pub enum LiveEvent {
     Say {
         text: String,
     },
+    SayPartial {
+        text: String,
+        withdrawn: bool,
+    },
+    Draw {
+        verb: String,
+        raw: String,
+        args: Value,
+        frame: Option<[u32; 2]>,
+        region: Option<[f64; 4]>,
+        element: Option<AxElement>,
+    },
+    InkDraw {
+        shape: String,
+        params: Value,
+        color: Option<String>,
+        ttl_ms: Option<u64>,
+        frame: Option<[u32; 2]>,
+        region: Option<[f64; 4]>,
+    },
     ConfirmRequest {
         confirm_id: String,
         cmd_id: Option<String>,
@@ -225,6 +248,63 @@ impl LiveEvent {
                 "event": "say",
                 "text": text,
             }),
+            LiveEvent::SayPartial { text, withdrawn } => json!({
+                "event": "say.partial",
+                "text": text,
+                "withdrawn": withdrawn,
+            }),
+            LiveEvent::Draw {
+                verb,
+                raw,
+                args,
+                frame,
+                region,
+                element,
+            } => {
+                let mut v = json!({
+                    "event": "draw",
+                    "verb": verb,
+                    "raw": raw,
+                    "args": args,
+                });
+                if let Some(frame) = frame {
+                    v["frame"] = json!(frame);
+                }
+                if let Some(region) = region {
+                    v["region"] = json!(region);
+                }
+                if let Some(element) = element {
+                    v["element"] = json!(element);
+                }
+                v
+            }
+            LiveEvent::InkDraw {
+                shape,
+                params,
+                color,
+                ttl_ms,
+                frame,
+                region,
+            } => {
+                let mut v = json!({
+                    "event": "ink.draw",
+                    "shape": shape,
+                    "params": params,
+                });
+                if let Some(color) = color {
+                    v["color"] = json!(color);
+                }
+                if let Some(ttl_ms) = ttl_ms {
+                    v["ttl_ms"] = json!(ttl_ms);
+                }
+                if let Some(frame) = frame {
+                    v["frame"] = json!(frame);
+                }
+                if let Some(region) = region {
+                    v["region"] = json!(region);
+                }
+                v
+            }
             LiveEvent::ConfirmRequest {
                 confirm_id,
                 cmd_id,
@@ -330,6 +410,97 @@ fn leaves_field_then_types(line: &Line) -> bool {
             .chars()
             .any(|c| breaks.contains(&c) || !c.is_control()),
         None => false,
+    }
+}
+
+fn rects_overlap(a: [i64; 4], b: [i64; 4]) -> bool {
+    if a[2] <= 0 || a[3] <= 0 || b[2] <= 0 || b[3] <= 0 {
+        return false;
+    }
+    let a_right = a[0].saturating_add(a[2]);
+    let a_bottom = a[1].saturating_add(a[3]);
+    let b_right = b[0].saturating_add(b[2]);
+    let b_bottom = b[1].saturating_add(b[3]);
+    a[0] < b_right && a_right > b[0] && a[1] < b_bottom && a_bottom > b[1]
+}
+
+fn tree_has_secure_overlap(nodes: &[AxNode], target: TargetBinding, draw_rect: [i64; 4]) -> bool {
+    nodes.iter().any(|n| {
+        n.owner == Some(target)
+            && ((n.secure && rects_overlap(draw_rect, n.rect))
+                || tree_has_secure_overlap(&n.children, target, draw_rect))
+    })
+}
+
+fn draw_bounding_rect(verb: &str, args: &Value, element: Option<&AxElement>) -> Option<[i64; 4]> {
+    if let Some(el) = element {
+        return Some([el.x, el.y, el.w, el.h]);
+    }
+    let gi = |k: &str| args.get(k).and_then(Value::as_i64);
+    match verb {
+        "box" | "highlight" | "ellipse" => Some([gi("x")?, gi("y")?, gi("w")?, gi("h")?]),
+        "circle" => {
+            let (x, y, r) = (gi("x")?, gi("y")?, gi("r")?);
+            Some([
+                x.saturating_sub(r),
+                y.saturating_sub(r),
+                r.saturating_mul(2),
+                r.saturating_mul(2),
+            ])
+        }
+        "line" | "arrow" => {
+            let (x1, y1, x2, y2) = (gi("x1")?, gi("y1")?, gi("x2")?, gi("y2")?);
+            let min_x = x1.min(x2);
+            let min_y = y1.min(y2);
+            let w = x1.abs_diff(x2).max(1) as i64;
+            let h = y1.abs_diff(y2).max(1) as i64;
+            Some([min_x, min_y, w, h])
+        }
+        "stroke" => {
+            let pts = args.get("pts")?.as_array()?;
+            let mut min_x = i64::MAX;
+            let mut min_y = i64::MAX;
+            let mut max_x = i64::MIN;
+            let mut max_y = i64::MIN;
+            for p in pts {
+                let arr = p.as_array()?;
+                let x = arr.first()?.as_i64()?;
+                let y = arr.get(1)?.as_i64()?;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            (min_x <= max_x).then(|| {
+                [
+                    min_x,
+                    min_y,
+                    max_x.saturating_sub(min_x).max(1),
+                    max_y.saturating_sub(min_y).max(1),
+                ]
+            })
+        }
+        "pen" | "marker" => {
+            let (mut cx, mut cy) = (gi("x")?, gi("y")?);
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (cx, cy, cx, cy);
+            for m in args.get("moves")?.as_array()? {
+                let arr = m.as_array()?;
+                cx = cx.saturating_add(arr.first()?.as_i64()?);
+                cy = cy.saturating_add(arr.get(1)?.as_i64()?);
+                min_x = min_x.min(cx);
+                min_y = min_y.min(cy);
+                max_x = max_x.max(cx);
+                max_y = max_y.max(cy);
+            }
+            Some([
+                min_x,
+                min_y,
+                max_x.saturating_sub(min_x).max(1),
+                max_y.saturating_sub(min_y).max(1),
+            ])
+        }
+        "step" | "label" | "card" | "text" | "answer" => Some([gi("x")?, gi("y")?, 1, 1]),
+        _ => None,
     }
 }
 
@@ -569,6 +740,9 @@ impl<T: Transport> Client<T> {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         } else if self.b.input.supports_open() {
             capabilities.push("open".to_string());
+        }
+        if self.cfg.enable_draw {
+            capabilities.push("draw".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -893,9 +1067,26 @@ impl<T: Transport> Client<T> {
                     detail: l.detail.clone(),
                 });
             }
+            BrainEvent::InkDraw(d) => {
+                let mapping = self.frames.back().map(|(_, m)| *m);
+                self.emit_event(LiveEvent::InkDraw {
+                    shape: d.shape.clone(),
+                    params: d.params.clone(),
+                    color: d.color.clone(),
+                    ttl_ms: d.ttl_ms,
+                    frame: mapping.map(|m| m.frame),
+                    region: mapping.map(|m| m.region),
+                });
+            }
             BrainEvent::Say(s) => {
                 self.said.push(s.text.clone());
                 self.emit_event(LiveEvent::Say { text: s.text.clone() });
+            }
+            BrainEvent::SayPartial(sp) => {
+                self.emit_event(LiveEvent::SayPartial {
+                    text: sp.text.clone(),
+                    withdrawn: sp.withdrawn.unwrap_or(false),
+                });
             }
             BrainEvent::Error(e) => {
                 let message = without_typed_text(&e.message);
@@ -1056,6 +1247,15 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Draw {
+            verb,
+            raw,
+            element_n,
+            args,
+        } = &line
+        {
+            return self.run_draw(c, verb, raw, *element_n, args);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -1136,6 +1336,105 @@ impl<T: Transport> Client<T> {
             _ => {}
         }
         Ok(json!({ "via": via }))
+    }
+
+    fn run_draw(
+        &mut self,
+        c: &WireCommand,
+        verb: &str,
+        raw: &str,
+        element_n: Option<u32>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        if !self.cfg.enable_draw {
+            return Err(format!("bad_command: draw capability is disabled ({verb})"));
+        }
+        let mapping = match c.frame_seq.or(c.seq) {
+            Some(seq) => self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m),
+            None => self.frames.back().map(|(_, m)| *m),
+        };
+        let resolved_element = if let Some(n) = element_n {
+            let el = if let Some(r) = &c.element {
+                if r.n != n {
+                    return Err("bad_command: element id differs from the table reference".into());
+                }
+                let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+                table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?
+            } else {
+                let (_, table) = self.tables.back().ok_or("stale_target")?;
+                table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?
+            };
+            if el.role == privacy::SECURE_ROLE {
+                return Err("draw_secure_field".into());
+            }
+            if let (Some(target), Some(m)) = (self.binding(), mapping)
+                && let Ok(tree) = self.b.ax.tree(target, m.region, m.frame)
+            {
+                let (now, _) = privacy::element_table(&tree, target, m.frame);
+                if let Some(current) = now.into_iter().find(|e| {
+                    e.n == Some(n)
+                        || (e.role == el.role
+                            && (e.title.as_ref(), e.label.as_ref(), e.id.as_ref())
+                                == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
+                            && (e.x - el.x).abs() <= 2
+                            && (e.y - el.y).abs() <= 2)
+                }) {
+                    if current.role == privacy::SECURE_ROLE {
+                        return Err("draw_secure_field".into());
+                    }
+                    Some(current)
+                } else {
+                    Some(el)
+                }
+            } else {
+                Some(el)
+            }
+        } else {
+            None
+        };
+
+        if verb != "clear" && verb != "erase" {
+            let draw_rect = draw_bounding_rect(verb, args, resolved_element.as_ref());
+            if let Some(dr) = draw_rect {
+                if let Some((_, table)) = self.tables.back()
+                    && table
+                        .iter()
+                        .any(|el| el.role == privacy::SECURE_ROLE && rects_overlap(dr, [el.x, el.y, el.w, el.h]))
+                {
+                    return Err("draw_secure_field".into());
+                }
+                if let (Some(target), Some(m)) = (self.binding(), mapping)
+                    && let Ok(tree) = self.b.ax.tree(target, m.region, m.frame)
+                    && tree_has_secure_overlap(&tree, target, dr)
+                {
+                    return Err("draw_secure_field".into());
+                }
+                if self.binding().is_none() {
+                    if let Some(el) = self.b.ax.focused_element()
+                        && el.role == privacy::SECURE_ROLE
+                    {
+                        if (el.w > 0 && el.h > 0 && rects_overlap(dr, [el.x, el.y, el.w, el.h]))
+                            || el.w <= 0
+                            || el.h <= 0
+                        {
+                            return Err("draw_secure_field".into());
+                        }
+                    } else if self.b.ax.focused_is_password() == Some(true) {
+                        return Err("draw_secure_field".into());
+                    }
+                }
+            }
+        }
+
+        self.emit_event(LiveEvent::Draw {
+            verb: verb.to_string(),
+            raw: raw.to_string(),
+            args: args.clone(),
+            frame: mapping.map(|m| m.frame),
+            region: mapping.map(|m| m.region),
+            element: resolved_element,
+        });
+        Ok(json!({ "via": "overlay" }))
     }
 
     fn post(
@@ -2142,5 +2441,199 @@ mod tests {
         assert_eq!(v["type"], ev::AX_RESULT);
         assert_eq!(v["data"]["elements"][0]["role"], "field");
         assert_eq!(v["data"]["elements"][0]["title"], "Search or enter address");
+    }
+
+    #[test]
+    fn draw_capability_and_guide_mode_handling() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // Without enable_draw, draw capability is omitted and draw commands fail with bad_command.
+        let (transport, mut brain) = mem_pair();
+        let mut cfg = ClientConfig::new("freefall-linux/0.3");
+        cfg.mode = Mode::Guide;
+        let mut c = Client::new(cfg, transport, fakes::backends(None).0);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let Some(Incoming::Text(raw)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected session.create");
+        };
+        let create: Value = serde_json::from_str(&raw).unwrap();
+        let caps = create["data"]["capabilities"].as_array().unwrap();
+        assert!(!caps.iter().any(|v| v == "draw"), "disabled by default: {caps:?}");
+        let err = c
+            .run(&WireCommand {
+                cmd_id: "d1".into(),
+                line: "circle 100 100 20".into(),
+                seq: None,
+                frame_seq: None,
+                mode: Some(Mode::Guide),
+                target: None,
+                element: None,
+                confirmed: None,
+                activate: None,
+            })
+            .unwrap_err();
+        assert!(err.starts_with("bad_command"), "{err}");
+
+        // With enable_draw in Guide mode, capability is advertised and LiveEvent::Draw is emitted.
+        let (transport, mut brain) = mem_pair();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_log = events.clone();
+        let mut cfg = ClientConfig::new("freefall-linux/0.3");
+        cfg.mode = Mode::Guide;
+        cfg.enable_draw = true;
+        let mut c = Client::new(cfg, transport, fakes::backends(None).0);
+        c.set_event_sink(Box::new(move |ev| ev_log.borrow_mut().push(ev)));
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let Some(Incoming::Text(raw)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected session.create");
+        };
+        let create: Value = serde_json::from_str(&raw).unwrap();
+        let caps = create["data"]["capabilities"].as_array().unwrap();
+        assert!(caps.iter().any(|v| v == "draw"), "missing draw cap: {caps:?}");
+
+        c.frames.push_back((
+            1,
+            Mapping {
+                region: [0.0, 0.0, 1280.0, 800.0],
+                frame: [1280, 800],
+            },
+        ));
+        let res = c
+            .run(&WireCommand {
+                cmd_id: "d2".into(),
+                line: r#"circle 200 300 40 "Settings" color=blue"#.into(),
+                seq: Some(1),
+                frame_seq: Some(1),
+                mode: Some(Mode::Guide),
+                target: None,
+                element: None,
+                confirmed: None,
+                activate: None,
+            })
+            .unwrap();
+        assert_eq!(res, json!({"via": "overlay"}));
+        let logged = events.borrow();
+        assert!(matches!(
+            &logged[0],
+            LiveEvent::Draw { verb, frame: Some([1280, 800]), .. } if verb == "circle"
+        ));
+    }
+
+    #[test]
+    fn draw_refuses_secure_password_fields_with_draw_secure_field() {
+        use crate::backend::{Accessibility, AxAction};
+        use crate::fakes;
+        use crate::transport::mem_pair;
+
+        struct SecureAx;
+        impl Accessibility for SecureAx {
+            fn tree(
+                &mut self,
+                _target: TargetBinding,
+                _region: [f64; 4],
+                _frame: [u32; 2],
+            ) -> Result<Vec<AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _target: TargetBinding,
+                _element: &AxElement,
+                _action: &AxAction,
+            ) -> Result<&'static str, String> {
+                Err("no_target_app".into())
+            }
+            fn focused_element(&mut self) -> Option<AxElement> {
+                Some(AxElement {
+                    role: privacy::SECURE_ROLE.into(),
+                    x: 100,
+                    y: 200,
+                    w: 220,
+                    h: 36,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let (transport, _brain) = mem_pair();
+        let mut backends = fakes::backends(None).0;
+        backends.ax = Box::new(SecureAx);
+        let mut cfg = ClientConfig::new("freefall-linux/0.3");
+        cfg.mode = Mode::Guide;
+        cfg.enable_draw = true;
+        let mut c = Client::new(cfg, transport, backends);
+        c.frames.push_back((
+            1,
+            Mapping {
+                region: [0.0, 0.0, 1280.0, 800.0],
+                frame: [1280, 800],
+            },
+        ));
+        c.tables.push_back((
+            "t1".into(),
+            vec![AxElement {
+                n: Some(1),
+                role: privacy::SECURE_ROLE.into(),
+                x: 100,
+                y: 200,
+                w: 220,
+                h: 36,
+                ..Default::default()
+            }],
+        ));
+
+        let cmd = |line: &str, el: Option<ElementRef>| WireCommand {
+            cmd_id: "d".into(),
+            line: line.into(),
+            seq: Some(1),
+            frame_seq: Some(1),
+            mode: Some(Mode::Guide),
+            target: None,
+            element: el,
+            confirmed: None,
+            activate: None,
+        };
+
+        // Overlapping coordinates refused.
+        assert_eq!(
+            c.run(&cmd("box 110 205 100 20", None)).unwrap_err(),
+            "draw_secure_field"
+        );
+        // Targeting #1 refused.
+        assert_eq!(
+            c.run(&cmd(
+                "circle #1",
+                Some(ElementRef {
+                    table: "t1".into(),
+                    n: 1
+                })
+            ))
+            .unwrap_err(),
+            "draw_secure_field"
+        );
+        // Non-overlapping coordinates and clear are allowed.
+        assert!(c.run(&cmd("circle 600 600 30", None)).is_ok());
+        assert!(c.run(&cmd("clear", None)).is_ok());
     }
 }
