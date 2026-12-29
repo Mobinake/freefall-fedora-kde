@@ -60,6 +60,8 @@ FREEFALL_ENVS = {
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
     "FREEFALL_GATE_PROFILE": "gate_profile",
+    "FREEFALL_DEBUG_VISUAL_RING": "debug_visual_ring",
+    "FREEFALL_VISUAL_RING_DIR": "visual_ring_dir",
 }
 
 # Where Windows keeps the environment variables new processes get: the
@@ -196,6 +198,10 @@ _CWD_CONFIG_REFUSED = frozenset(
         "data_dir",
         "runs_dir",
         "log_sessions",
+        # Visual ring-buffer screenshots: a cloned repo must not force screen
+        # captures to disk or redirect where they are saved.
+        "debug_visual_ring",
+        "visual_ring_dir",
         # Which display is captured, and the frame guard's allowed box.
         "display",
         "pointer_guard_box",
@@ -435,6 +441,10 @@ class Config:
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
+    # Local visual ring-buffer debugging (telemetry.VisualRingBuffer): stores
+    # the last 5 runs (max 25 MB total) under $XDG_DATA_HOME/freefall/last_runs.
+    debug_visual_ring: bool = True
+    visual_ring_dir: str = ""  # empty = default XDG path
     data_dir: str = str(Path.home() / ".freefall")
     # Per-app notes (data_dir/app-notes.json, `freefall notes`): sent to the
     # model only for the app they are written for. False: never sent. A

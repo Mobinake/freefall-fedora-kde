@@ -19,7 +19,7 @@ import time
 import unicodedata
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import AsyncIterator, Callable, Iterable, Protocol, TextIO
+from typing import Any, AsyncIterator, Callable, Iterable, Protocol, TextIO
 from urllib.parse import urlsplit, urlunsplit
 
 from ..act.events import HeldState, OSEvent
@@ -135,7 +135,7 @@ from ..safety.acting import acting
 from ..safety.system_items import host_names
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
-from ..telemetry import Telemetry
+from ..telemetry import Telemetry, VisualRingBuffer, extract_visual_action
 from .. import typed_text
 from ..typed_text import holds_password
 from ..typed_text import remember as remember_typed
@@ -2721,6 +2721,7 @@ class Brain:
         gate: SafetyGate,
         clock: SessionClock,
         telemetry: Telemetry | None = None,
+        visual_ring: VisualRingBuffer | None = None,
         tasks: TaskStore | None = None,
         killswitch: KillSwitch | None = None,
         config: BrainConfig | None = None,
@@ -2881,6 +2882,10 @@ class Brain:
         self.gate = gate
         self.clock = clock
         self.telemetry = telemetry
+        # why: callers (server/session.py, cli.py) opt in explicitly so bare unit-test Brain instances never write to disk.
+        self.visual_ring = visual_ring
+        self._turn_drop_reasons: list[dict[str, str]] = []
+        self._turn_proposed_actions: list[dict[str, Any]] = []
         self.tasks = tasks or TaskStore()
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
@@ -3402,6 +3407,11 @@ class Brain:
     def _log(self, type_: str, **fields) -> None:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
+
+    def _record_visual_drop(self, raw: str, reason: str) -> None:
+        if self.visual_ring is None:
+            return
+        self._turn_drop_reasons.append({"raw": str(raw), "reason": str(reason)})
 
     async def model_called(self, *, turn: int, timing, images: int) -> None:
         """One planner request is over (its lines dispatched). The server's
@@ -4054,6 +4064,7 @@ class Brain:
 
     def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
         self._not_run(cmd)
+        self._record_visual_drop(cmd.raw, "rejected")
         if assessment is not None:
             assessment.cancel()
         timing.dispatched_t = self.clock.now()
@@ -4155,6 +4166,7 @@ class Brain:
         why = self._draw_refusal(cmd)
         if why is None:
             return False
+        self._record_visual_drop(cmd.raw, "rejected")
         if assessment is not None:
             assessment.cancel()
         timing.dispatched_t = self.clock.now()
@@ -4180,6 +4192,7 @@ class Brain:
         first = not self._stroke_capped
         self._stroke_capped = True
         self._not_run(cmd)
+        self._record_visual_drop(cmd.raw, "batch_barrier_skipped")
         if assessment is not None:
             assessment.cancel()
         if cmd.verb == "hold" and cmd.args.get("key") == "mouse":
@@ -6158,6 +6171,7 @@ class Brain:
         if cmd.verb == "hold" and cmd.args.get("key") == "mouse":
             self._planned_held.discard("mouse")  # the button never went down
         self._not_run(cmd)
+        self._record_visual_drop(cmd.raw, "interrupted")
         self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
         self.print(f"  SKIPPED {cmd.raw}: stopped before it was sent")
         self._log("stop_skipped", line=cmd.raw)
@@ -7296,6 +7310,7 @@ class Brain:
         moved = self._screen_moved
         assert moved is not None
         self._not_run(cmd)
+        self._record_visual_drop(cmd.raw, "stale")
         if assessment is not None:
             assessment.cancel()
         if cmd.verb in draw.ALL_DRAW_VERBS:
@@ -7323,6 +7338,7 @@ class Brain:
         for `assessment`; a fast line checked again gets the same keywords."""
         if self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "interrupted")
             timing.extra["skipped"] = "interrupted"
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
             if assessment is not None:
@@ -7367,6 +7383,7 @@ class Brain:
         if cmd.verb == "open" and not self.cfg.dry_run and self._is_duplicate_open(cmd):
             self._turn_actions.append(cmd.as_written)
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "repeat")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "duplicate open"))
@@ -7397,6 +7414,7 @@ class Brain:
             and self._matches_steered_avoid(cmd)
         ):
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "rejected")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "steered away from repeated click"))
@@ -7417,6 +7435,7 @@ class Brain:
             return
         if not self._releasing and (cmd.verb in MUTATING or cmd.verb in draw.ALL_DRAW_VERBS) and self._repeats(cmd):
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "repeat")
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)
             if assessment is not None:
@@ -7458,6 +7477,7 @@ class Brain:
             # recover.py: this line ran in the last turns and nothing changed.
             # It does not run again; the planner is told at the end of the turn.
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "repeat")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "repeated action"))
@@ -7487,6 +7507,7 @@ class Brain:
             return
         if cmd.verb == "open" and (opened_ago := self._opened_again(cmd)) is not None:
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "repeat")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "repeated action"))
@@ -7512,6 +7533,7 @@ class Brain:
             # it forward. The lines after it were
             # planned for this app in front, so they run.
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "repeat")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "repeated action"))
@@ -7540,6 +7562,7 @@ class Brain:
             if "n" in cmd.args.get("keys", ()):
                 self._refused_turn = True
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "repeat")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "repeated action"))
@@ -7669,6 +7692,7 @@ class Brain:
             first = not self._refused_turn
             self._refused_turn = True
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "repeat")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "repeated action"))
@@ -7689,6 +7713,7 @@ class Brain:
             return
         if not self._releasing and cmd.verb in MUTATING and self._turn_mutating_count >= 6:
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "batch_barrier_skipped")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "turn action cap reached"))
@@ -7707,6 +7732,7 @@ class Brain:
             return
         if not self._releasing and self._closed_turn and cmd.verb in MUTATING:
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "batch_barrier_skipped")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "after close in same turn"))
@@ -7725,6 +7751,7 @@ class Brain:
             return
         if not self._releasing and self._skip_mutating_turn and cmd.verb in MUTATING:
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "batch_barrier_skipped")
             if assessment is not None:
                 assessment.cancel()
             await self.gate.finalize(cmd, Verdict("deny", "close budget exceeded"))
@@ -7752,6 +7779,7 @@ class Brain:
                 allowed = bool(answers and answers[0].probability is not None and answers[0].probability > 0.5)
             if not allowed:
                 self._not_run(cmd)
+                self._record_visual_drop(cmd.raw, "batch_barrier_skipped")
                 if assessment is not None:
                     assessment.cancel()
                 await self.gate.finalize(cmd, Verdict("deny", "close budget exceeded"))
@@ -7941,6 +7969,7 @@ class Brain:
             timing.extra["risk_backend"] = verdict.backend
         self._note_decider_fallback(timing, verdict)
         if verdict.action == "deny":
+            self._record_visual_drop(cmd.raw, "rejected")
             timing.extra["deny_reason"] = verdict.reason  # why, for the stop note (public #2596, #1849)
             not_text = self._focus_not_text.pop(id(cmd), None)
             if not_text is not None:
@@ -8163,6 +8192,9 @@ class Brain:
         # Read before the line counts as moving focus: the client's focus
         # report is from before it, which is what the note needs.
         self._stale_note = self._stale_focused_note(cmd) if res.error == "stale_target" else None
+        if res.error == "stale_target":
+            timing.extra["visual_stale"] = True
+            self._record_visual_drop(cmd.raw, "stale")
         if cmd.verb == "drag" and res.error is None:
             self._slider_drag = self._slider_under(cmd)
         if id(cmd) in self._app_left_ids:
@@ -8967,6 +8999,8 @@ class Brain:
 
         self._turn_request_t = request_t
         self._named_lines.clear()
+        self._turn_drop_reasons = []
+        self._turn_proposed_actions = []
         parser = LineParser(
             width=frame.width,
             height=frame.height,
@@ -9028,6 +9062,8 @@ class Brain:
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        turn_t0 = time.monotonic()
+        visual_recorded = False
         stop_task = asyncio.create_task(self._stop_watch())
         line_start: float | None = None
         stopped = False
@@ -9052,10 +9088,12 @@ class Brain:
                     # `done` ends the turn: lines the model wrote after it never run.
                     self.print(f"ignored after done: {p.raw}")
                     self._log("after_done", turn=turn, raw=p.raw)
+                    self._record_visual_drop(p.raw, "batch_barrier_skipped")
                     continue
                 if rejected:
                     self.print(f"skipped after a rejected line: {p.raw}")
                     self._log("after_rejected", turn=turn, raw=p.raw)
+                    self._record_visual_drop(p.raw, "batch_barrier_skipped")
                     skipped.append(p.raw)
                     continue
                 if isinstance(p, Rejected):
@@ -9065,11 +9103,13 @@ class Brain:
                         self._verb_told.add("copy")
                         self.feedback.append(COPY_SELECTION_NOTE.format(mod=self._shortcut_mod()))
                     self._log("rejected", raw=p.raw, reason=p.reason)
+                    self._record_visual_drop(p.raw, "rejected")
                     self._turn_refused[" ".join(p.raw.split())[:120]] = str(p.reason)[:120]
                     rejected = True
                     continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
+                self._turn_proposed_actions.append(extract_visual_action(p))
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -9213,6 +9253,30 @@ class Brain:
                 detail = error_text(exc, limit=500)
                 self.print(f"provider error: {detail[:300]}")
                 self._log("provider_error", error=detail)
+                if self.visual_ring is not None and not visual_recorded:
+                    visual_recorded = True
+                    pt_err = getattr(self.provider, "timing", None)
+                    lat_ms = (time.monotonic() - turn_t0) * 1000.0
+                    try:
+                        self.visual_ring.record_turn(
+                            turn=turn,
+                            jpeg_bytes=frame.jpeg,
+                            width=frame.width,
+                            height=frame.height,
+                            seq=frame.seq,
+                            task=self.task,
+                            model=str(getattr(self.provider, "name", "")),
+                            status="error",
+                            prompt_summary=logged,
+                            raw_response="".join(text_parts),
+                            actions=list(self._turn_proposed_actions),
+                            timing=pt_err,
+                            latency_ms=lat_ms,
+                            changed_rect=(frame.meta or {}).get("changed_rect"),
+                            drop_reasons=list(self._turn_drop_reasons),
+                        )
+                    except Exception:
+                        pass  # why: visual debug telemetry must never mask the real turn error
             children = [disp_task, *assessments, *watchers]
             for child in children:
                 child.cancel()
@@ -9255,6 +9319,34 @@ class Brain:
             restarts=guard.restarts,
         )
         self._reply_prose.append(list(parser.prose[-5:]))
+        if self.visual_ring is not None and not visual_recorded:
+            visual_recorded = True
+            req_start = getattr(pt, "request_start", None)
+            done_at = getattr(pt, "done_at", None)
+            if isinstance(req_start, (int, float)) and isinstance(done_at, (int, float)) and done_at >= req_start:
+                turn_latency_ms = (done_at - req_start) * 1000.0
+            else:
+                turn_latency_ms = (time.monotonic() - turn_t0) * 1000.0
+            try:
+                self.visual_ring.record_turn(
+                    turn=turn,
+                    jpeg_bytes=frame.jpeg,
+                    width=frame.width,
+                    height=frame.height,
+                    seq=frame.seq,
+                    task=self.task,
+                    model=str(getattr(self.provider, "name", "")),
+                    status="interrupted" if (stopped or self.killswitch.stopped) else "ok",
+                    prompt_summary=logged,
+                    raw_response="".join(text_parts),
+                    actions=list(self._turn_proposed_actions),
+                    timing=pt,
+                    latency_ms=turn_latency_ms,
+                    changed_rect=(frame.meta or {}).get("changed_rect"),
+                    drop_reasons=list(self._turn_drop_reasons),
+                )
+            except Exception:
+                pass  # why: visual debug telemetry must never break the planner loop
         await self.model_called(turn=turn, timing=pt, images=len(images))
         if skipped:
             shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
@@ -12842,6 +12934,17 @@ class Brain:
             commands=result.commands,
             error=result.error,
         )
+        if self.visual_ring is not None:
+            try:
+                self.visual_ring.finish_session(
+                    status=result.status,
+                    success=result.status == "done",
+                    task=self.task,
+                    model=str(getattr(self.provider, "name", "")),
+                    turns=turn,
+                )
+            except Exception:
+                pass  # why: visual debug telemetry must never break returning RunResult
         return result
 
 
