@@ -96,6 +96,19 @@ def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 
 
 @pytest.fixture(autouse=True)
+def _no_real_visual_ring_dir(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Session(Config(...)) inherits debug_visual_ring=True with an empty
+    visual_ring_dir, which falls back to telemetry.default_visual_ring_dir().
+    Redirect that fallback to a per-test temp folder without overriding
+    XDG_DATA_HOME or FREEFALL_VISUAL_RING_DIR, so tests that set either env
+    var or cfg.visual_ring_dir explicitly still behave as expected."""
+    from freefall import telemetry
+
+    ring_dir = tmp_path_factory.mktemp("visual-ring")
+    monkeypatch.setattr(telemetry, "default_visual_ring_dir", lambda: ring_dir)
+
+
+@pytest.fixture(autouse=True)
 def _no_callers_data_dirs(monkeypatch: pytest.MonkeyPatch):
     """The environment outranks a config file, so a data or runs folder set
     in the shell that runs the tests would replace each test's temporary one:
