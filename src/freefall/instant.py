@@ -39,6 +39,7 @@ from pathlib import Path
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
+from .brain.utils import is_browser  # noqa: F401  # re-exported for callers
 from .commands import MAX_TYPE_CHARS, element_name, quote
 from .elements import SECURE_ROLES
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
@@ -115,50 +116,7 @@ _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SH
 # when the app input goes to is a known browser; anywhere else (or when the
 # brain does not know the app) the phrase goes to the model. Undo is global.
 BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
-# Browser app names as the clients report them (macOS localizedName, the
-# Windows and Linux target's name), lowercased, without ".exe".
-_BROWSER_NAMES = frozenset(
-    {
-        "chrome",
-        "msedge",
-        "edge",
-        "arc",
-        "orion",
-        "zen",
-        "zen browser",
-        "duckduckgo",
-        "librewolf",
-        "tor browser",
-        "mullvad browser",
-        "waterfox",
-        "floorp",
-        "vivaldi",
-        "sigmaos",
-        "dia",
-        "comet",
-        "thorium",
-        "yandex",
-        "whale",
-        "naver whale",
-        "epiphany",
-        "gnome web",
-        "konqueror",
-    }
-)
-# Families with channels and editions: "Google Chrome Canary", "Firefox
-# Developer Edition", "Safari Technology Preview", "Microsoft Edge Beta".
-_BROWSER_FAMILY = re.compile(
-    r"^(?:google\s+chrome|chromium|microsoft\s+edge|mozilla\s+firefox|firefox|safari|brave(?:\s+browser)?|opera)"
-    r"(?:\s.*)?$"
-)
-
-
-def is_browser(app: str | None) -> bool:
-    """True when `app` (a reported or target app name) is a known web browser."""
-    if not isinstance(app, str):
-        return False
-    name = re.sub(r"\.exe$", "", app.strip().lower()).strip()
-    return name in _BROWSER_NAMES or bool(_BROWSER_FAMILY.match(name))
+# Browser app names and `is_browser` live in freefall.brain.utils (re-exported above).
 
 
 def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:

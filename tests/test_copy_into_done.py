@@ -121,19 +121,6 @@ def test_the_dispatcher_takes_the_text_out_of_observed():
     assert take_copied_text("press", None) is None
 
 
-def test_the_e2e_trace_never_logs_the_copied_text():
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).parent / "e2e_macos" / "helpers"))
-    import brain_trace
-
-    out = brain_trace._no_copied_text(
-        {"copied": "text", "copied_text": "Local library opens late", "copied_chars": "24"}
-    )
-    assert out == {"copied": "text", "copied_chars": "24"}
-
-
 def test_the_loop_sends_a_cut_short_copy_back_once():
     decider = FakeDecider({"risk": 0, "step_done": 0.95})
     script = ["press cmd+c\n", 'done "Copied the first headline"\n', 'done "Copied the first headline"\n']

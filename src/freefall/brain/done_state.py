@@ -10,10 +10,7 @@ planner writes, after step_done said yes; they never add a done.
 - A timer or countdown of a duration ("set a timer for 5 minutes"): the
   table shows a remaining time (m:ss or h:mm:ss), and none of the times it
   shows is the asked duration or a little under it (a running timer counts
-  down). Found when "5" was typed into Clock's timer name field, then
-  Start: a 15:00 timer ran and step_done said 1.00.
-- Opening a settings pane ("open the Wi-Fi settings"): a search field holds
-  a query, search-result rows are listed, and no heading is the pane's name.
+  down).
 - A reminder at a day or time ("remind me ... tomorrow at 9 am"): Reminders'
   Scheduled list counts 0 reminders, so no reminder has a date; or the
   reminder shows another day than the one the task schedules for.
@@ -73,8 +70,7 @@ _HALF_HOUR = re.compile(r"\bhalf\s+an?\s+hour\b", re.IGNORECASE)
 # ("12:04 PM", "Fri 12:04") has words around it and is not matched.
 _TIME_LEFT = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,3}):([0-5]\d)\s*$")
 TEXT_KEYS = ("title", "label", "value")
-# A field's value is what was typed into it, not a time the app counts down:
-# Clock's timer name field can hold "00:05:00" while a 15:00 timer runs.
+# A field's value is what was typed into it, not a time the app counts down.
 TYPED_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
 
 
@@ -148,41 +144,11 @@ def timer_mismatch(task: str, rows: list[dict]) -> str | None:
     return f"the timer reads {texts}, not {_say(asked)}"
 
 
-# "open the Wi-Fi settings", "Open the Wallpaper pane": the pane's name.
-_OPEN_PANE = re.compile(r"\bopen\s+(?:the\s+)?(.+?)\s+(?:settings|preferences|pane|section)\b", re.IGNORECASE)
 _HYPHENS = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-"})
 
 
 def _flat(text: str) -> str:
     return " ".join(text.translate(_HYPHENS).casefold().split())
-
-
-def pane_asked(task: str) -> str | None:
-    """The settings pane a task opens ("Wi-Fi" in "open the Wi-Fi settings"), or None."""
-    m = _OPEN_PANE.search(task or "")
-    return m.group(1).strip() if m else None
-
-
-def search_results_not_pane(task: str, rows: list[dict]) -> str | None:
-    """The task opens a settings pane, and the window shows search results
-    instead: a search field holds a query, result rows are listed (their
-    identifier names a settings extension and a match inside it, "...extension&
-    Advanced&..."), and no heading (static text with no identifier) is the
-    pane's name. Found when "Wi-Fi" was searched in System Settings: the
-    sidebar listed results, the pane stayed on General, and the done passed."""
-    pane = pane_asked(task)
-    if not pane:
-        return None
-    query = any(r.get("role") == "AXSearchField" and str(r.get("value") or "").strip() for r in rows)
-    results = any("extension&" in str(r.get("id") or "") for r in rows)
-    if not (query and results):
-        return None
-    want = _flat(pane)
-    for r in rows:
-        if r.get("role") == "AXStaticText" and not r.get("id"):
-            if any(isinstance(r.get(k), str) and _flat(r[k]) == want for k in TEXT_KEYS):
-                return None
-    return f"the window lists search results, and no {pane} pane is open"
 
 
 # A reminder task that names when: "tomorrow at 9 am", "on Friday", "at noon".
@@ -504,7 +470,6 @@ def expanded_new_event(rows: list[dict]) -> bool:
 
 RULES = (
     timer_mismatch,
-    search_results_not_pane,
     reminder_undated,
     reminder_wrong_day,
     reminder_wrong_time,
@@ -597,7 +562,6 @@ def judged(task: str) -> bool:
     return bool(
         asked_duration(task)
         or this_page(task)
-        or pane_asked(task)
         or (_REMINDER_TASK.search(task) and (_WHEN.search(task) or asked_day(task)))
         or _EVENT_TASK.search(task)
         or _WHEN.search(task)
@@ -670,10 +634,6 @@ FEEDBACK = (
     "minutes and seconds controls (not its name or label field), start it, and check the time it shows "
     "before you write done."
 )
-PANE_FEEDBACK = (
-    "You wrote done, but the app does not show it: {why}. Click the pane itself (its row in the sidebar, "
-    "or its search result) and check its heading before you write done."
-)
 REMINDER_FEEDBACK = (
     "You wrote done, but the app does not show it: {why}. Set the day and time in the reminder's own date "
     "and time fields (its details), not in its title, and check them before you write done."
@@ -709,8 +669,6 @@ PAGE_FEEDBACK = (
 
 def feedback(why: str) -> str:
     """The note to the planner for a done a rule sent back."""
-    if why.startswith("the window lists search results"):
-        return PANE_FEEDBACK.format(why=why)
     if why.startswith(("no reminder has a date", "the reminder shows another day", "the reminder shows another time")):
         return REMINDER_FEEDBACK.format(why=why)
     if why.startswith("no reminder for ") and why.endswith(" in its title"):

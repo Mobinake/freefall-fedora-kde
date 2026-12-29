@@ -79,6 +79,7 @@ from typing import Any
 
 from ..commands import element_names
 from ..elements import LAYERS, ElementTable
+from .types import ActionRecord, Ran  # noqa: F401  # re-exported for callers
 
 # What a proof counts as: above the early done threshold (0.8), below 1.
 PROOF_P = 0.95
@@ -162,22 +163,6 @@ _WORD = re.compile(r"\w+", re.UNICODE)
 
 def words(text: Any) -> list[str]:
     return _WORD.findall(text.casefold()) if isinstance(text, str) else []
-
-
-@dataclass
-class Ran:
-    """One action line of the run, as _dispatch saw it."""
-
-    turn: int
-    verb: str
-    ok: bool  # posted with no error
-    asked: bool  # the gate asked, or the user confirmed it
-    element: dict | None = None  # the table row an element line acted on
-    text: str = ""  # typed text
-    keys: tuple[str, ...] = ()
-    table: ElementTable | None = None  # the table the line was planned on
-    copied: str = ""  # the text this line's copy chord put on the clipboard (ExecResult.copied_text)
-    menu: str = ""  # the client's observed.menu for the line: "opened", "closed", "not_opened" or ""
 
 
 @dataclass

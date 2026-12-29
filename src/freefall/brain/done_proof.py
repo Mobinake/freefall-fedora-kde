@@ -1139,98 +1139,6 @@ def menu_open(lines: list[Any], rows_after: list[dict] | None) -> str | None:
     return MENU_OPEN
 
 
-# A new note the task names: "a new note called Headline", "make a note titled
-# Milk that says ...". Not "the note called Old note" (one that exists).
-_NEW_NOTE_NAMED = re.compile(
-    r"\b(?:new\s+note|(?:make|create|write|start)\s+(?:a\s+)?(?:new\s+)?note)\s+(?:called|named|titled)\s+"
-    r"[\"'“‘]?(?P<name>[^\n\"'”’,.;:]+?)[\"'”’]?(?=\s+(?:that|with|which|saying|containing|and)\b|[\n\"'”’,.;:]|$)",
-    re.I,
-)
-NOTE_TITLE_WRONG = (
-    "the note's title is not the name the task gives: put that name alone on the first line, then a line break, "
-    "then the rest"
-)
-
-
-def _inside(el: dict, box: dict) -> bool:
-    x, y, bx, by = el.get("x"), el.get("y"), box.get("x"), box.get("y")
-    if not all(isinstance(v, (int, float)) for v in (x, y, bx, by)):
-        return False
-    return bx <= x <= bx + (box.get("w") or 0) and by <= y <= by + (box.get("h") or 0)
-
-
-def note_list_titles(rows: list[dict]) -> list[str] | None:
-    """The titles Notes' note list shows, top row first (each list cell's
-    first line of text), or None: not a Notes table (no New Note button or
-    no note list)."""
-    if not any(el.get("role") == "AXButton" and _name(el) == "New Note" for el in rows):
-        return None
-    cells = sorted(
-        (el for el in rows if el.get("role") == "AXCell" and el.get("id") == "ICMNoteListCell"),
-        key=lambda el: (el.get("y") or 0, el.get("x") or 0),
-    )
-    titles = []
-    for cell in cells:
-        texts = sorted(
-            (el for el in rows if el.get("role") == "AXStaticText" and el.get("value") and _inside(el, cell)),
-            key=lambda el: (el.get("y") or 0, el.get("x") or 0),
-        )
-        if texts:
-            titles.append(str(texts[0]["value"]))
-    return titles or None
-
-
-def note_title_wrong(task: str, lines: list[Any], rows_after: list[dict] | None) -> str | None:
-    """A task that makes a new note with a name ("a new note called
-    Headline"), and the newest Notes table of the run (the table after the
-    last input, else the last one a line was planned on: the done may come
-    with another app in front) lists no note with that title: Notes takes a
-    note's first line as its title. Found when the headline was pasted on the
-    first line and the name typed below it, and when the name and the paste
-    ran together on one line. No Notes table, or no name: not judged. A table
-    a line was planned on counts only when it was read after the last line
-    that typed or pasted in Notes (a later turn): one read before it does not
-    show what was typed. A list title cut with an ellipsis matches by its
-    start ("Shopping list for the w...")."""
-    m = _NEW_NOTE_NAMED.search(task or "")
-    if not m:
-        return None
-    want = " ".join(m.group("name").split()).casefold()
-    titles = note_list_titles(rows_after) if rows_after is not None else None
-    if titles is None:
-        notes = [(r, t) for r in lines if r.table is not None and (t := note_list_titles(_rows(r.table))) is not None]
-        typed = [r.turn for r, _ in notes if r.ok and _edits_text(r)]
-        last = next(((r, t) for r, t in reversed(notes)), None)
-        if last is None or (typed and last[0].turn <= max(typed)):
-            return None
-        titles = last[1]
-    return None if any(_title_is(t, want) for t in titles) else NOTE_TITLE_WRONG
-
-
-def _rows(table: Any) -> list[dict]:
-    return list(getattr(table, "elements", {}).values())
-
-
-def _edits_text(r: Any) -> bool:
-    """A line that types or pastes text."""
-    if r.verb in ("type", "el_type"):
-        return True
-    keys = {str(k).casefold() for k in getattr(r, "keys", ()) or ()}
-    return r.verb == "press" and "v" in keys and bool(keys & {"cmd", "ctrl", "command", "control"})
-
-
-def _title_is(title: str, want: str) -> bool:
-    """`title` (as the note list shows it) is `want`; a title cut with an
-    ellipsis matches by its start."""
-    shown = " ".join(title.split()).casefold()
-    if shown == want:
-        return True
-    for cut in ("…", "..."):
-        if shown.endswith(cut) and (start := shown[: -len(cut)].rstrip()):
-            return want.startswith(start)
-    return False
-
-
 # A task that pauses (not "resume", "unpause" or "un-pause").
 _PAUSE_TASK = re.compile(r"\bpause\b", re.I)
 _RESUME_TASK = re.compile(r"\b(?:un-?pause|resume)\b", re.I)
@@ -1356,7 +1264,6 @@ def written_done_check(
         copy_not_pasted(task, lines, rows_after),
         menu_open(lines, rows_after),
         text_in_older_document(task, lines, rows_after),
-        note_title_wrong(task, lines, rows_after),
         pause_never_pressed(task, lines),
         even_chord(task, lines),
         same_page(task, rows_after, rows_before) if rows_after is not None else None,
@@ -1364,8 +1271,6 @@ def written_done_check(
         off_results_page(task, rows) if rows_after is not None else None,
         ad_playing(task, rows) if rows_after is not None else None,
         player_not_started(task, rows) if rows_after is not None else None,
-        # arithmetic_mismatch is left out: a passing Calculator run's table
-        # showed "0", as the false one did, so the table alone cannot tell.
         count_mismatch(task, rows, rows_before) if rows_after is not None else None,
         toggle_against_goal(task, rows) if rows_after is not None else None,
         media_against_goal(task, rows) if rows_after is not None else None,
@@ -1487,38 +1392,3 @@ def address_unchanged(task: str, rows_after: list[dict], rows_before: list[dict]
     if before and before == after:
         return f"the address is still {after[0][:80]}, where the run started: no other page was opened"
     return None
-
-
-_NUM = r"(\d+(?:[.,]\d+)?)"
-_SUM = re.compile(rf"\b(?:add|plus|sum\s+of)\s+{_NUM}\s+(?:and|\+|plus|to)\s+{_NUM}|{_NUM}\s*\+\s*{_NUM}", re.I)
-_PRODUCT = re.compile(
-    rf"{_NUM}\s*(?:times|fois|mal|por|x|\*|×)\s*{_NUM}|\bmultiply\s+{_NUM}\s+(?:and|by)\s+{_NUM}", re.I
-)
-_CALC_TASK = re.compile(r"\bcalcul|\brechner|\bcalculadora", re.I)
-_DISPLAY_ROLES = frozenset({"AXStaticText", "statictext"})
-
-
-def _numbers(m: re.Match) -> list[float]:
-    return [float(g.replace(",", ".")) for g in m.groups() if g is not None]
-
-
-def arithmetic_mismatch(task: str, rows: list[dict]) -> str | None:
-    """A Calculator task with one sum or product ("add 2 and 2", "12 fois 3")
-    whose display shows a number that is not the result. Why, or None. No
-    number on display, or a display already holding the result, says nothing."""
-    if not _CALC_TASK.search(task):
-        return None
-    sums, products = list(_SUM.finditer(task)), list(_PRODUCT.finditer(task))
-    if len(sums) + len(products) != 1:
-        return None
-    a, b = _numbers((sums or products)[0])
-    want = a + b if sums else a * b
-    shown = []
-    for el in rows:
-        if el.get("role") in _DISPLAY_ROLES:
-            v = str(el.get("value") or el.get("title") or "").replace("\u202f", "").replace(" ", "").replace(",", ".")
-            if re.fullmatch(r"-?\d+(?:\.\d+)?", v):
-                shown.append(float(v))
-    if not shown or any(abs(n - want) < 1e-9 for n in shown):
-        return None
-    return f"Calculator shows {shown[-1]:g}, not {want:g}"

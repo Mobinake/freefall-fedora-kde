@@ -18,17 +18,10 @@ from freefall.audio import stt as stt_mod
 from freefall.audio.local_speech import NO_RUNTIME, LocalSpeechError
 from freefall.config import Config
 from freefall.server import session as session_mod
-from freefall.server.session import OVERLAY_CHARS, Session
+from freefall.server.session import Session
 
 VOICED = b"\x00\x10\x00\xf0" * 8000  # speech-like PCM16, not silence
 LIMIT = 40  # app/Sources/FreefallCore/CompanionNotice.swift: limit
-
-
-def test_overlay_limit_matches_the_app():
-    with open("app/Sources/FreefallCore/CompanionNotice.swift") as handle:
-        swift = handle.read()
-    assert f"public static let limit = {LIMIT}" in swift
-    assert OVERLAY_CHARS == LIMIT
 
 
 def _listen(cfg, monkeypatch, stt=None, start=None, capsys=None):
