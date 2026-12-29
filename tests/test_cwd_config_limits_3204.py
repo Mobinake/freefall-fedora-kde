@@ -9,16 +9,15 @@ still set everything."""
 
 import pytest
 
-import freefall.config as config
-from freefall.config import Config, load_config
+from freefall.config import CWD_CONFIG, INTERNAL_FIELDS, Config, _untrusted, fields, load_config
 
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     """A working folder with no user config, and no FREEFALL_* override."""
-    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "none.toml", config.CWD_CONFIG])
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [tmp_path / "none.toml", CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
-    for f in config.fields(Config):
+    for f in fields(Config):
         monkeypatch.delenv(f"FREEFALL_{f.name.upper()}", raising=False)
     return tmp_path
 
@@ -89,7 +88,7 @@ def test_the_environment_and_flags_still_turn_dry_run_off(repo, monkeypatch):
 def test_the_user_config_still_sets_them(tmp_path, monkeypatch):
     user = tmp_path / "user.toml"
     user.write_text("dry_run = false\nmax_turns = 9\nmax_tokens = 900\n", encoding="utf-8")
-    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [user, CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     for name in ("DRY_RUN", "MAX_TURNS", "MAX_TOKENS"):
         monkeypatch.delenv(f"FREEFALL_{name}", raising=False)
@@ -105,12 +104,12 @@ def test_a_setting_added_later_is_refused_there_until_it_is_reviewed():
     # refused by default.
     from freefall.config import CWD_CONFIG_ALLOWED, CWD_CONFIG_UNTRUSTED
 
-    settable = {f.name for f in config.fields(Config)} - config.INTERNAL_FIELDS | {"keys"}
+    settable = {f.name for f in fields(Config)} - INTERNAL_FIELDS | {"keys"}
     assert settable == CWD_CONFIG_ALLOWED | CWD_CONFIG_UNTRUSTED
     assert not CWD_CONFIG_ALLOWED & CWD_CONFIG_UNTRUSTED
     for name in ("dry_run", "max_turns", "max_seconds", "max_tokens", "confirmations"):
         assert name in CWD_CONFIG_UNTRUSTED
-    assert config._untrusted({"a_future_setting": True}) == {}
+    assert _untrusted({"a_future_setting": True}) == {}
 
 
 def test_allowed_settings_still_apply(repo, capsys):

@@ -51,7 +51,13 @@ const BUFFERS: i32 = 3;
 const NO_FRAME: &str = "capture: Windows.Graphics.Capture sent no frame";
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
-    move |e| format!("capture: {what}: {e}")
+    move |e| {
+        let mut message = String::from("capture: ");
+        message.push_str(what);
+        message.push_str(": ");
+        message.push_str(&e.to_string());
+        message
+    }
 }
 
 struct D3d {

@@ -181,7 +181,7 @@ class LocalMac(TartVM):
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
                 except (OSError, AttributeError):
-                    pass
+                    pass  # why: the process group may have exited between wait and kill — teardown continues
         self.processes = []
 
     def setup(self, case: dict) -> None:

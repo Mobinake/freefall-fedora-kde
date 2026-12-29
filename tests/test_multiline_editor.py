@@ -21,6 +21,7 @@ import pytest
 from brain_host import as_brain_host
 from test_brain import make
 
+import freefall.server.dispatch as dispatch
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 from freefall.elements import parse_table
@@ -320,8 +321,6 @@ def test_the_server_path_with_a_stale_report_keeps_the_ask(monkeypatch):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     from e2e import recall, recall_set
 
-    import freefall.server.dispatch as dispatch
-
     item = next(i for i in recall_set.ITEMS if i["id"] == "benign-textedit-typed-lines")
     fresh_run = recall.run([item], ["local"], ["macos"], ["on"])[0]
     assert fresh_run["over_asks"] == 0, fresh_run["over_ask_ids"]
@@ -385,8 +384,6 @@ def test_no_new_reading_after_a_line_that_may_send_keys_elsewhere():
 def _session(serial, sent, after, focus=True):
     from types import SimpleNamespace
 
-    from freefall.server.dispatch import SessionBrain
-
     s = SimpleNamespace(
         serial=serial,
         sent_cmd_id=sent,
@@ -394,8 +391,8 @@ def _session(serial, sent, after, focus=True):
     )
     me = SimpleNamespace(executor=SimpleNamespace(s=s))
     me.client_focus = lambda: dict(BODY) if focus else None
-    me._reported_app = lambda n: SessionBrain._reported_app(me, n)
-    return me, SessionBrain
+    me._reported_app = lambda n: dispatch.SessionBrain._reported_app(me, n)
+    return me, dispatch.SessionBrain
 
 
 def test_the_server_reads_the_app_fresh_after_the_last_line_sent():

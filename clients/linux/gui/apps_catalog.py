@@ -118,7 +118,7 @@ def running_proc_names(proc_root: Path = Path("/proc")) -> set[str]:
             if comm:
                 names.add(comm)
         except OSError:
-            pass
+            pass  # why: a process can exit between listdir and reading comm — skip it
         try:
             exe = os.readlink(pdir / "exe")
             if exe.endswith(" (deleted)"):
@@ -127,7 +127,7 @@ def running_proc_names(proc_root: Path = Path("/proc")) -> set[str]:
             if base:
                 names.add(base)
         except OSError:
-            pass
+            pass  # why: the exe link is unreadable for kernel threads and exited processes
     return names
 
 

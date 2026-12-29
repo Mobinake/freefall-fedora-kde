@@ -24,7 +24,7 @@ from websockets.asyncio.client import unix_connect
 from websockets.asyncio.server import unix_serve
 
 from freefall.cli import _key_vendor, chatgpt_plan_check
-from freefall.config import Config
+from freefall.config import CWD_CONFIG, Config, load_config
 from freefall.providers import chatgpt, get_provider, winacl
 from freefall.providers.base import Message, ProviderError
 from freefall.server import Hub
@@ -320,9 +320,8 @@ def test_the_version_probe_runs_once_per_install_and_within_one_budget(tmp_path,
     clock = iter([0.0, 0.0, 9.0, 9.0])
     monkeypatch.setattr(chatgpt, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     tried = []
-    assert chatgpt.find_codex(None, env={"PATH": ""}, home=home, works=lambda e, t: tried.append(e)) == str(
-        home / ".local/bin/codex"
-    )
+    found = chatgpt.find_codex(None, env={"PATH": ""}, home=home, works=lambda e, t: tried.append(e))
+    assert found == str(home / ".local/bin/codex")
     assert tried == [str(home / ".local/bin/codex")]
 
 
@@ -564,18 +563,16 @@ def test_relative_empty_and_current_folder_path_entries_never_run(tmp_path, monk
 
 
 def test_a_cloned_repo_config_cannot_choose_the_codex_binary(tmp_path, monkeypatch, capsys):
-    import freefall.config as config
-
     planted = make_exe(tmp_path / "repo/tools/codex")
-    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "none.toml", config.CWD_CONFIG])
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [tmp_path / "none.toml", CWD_CONFIG])
     monkeypatch.chdir(tmp_path / "repo")
     (tmp_path / "repo/freefall.toml").write_text(
         f"codex_bin = {json.dumps(str(planted))}\nring_size = 3\n", encoding="utf-8"
     )
-    cfg = config.load_config()
+    cfg = load_config()
     assert cfg.codex_bin == "" and cfg.ring_size == 3  # harmless settings still apply
     assert "codex_bin" in capsys.readouterr().err
-    assert config.load_config(tmp_path / "repo/freefall.toml").codex_bin == str(planted)  # explicit --config
+    assert load_config(tmp_path / "repo/freefall.toml").codex_bin == str(planted)  # explicit --config
 
 
 @posix_only
@@ -1114,7 +1111,7 @@ def test_a_cancelled_request_is_cancelled_at_every_loop_step():
                     await task
                     lost.append(step)
                 except asyncio.CancelledError:
-                    pass
+                    pass  # why: a cancelled request is the expected outcome of this loop
         finally:
             await client.close()
         return lost

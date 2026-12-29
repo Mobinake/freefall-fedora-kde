@@ -529,14 +529,12 @@ def test_doctor_says_whether_the_local_server_answers(offline, whisper):
 
 
 def test_doctor_prints_the_voice_line(offline, whisper, capsys, monkeypatch):
-    import freefall.cli as cli
-
-    monkeypatch.setattr(cli, "_perm_checks", lambda: [])
-    monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
-    monkeypatch.setattr(cli, "_port_open", lambda *a: False)
+    monkeypatch.setattr("freefall.cli._perm_checks", lambda: [])
+    monkeypatch.setattr("freefall.cli.app_selection", lambda: (None, None))
+    monkeypatch.setattr("freefall.cli._port_open", lambda *a: False)
     # No real codex, claude or agy runs in tests.
-    monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("not used", None))
-    monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])
+    monkeypatch.setattr("freefall.cli.chatgpt_plan_check", lambda cfg: ("not used", None))
+    monkeypatch.setattr("freefall.cli.agent_accounts_check", lambda: [])
     assert main(["doctor", "--stt", "whisper-local", "--stt-language", "es"]) == 0
     out = capsys.readouterr().out
     assert f"Voice (speech-to-text): whisper-local, audio stays on {THIS_COMPUTER}: answers at" in out

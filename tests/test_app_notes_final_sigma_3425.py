@@ -77,7 +77,8 @@ def test_issue_reproduction(store):
 def test_suffixed_name_first_then_bare_name(store):
     store.add("ΟΔΥΣΣΕΥΣ.APP", "one")
     assert store.for_app("ΟΔΥΣΣΕΥΣ") == ("ΟΔΥΣΣΕΥΣ.APP", ["one"])
-    assert store.add("Οδυσσευς.Exe", "two") == ("ΟΔΥΣΣΕΥΣ.APP", ["one", "two"])
+    added = store.add("Οδυσσευς.Exe", "two")
+    assert added == ("ΟΔΥΣΣΕΥΣ.APP", ["one", "two"])
     assert store.remove("ΟΔΥΣΣΕΥΣ") == "ΟΔΥΣΣΕΥΣ.APP"
     assert store.all() == {}
 

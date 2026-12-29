@@ -271,7 +271,7 @@ class OpenAIRealtimeBackend:
             try:
                 await cm.__aexit__(None, None, None)
             except Exception:
-                pass
+                pass  # why: a failed close must not hide the shutdown of the session
 
 
 def create(model: str, config, **kw) -> OpenAIRealtimeBackend:
