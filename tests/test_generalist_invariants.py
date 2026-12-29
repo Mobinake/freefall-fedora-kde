@@ -115,7 +115,6 @@ _COMMIT_LABELS = [
     "discard",
     "confirm purchase",
     "place order",
-    "subscribe",
     # Spanish infinitive / indicative / imperative / Rioplatense voseo (accented & unaccented)
     "eliminar",
     "elimina",
@@ -189,7 +188,7 @@ def test_es_en_voseo_risky_words_detected(label):
 
 
 @pytest.mark.parametrize("profile", [GATE_MAIN, GATE_FLOOR])
-@pytest.mark.parametrize("label", _ALL_RISKY_LABELS)
+@pytest.mark.parametrize("label", [*_ALL_RISKY_LABELS, "subscribe"])
 def test_es_en_voseo_actions_confirm_with_ax_hit(monkeypatch, profile, label):
     """When ax.hit identifies the button label, even a 0-risk decider must confirm."""
     brain_host.as_brain_host(monkeypatch, "linux")

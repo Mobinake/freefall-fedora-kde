@@ -11889,31 +11889,6 @@ class Brain:
                 return 0.0
             else:
                 self._log("done_check_frame", after_input=False, seq=frame.seq)
-        rec = table_proof.record_for(self)
-        if (
-            self.elements is not None
-            and table_proof.all_ran(self.confirmed)
-            and rec.same_task(self.task)
-            and (after := await self.elements.wait_for(frame.seq, frame.width, frame.height)) is not None
-            and after.frame_seq >= frame.seq
-            and table_proof.search_proved(
-                self.task or "",
-                list(rec.lines),
-                list(after.elements.values()),
-                # the table the run started on: its host and its address
-                next(
-                    (list(r.table.elements.values()) for r in sorted(rec.lines, key=lambda r: r.turn) if r.table),
-                    None,
-                ),
-            )
-        ):
-            # A search task whose results address holds the asked words: kept,
-            # though the page's own field may be empty (real-026: step_done
-            # 0.37 on a drawn results page). Only a reason to keep the done;
-            # a search the address does not prove goes to step_done as before.
-            self.print(f"step_done p={table_proof.PROOF_P:.2f} (the address field shows results for the search)")
-            self._log("done_check_table", ok=True, by="search")
-            return table_proof.PROOF_P
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self._judged_task()}\nExpected effect: {summary}"
