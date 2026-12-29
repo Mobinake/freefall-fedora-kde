@@ -14,10 +14,10 @@ import threading
 import time
 import tomllib
 import unittest
+import unittest.mock as mock
 import urllib.error
 import wave
 from pathlib import Path
-from unittest import mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
@@ -606,7 +606,7 @@ class GuiIconsAndLoggingTests(unittest.TestCase):
         try:
             import icons  # noqa: PLC0415
         except ImportError:
-            self.skipTest("PySide6 not installed")
+            raise unittest.SkipTest("PySide6 not installed") from None
 
         required = ("live", "drive", "speaker", "speaker_off", "optional", "refresh")
         svgs: dict[str, str] = {}
@@ -624,10 +624,8 @@ class GuiIconsAndLoggingTests(unittest.TestCase):
 
     def test_redact_log_text_and_rotating_log(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        try:
-            import freefall_gui  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("PySide6 not installed")
+        if not _HAS_PYSIDE6:
+            raise unittest.SkipTest("PySide6 not installed")
 
         secret = "or-custom-secret-token-xyz987"
         raw = f"Authorization: Bearer sk-or-v1-abcdefgh12345678 api_key={secret} bare=sk-proj-1234567890"
@@ -650,10 +648,8 @@ class GuiIconsAndLoggingTests(unittest.TestCase):
 
     def test_redact_log_text_json_url_and_google_keys(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        try:
-            import freefall_gui  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("PySide6 not installed")
+        if not _HAS_PYSIDE6:
+            raise unittest.SkipTest("PySide6 not installed")
 
         cases = [
             (
@@ -701,10 +697,8 @@ class GuiIconsAndLoggingTests(unittest.TestCase):
 
     def test_parse_args_supports_mode_and_smoke_flags(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        try:
-            import freefall_gui  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("PySide6 not installed")
+        if not _HAS_PYSIDE6:
+            raise unittest.SkipTest("PySide6 not installed")
 
         parsed = freefall_gui._parse_args(
             [
@@ -728,10 +722,8 @@ class GuiIconsAndLoggingTests(unittest.TestCase):
 
     def test_wav_peak_rms_and_ms(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        try:
-            import freefall_gui  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("PySide6 not installed")
+        if not _HAS_PYSIDE6:
+            raise unittest.SkipTest("PySide6 not installed")
 
         sample_rate = 16000
         with tempfile.TemporaryDirectory() as tmp:
@@ -781,7 +773,7 @@ class GuiIconsAndLoggingTests(unittest.TestCase):
         try:
             import live_voice  # noqa: PLC0415
         except ImportError:
-            self.skipTest("live_voice not importable")
+            raise unittest.SkipTest("live_voice not importable") from None
 
         self.assertTrue(live_voice.is_likely_hallucination("Thank you.", 0.012, 600))
         self.assertTrue(live_voice.is_likely_hallucination("Thank you.", 0.05, 300))
@@ -792,11 +784,8 @@ class GuiIconsAndLoggingTests(unittest.TestCase):
 class WindowResizePersistenceTests(unittest.TestCase):
     def _ensure_qapp(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        try:
-            from PySide6.QtWidgets import QApplication  # noqa: PLC0415
-            import freefall_gui  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("PySide6 not installed")
+        if not _HAS_PYSIDE6:
+            raise unittest.SkipTest("PySide6 not installed")
         app = QApplication.instance() or QApplication([])
         return app, freefall_gui
 
@@ -817,7 +806,6 @@ class WindowResizePersistenceTests(unittest.TestCase):
     def test_save_and_restore_window_geometry_preserves_other_config(self) -> None:
         _app, freefall_gui = self._ensure_qapp()
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "config.toml"
             old_cfg_home = os.environ.get("XDG_CONFIG_HOME")
             os.environ["XDG_CONFIG_HOME"] = tmp
             try:
@@ -901,11 +889,8 @@ class WindowResizePersistenceTests(unittest.TestCase):
 class LiveStreamingDriveTests(unittest.TestCase):
     def _make_window(self, **kwargs):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        try:
-            from PySide6.QtWidgets import QApplication  # noqa: PLC0415
-            import freefall_gui  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("PySide6 not installed")
+        if not _HAS_PYSIDE6:
+            raise unittest.SkipTest("PySide6 not installed")
         QApplication.instance() or QApplication([])
         kwargs.setdefault("start_expanded", True)
         kwargs.setdefault("warmup_tts", False)
@@ -1111,11 +1096,8 @@ class LiveStreamingDriveTests(unittest.TestCase):
 class UniversalTtsAndSettingsTests(unittest.TestCase):
     def _ensure_qapp(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        try:
-            from PySide6.QtWidgets import QApplication  # noqa: PLC0415
-            import freefall_gui  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("PySide6 not installed")
+        if not _HAS_PYSIDE6:
+            raise unittest.SkipTest("PySide6 not installed")
         QApplication.instance() or QApplication([])
         return freefall_gui
 

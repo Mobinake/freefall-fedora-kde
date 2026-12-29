@@ -150,7 +150,7 @@ def _main_ref(git: str, repo: Path = ROOT) -> str:
     for ref in dict.fromkeys(["refs/remotes/origin/main", *mains]):
         if _has_gate(git, repo, ref):
             return ref
-    pytest.skip(f"no remote main here holds {GATE_FILE} (set GATE_PROBE_MAIN_REF)")
+    raise pytest.skip.Exception(f"no remote main here holds {GATE_FILE} (set GATE_PROBE_MAIN_REF)")
 
 
 def test_mains_ref_is_a_main_that_holds_this_gate(tmp_path, monkeypatch):

@@ -148,7 +148,7 @@ def test_the_recorder_sees_what_a_socket_does(sockets):
         try:  # recorded before it is sent; a host without a multicast route refuses it
             s.sendto(b"x", ("224.0.0.251", 5353))
         except OSError:
-            pass
+            pass  # why: a host without a multicast route refuses the send — the recorded call is what is checked
     assert [c for c, _ in sockets] == ["bind", "sendto", "sendto"]
     socket.getfqdn("127.0.0.1")
     assert sockets[-2:] == [("getfqdn", "127.0.0.1"), ("gethostbyaddr", "127.0.0.1")]

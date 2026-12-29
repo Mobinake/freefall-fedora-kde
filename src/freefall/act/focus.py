@@ -296,7 +296,7 @@ def _win32() -> SimpleNamespace:
     """user32 and kernel32 with typed signatures, loaded on first use (ctypes,
     no new dependency; nothing is loaded on other platforms)."""
     import ctypes
-    from ctypes import wintypes
+    import ctypes.wintypes as wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)

@@ -107,7 +107,7 @@ class UserInputMonitor:
                 try:
                     self.handle(kind, keycode, tagged)
                 except Exception:
-                    pass
+                    pass  # why: a handler error must not drop the OS event — the event is returned unchanged
             return event
 
         tap = Q.CGEventTapCreate(

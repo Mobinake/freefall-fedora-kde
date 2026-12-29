@@ -6,10 +6,9 @@ import asyncio
 
 import pytest
 
-import freefall.config as config
 from brain_host import as_brain_host
 from freefall.commands import Command, parse_line
-from freefall.config import Config, load_config
+from freefall.config import CWD_CONFIG, Config, load_config
 from freefall.decide.fake import FakeDecider
 from freefall.safety.gate import SafetyGate
 from freefall.server.dispatch import WireGate
@@ -31,7 +30,7 @@ def test_config_defaults_env_and_cwd_refusal(tmp_path, monkeypatch, capsys):
     assert cfg_default.confirmations is True
     assert cfg_default.confirm_close is True
 
-    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "user.toml", config.CWD_CONFIG])
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [tmp_path / "user.toml", CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FREEFALL_CONFIRMATIONS", raising=False)
     monkeypatch.delenv("FREEFALL_CONFIRM_CLOSE", raising=False)

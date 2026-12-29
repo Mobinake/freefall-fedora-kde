@@ -8,9 +8,9 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock as mock
 import warnings
 from pathlib import Path
-from unittest import mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:

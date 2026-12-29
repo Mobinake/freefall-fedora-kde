@@ -148,7 +148,8 @@ class WaitJudge(Protocol):
     name: str
     recheck_s: float  # after a "wait" on a still screen, look again this soon at the latest
 
-    async def look(self, view: View) -> Signals: ...
+    async def look(self, view: View) -> Signals:
+        pass
 
 
 def _rect(f: Frame) -> list | None:

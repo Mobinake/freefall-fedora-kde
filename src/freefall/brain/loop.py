@@ -1008,19 +1008,31 @@ def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
 
 
 class FrameSource(Protocol):
-    def latest(self, n: int = 1) -> list[Frame]: ...
-    def newest(self) -> Frame | None: ...
-    async def wait_first(self, timeout: float = 5) -> Frame | None: ...
-    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None: ...
-    async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None: ...
+    def latest(self, n: int = 1) -> list[Frame]:
+        pass
+
+    def newest(self) -> Frame | None:
+        pass
+
+    async def wait_first(self, timeout: float = 5) -> Frame | None:
+        pass
+
+    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
+        pass
+
+    async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None:
+        pass
 
 
 class CommandSink(Protocol):
     held: HeldState
     killswitch: KillSwitch
 
-    async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult: ...
-    def release_all(self) -> list[OSEvent]: ...
+    async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
+        pass
+
+    def release_all(self) -> list[OSEvent]:
+        pass
 
 
 SAY_STREAM_GAP_S = 0.03  # at most one say.partial per this many seconds after the first
@@ -1033,8 +1045,11 @@ class SayStream(Protocol):
     line never ran (stopped, rejected, the reply cut); it does nothing once
     the complete line was sent."""
 
-    async def partial(self, text: str) -> None: ...
-    def withdraw(self) -> None: ...
+    async def partial(self, text: str) -> None:
+        pass
+
+    def withdraw(self) -> None:
+        pass
 
 
 def say_so_far(buffer: str, parser: LineParser) -> str | None:
@@ -2518,15 +2533,15 @@ class Brain:
         try:
             async with asyncio.timeout(LET_GO_TIMEOUT_S):
                 await self._let_go_before_exit(why)
-        except BaseException:
+        except (Exception, asyncio.CancelledError):
             pass  # best effort; held input is released after this either way
         if self._moving_back:
             self._moving_back = False
             try:
                 async with asyncio.timeout(1):
                     await self._release_after_stalled_move()
-            except BaseException:
-                pass
+            except (Exception, asyncio.CancelledError):
+                pass  # why: a stalled release must not hide the error that ended the run
 
     async def _release_after_stalled_move(self) -> None:
         """Send `release mouse` without waiting for it to run. Commands run
@@ -3958,7 +3973,7 @@ class Brain:
                 async with asyncio.timeout(KILL_POLL_S):
                     await self.interrupted.wait()
             except TimeoutError:
-                pass
+                pass  # why: the poll window ended — the loop checks the kill switch again
         if self._reading is not None:
             self._reading.reschedule(0)
 
@@ -4364,7 +4379,7 @@ class Brain:
                 try:
                     await aclose()
                 except Exception:
-                    pass
+                    pass  # why: the turn is already ending — a failed stream close must not hide its result
         pt = getattr(self.provider, "timing", None)
         ttft = None
         if pt is not None and pt.first_token_at is not None:

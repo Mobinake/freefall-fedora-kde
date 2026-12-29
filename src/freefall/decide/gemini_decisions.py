@@ -35,7 +35,7 @@ from time import perf_counter
 
 import httpx
 
-from ..providers._http import client
+from ..providers import _http
 from .base import MalformedDecision, http_refusal
 from .structured import answers, levels, validate
 
@@ -161,7 +161,7 @@ class GeminiDecider:
             "input": request_input(text, images, state),
             "questions": {q.name: question(q) for q in questions},
         }
-        response = await client(self.base_url).post(
+        response = await _http.client(self.base_url).post(
             f"{self.base_url}/decisions",
             json=body,
             headers={"x-goog-api-key": key},

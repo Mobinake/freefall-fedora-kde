@@ -8,8 +8,8 @@ by the shared UserInputMonitor.handle logic.
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wintypes
 import threading
-from ctypes import wintypes
 
 from .._win32 import OUR_TAG
 
@@ -126,7 +126,7 @@ def run_hook(monitor) -> None:
                     kind, keycode, tagged = parsed
                     monitor.handle(kind, keycode, tagged)
             except Exception:
-                pass
+                pass  # why: a handler error must not drop the hook event — the event is passed on unchanged
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
 
     def mouse_proc(n_code, wparam, lparam):
@@ -137,7 +137,7 @@ def run_hook(monitor) -> None:
                     kind, tagged = parsed
                     monitor.handle(kind, None, tagged)
             except Exception:
-                pass
+                pass  # why: a handler error must not drop the hook event — the event is passed on unchanged
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
 
     kb_proc = HOOKPROC(keyboard_proc)
