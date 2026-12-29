@@ -71,7 +71,7 @@ def test_openrouter_stt_posts_multipart_and_strips_text(
 
     async def run() -> str:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-            monkeypatch.setattr(stt_mod, "client", lambda _: mock_client)
+            monkeypatch.setattr(stt_mod._http, "client", lambda _: mock_client)
             rec = stt_mod.make_stt(SPEC, Config(stt_language=language))
             assert not stt_mod.missing_key(rec)
             return await rec.transcribe(PCM, RATE)
@@ -99,7 +99,7 @@ def test_openrouter_stt_respects_base_url_override(monkeypatch: pytest.MonkeyPat
 
     async def run() -> str:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-            monkeypatch.setattr(stt_mod, "client", lambda _: mock_client)
+            monkeypatch.setattr(stt_mod._http, "client", lambda _: mock_client)
             return await stt_mod.make_stt(SPEC, Config()).transcribe(PCM, RATE)
 
     assert asyncio.run(run()) == "ok"
@@ -122,7 +122,7 @@ def test_openrouter_stt_http_error_does_not_leak_api_key(monkeypatch: pytest.Mon
 
     async def run() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-            monkeypatch.setattr(stt_mod, "client", lambda _: mock_client)
+            monkeypatch.setattr(stt_mod._http, "client", lambda _: mock_client)
             await stt_mod.make_stt(SPEC, Config()).transcribe(PCM, RATE)
 
     with pytest.raises(RuntimeError, match="STT HTTP 401") as exc:

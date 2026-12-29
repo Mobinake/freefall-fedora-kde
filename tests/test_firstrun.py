@@ -12,6 +12,7 @@ import pytest
 
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
+import freefall.server as server
 from freefall.cli import (
     app_selection,
     build_parser,
@@ -27,7 +28,6 @@ from freefall.commands import Command, parse_all, parse_line
 from freefall.config import Config
 from freefall.providers import get_provider
 from freefall.providers.fake import DEMO_SCRIPT
-from freefall.server import Hub
 from freefall.server.dispatch import DryRunOnly, WireSink
 from freefall.server.session import HEADER, Session
 
@@ -308,9 +308,6 @@ def test_serve_allows_loopback_and_explicit_remote_opt_in(monkeypatch, capsys):
 
 
 def test_server_serve_enforces_loopback_directly(monkeypatch):
-    import asyncio
-    from freefall import server
-
     monkeypatch.delenv("FREEFALL_ALLOW_REMOTE_WS", raising=False)
     with pytest.raises(ValueError, match="FREEFALL_ALLOW_REMOTE_WS=1"):
         asyncio.run(server.serve("0.0.0.0", 0, Config()))
@@ -337,7 +334,7 @@ def test_demo_runs_end_to_end_in_dry_run():
     """What the app's "Try a dry run" button does, with no key and no network."""
 
     async def run():
-        hub = Hub(Config(provider="fake:demo", decider="local"))
+        hub = server.Hub(Config(provider="fake:demo", decider="local"))
         with socket_dir() as tmp:
             async with ws_connection(hub.websocket, tmp + "/ws") as ws:
                 await _send(ws, "session.create", mode="dry-run", modes=["dry-run"])
@@ -370,7 +367,7 @@ def test_demo_runs_end_to_end_in_dry_run():
 
 @asynccontextmanager
 async def _session(cfg, mode, *, target_app=None):
-    hub = Hub(cfg, owner_token=APP_OWNER_TOKEN)  # the app that started the brain
+    hub = server.Hub(cfg, owner_token=APP_OWNER_TOKEN)  # the app that started the brain
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await _send(
@@ -458,8 +455,6 @@ def test_scripted_sink_refuses_each_line_outside_dry_run():
 def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
     import errno
 
-    import freefall.server as server
-
     async def busy(*args, **kwargs):
         raise OSError(errno.EADDRINUSE, "address already in use")
 
@@ -472,8 +467,6 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
 def test_a_port_held_by_another_program_says_so_and_never_listening(monkeypatch, tmp_path, capsys):
     """#1048: Docker Desktop held 8765, and the brain printed "listening" before it failed."""
     import socket
-
-    import freefall.server as server
 
     monkeypatch.setattr(server, "socket_path", lambda port: tmp_path / "control.sock")
     held = socket.socket()

@@ -72,7 +72,7 @@ def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1", *, fina
 
 def mocked(handler):
     mock = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return patch.object(stt_mod, "client", return_value=mock)
+    return patch.object(stt_mod._http, "client", return_value=mock)
 
 
 def test_a_503_is_a_transcription_failure_not_silence(tmp_path, monkeypatch, capsys):

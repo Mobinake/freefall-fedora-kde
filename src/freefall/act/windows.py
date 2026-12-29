@@ -7,8 +7,8 @@ tell agent input from real user input, like kCGEventSourceUserData on macOS.
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wintypes
 import time
-from ctypes import wintypes
 
 from .._win32 import OUR_TAG, ensure_dpi_aware
 from .events import OSEvent

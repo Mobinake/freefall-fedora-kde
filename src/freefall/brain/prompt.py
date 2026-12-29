@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .. import platforms
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
-from ..platforms import PLATFORM_NAMES, local_platform, resolve_platform
 from ..types import Frame
 
 # Sequences in a user's note that could pass for prompt structure: code fences,
@@ -124,7 +124,7 @@ _PROMPTS = {
 
 
 def _platform_prompt(platform: str | None = None) -> str:
-    return _PROMPTS[resolve_platform(platform)]
+    return _PROMPTS[platforms.resolve_platform(platform)]
 
 
 SYSTEM_PROMPT = _platform_prompt()
@@ -259,7 +259,7 @@ def _guide_prompt(platform: str, draw: bool = True) -> str:
     prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
     if platform == "macos":
         return prompt
-    return prompt.replace("things on their Mac", f"things on their {PLATFORM_NAMES[platform]} computer")
+    return prompt.replace("things on their Mac", f"things on their {platforms.PLATFORM_NAMES[platform]} computer")
 
 
 def system_prompt(
@@ -295,7 +295,7 @@ def system_prompt(
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
     """
-    platform = resolve_platform(platform)
+    platform = platforms.resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
@@ -371,7 +371,8 @@ def build_context(
             lines.extend(f"- {line}" for line in app_lines)
     screen = f"Screenshot: {frame.width}x{frame.height} px"
     if d is not None:
-        unit = "pt" if local_platform() == "macos" else "px"  # macOS uses points; Windows and Linux use pixels
+        # macOS uses points; Windows and Linux use pixels
+        unit = "pt" if platforms.local_platform() == "macos" else "px"
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
     screen += f", captured at t={frame.t:.2f}s"
     if grid:

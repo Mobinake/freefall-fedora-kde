@@ -26,7 +26,6 @@ HOST: str | None = None
 def as_brain_host(monkeypatch, platform: str) -> None:
     """Make the brain read key names and its own OS as on `platform`."""
     import freefall.act.keys as keys
-    import freefall.brain.prompt as prompt
     import freefall.platforms as platforms
 
     name = SYS_PLATFORM[platform]
@@ -36,7 +35,6 @@ def as_brain_host(monkeypatch, platform: str) -> None:
     )  # as platforms.local_platform decides
     monkeypatch.setattr(keys, "sys", types.SimpleNamespace(platform=name))
     monkeypatch.setattr(platforms, "local_platform", lambda: own)
-    monkeypatch.setattr(prompt, "local_platform", lambda: own)  # imported by name there
 
 
 def pinned() -> bool:
