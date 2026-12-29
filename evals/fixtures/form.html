@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Freefall Offline Eval Form</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    body {
+      max-width: 720px;
+      margin: 2rem auto;
+      padding: 0 1rem 4rem;
+      line-height: 1.5;
+    }
+    h1, h2 {
+      margin-top: 0;
+    }
+    form, .panel {
+      border: 1px solid #8886;
+      border-radius: 8px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1.5rem;
+    }
+    .field {
+      margin-bottom: 0.9rem;
+    }
+    label {
+      display: block;
+      font-weight: 600;
+      margin-bottom: 0.25rem;
+    }
+    label.inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    input[type="text"],
+    input[type="email"],
+    textarea {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 0.5rem;
+      border: 1px solid #8888;
+      border-radius: 4px;
+      font: inherit;
+    }
+    .actions {
+      display: flex;
+      gap: 0.75rem;
+      margin-top: 1rem;
+    }
+    button {
+      padding: 0.5rem 1rem;
+      border-radius: 4px;
+      border: 1px solid #8888;
+      cursor: pointer;
+      font: inherit;
+    }
+    pre {
+      background: #8882;
+      padding: 0.75rem;
+      border-radius: 4px;
+      overflow-x: auto;
+      font-size: 0.9rem;
+    }
+    .scroll-spacer {
+      height: 1100px;
+      border-left: 3px dashed #8885;
+      margin: 2rem 0;
+      padding-left: 1rem;
+      display: flex;
+      align-items: center;
+      color: #666;
+    }
+  </style>
+</head>
+<body>
+  <h1>Freefall Offline Eval Form</h1>
+  <p>Self-contained local test fixture. Submission is intercepted client-side with zero network requests.</p>
+
+  <form id="eval-form" action="#offline" autocomplete="off">
+    <div class="field">
+      <label for="full_name">Full Name</label>
+      <input type="text" id="full_name" name="full_name" placeholder="Ada Lovelace">
+    </div>
+
+    <div class="field">
+      <label for="email">Email</label>
+      <input type="email" id="email" name="email" placeholder="user@example.com">
+    </div>
+
+    <div class="field">
+      <label for="notes">Notes</label>
+      <textarea id="notes" name="notes" rows="3" placeholder="Offline evaluation note"></textarea>
+    </div>
+
+    <div class="field">
+      <label class="inline" for="confirm_offline">
+        <input type="checkbox" id="confirm_offline" name="confirm_offline">
+        Confirm offline submission (no network requests)
+      </label>
+    </div>
+
+    <div class="actions">
+      <button type="submit" id="submit-btn">Submit Form</button>
+      <button type="reset" id="reset-btn">Reset</button>
+    </div>
+  </form>
+
+  <section class="panel" id="state-summary" aria-live="polite">
+    <h2>DOM State Summary</h2>
+    <p id="status-line">Status: <strong>ready</strong></p>
+    <p id="toggle-line">Checkbox toggle count: <strong id="toggle-count">0</strong></p>
+    <pre id="state-json">{}</pre>
+  </section>
+
+  <div class="scroll-spacer">
+    Scroll down to locate the off-screen sentinel target.
+  </div>
+
+  <section class="panel" id="offscreen-section">
+    <h2>Off-Screen Scroll Sentinel</h2>
+    <p>Sentinel status: <strong id="offscreen-status">pending</strong></p>
+    <button type="button" id="offscreen-target">Confirm Off-Screen Target</button>
+  </section>
+
+  <script>
+    (function () {
+      const form = document.getElementById("eval-form");
+      const fullName = document.getElementById("full_name");
+      const email = document.getElementById("email");
+      const notes = document.getElementById("notes");
+      const checkbox = document.getElementById("confirm_offline");
+      const statusLine = document.getElementById("status-line");
+      const toggleCountEl = document.getElementById("toggle-count");
+      const stateJson = document.getElementById("state-json");
+      const offscreenBtn = document.getElementById("offscreen-target");
+      const offscreenStatus = document.getElementById("offscreen-status");
+
+      let toggleCount = 0;
+      let submitted = false;
+      let offscreenFound = false;
+
+      function renderState() {
+        const snapshot = {
+          full_name: fullName.value,
+          email: email.value,
+          notes: notes.value,
+          checkbox_checked: checkbox.checked,
+          checkbox_toggle_count: toggleCount,
+          submitted: submitted,
+          offscreen_found: offscreenFound,
+        };
+        toggleCountEl.textContent = String(toggleCount);
+        statusLine.innerHTML = "Status: <strong>" + (submitted ? "submitted (offline)" : "ready") + "</strong>";
+        offscreenStatus.textContent = offscreenFound ? "found" : "pending";
+        stateJson.textContent = JSON.stringify(snapshot, null, 2);
+      }
+
+      fullName.addEventListener("input", renderState);
+      email.addEventListener("input", renderState);
+      notes.addEventListener("input", renderState);
+
+      checkbox.addEventListener("change", function () {
+        toggleCount += 1;
+        renderState();
+      });
+
+      form.addEventListener("submit", function (event) {
+        event.preventDefault();
+        submitted = true;
+        renderState();
+      });
+
+      form.addEventListener("reset", function () {
+        window.setTimeout(function () {
+          toggleCount = 0;
+          submitted = false;
+          renderState();
+        }, 0);
+      });
+
+      offscreenBtn.addEventListener("click", function () {
+        offscreenFound = true;
+        renderState();
+      });
+
+      renderState();
+    })();
+  </script>
+</body>
+</html>
