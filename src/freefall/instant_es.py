@@ -82,12 +82,8 @@ _NEW_TAB_ES = re.compile(
 _BACK_ES = re.compile(
     r"^(?:(?:ir\s+)?atras|vuelv[ae](?:\s+atras)?|volv[ei](?:r)?(?:\s+atras)?|regres[ae](?:r)?|pagina\s+anterior)$"
 )
-_FORWARD_ES = re.compile(
-    r"^(?:(?:ir\s+)?adelante|avanz[ae](?:r)?|pagina\s+siguiente)$"
-)
-_RELOAD_ES = re.compile(
-    r"^(?:recarg[ae]|recargar|actualiz[ae]|actualizar)(?:\s+(?:la|esta)\s+pagina)?$"
-)
+_FORWARD_ES = re.compile(r"^(?:(?:ir\s+)?adelante|avanz[ae](?:r)?|pagina\s+siguiente)$")
+_RELOAD_ES = re.compile(r"^(?:recarg[ae]|recargar|actualiz[ae]|actualizar)(?:\s+(?:la|esta)\s+pagina)?$")
 _FIND_ES = re.compile(
     r"^(?:(?:abr[ei]|abrir)\s+(?:la\s+)?barra\s+de\s+busqueda|busc[ae](?:r)?\s+en\s+(?:la|esta)\s+pagina)$"
 )

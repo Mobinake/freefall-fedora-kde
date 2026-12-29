@@ -118,9 +118,9 @@ def test_doctor_runs_cleanly_on_linux(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(
         os.path,
         "isfile",
-        lambda p: p == "/usr/libexec/xdg-desktop-portal-kde"
-        if "portal" in str(p) or "at-spi" in str(p)
-        else real_isfile(p),
+        lambda p: (
+            p == "/usr/libexec/xdg-desktop-portal-kde" if "portal" in str(p) or "at-spi" in str(p) else real_isfile(p)
+        ),
     )
     monkeypatch.setattr(cli, "_port_open", lambda *_a: False)
     monkeypatch.setattr(cli, "chatgpt_plan_check", lambda _cfg: ("not used", None))

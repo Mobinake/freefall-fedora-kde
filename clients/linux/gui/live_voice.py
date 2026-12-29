@@ -633,10 +633,7 @@ class VadStateMachine:
             and self._silence_frames >= cfg.interim_pause_frames
             and not self._interim_sent_on_pause
         )
-        interval_hit = (
-            cfg.interim_interval_frames > 0
-            and self._frames_since_interim >= cfg.interim_interval_frames
-        )
+        interval_hit = cfg.interim_interval_frames > 0 and self._frames_since_interim >= cfg.interim_interval_frames
         return pause_hit or interval_hit
 
     def _frame_features(self, frame: bytes) -> tuple[float, float, float]:
@@ -652,9 +649,7 @@ class VadStateMachine:
         if count == 0:
             return (0.0, 0.0, 0.0)
         mean = sum(samples) * (1.0 / 32768.0) / count
-        filtered, self._hpf_prev_x, self._hpf_prev_y = _highpass_samples(
-            samples, self._hpf_prev_x, self._hpf_prev_y
-        )
+        filtered, self._hpf_prev_x, self._hpf_prev_y = _highpass_samples(samples, self._hpf_prev_x, self._hpf_prev_y)
         rms = math.sqrt(sum(v * v for v in filtered) / count)
         if rms < 0.0:
             rms = 0.0
@@ -1022,11 +1017,7 @@ def is_likely_hallucination(text: str, peak_rms: float, speech_ms: int) -> bool:
     norm = _normalize_phrase(raw)
     if not norm:
         return True
-    is_known = (
-        norm in _SILENCE_HALLUCINATIONS
-        or norm.startswith("subtitles by")
-        or "amara org" in norm
-    )
+    is_known = norm in _SILENCE_HALLUCINATIONS or norm.startswith("subtitles by") or "amara org" in norm
     if is_known and (peak_rms < 0.035 or speech_ms < 500):
         return True
     return False

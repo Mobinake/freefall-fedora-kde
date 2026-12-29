@@ -78,23 +78,26 @@ def test_action_task_say_and_done_still_requires_step_done():
     assert not backend.posted
 
 
-@pytest.mark.parametrize("task", [
-    "Hi, please quit Chrome?",
-    "Hello, can you launch Firefox and pay the invoice?",
-    "Hola, borrame el archivo importante",
-    "Dime, enviame el correo a mi jefe",
-    "Hola, buscá gatos en Google",
-    "Podés apagar la computadora?",
-    "Hola, eliminá la carpeta",
-    "Hola, clickeá Guardar",
-    "Can you turn off Wi-Fi?",
-    "Hello, submit the payment form?",
-    "Tell me, can you restart the app?",
-    "Can you hit Enter?",
-    "Hello, navigate to bank.com and buy it",
-    "Hi Freefall, sign out?",
-    "Hola, sin hacer clic, pagá la factura",
-])
+@pytest.mark.parametrize(
+    "task",
+    [
+        "Hi, please quit Chrome?",
+        "Hello, can you launch Firefox and pay the invoice?",
+        "Hola, borrame el archivo importante",
+        "Dime, enviame el correo a mi jefe",
+        "Hola, buscá gatos en Google",
+        "Podés apagar la computadora?",
+        "Hola, eliminá la carpeta",
+        "Hola, clickeá Guardar",
+        "Can you turn off Wi-Fi?",
+        "Hello, submit the payment form?",
+        "Tell me, can you restart the app?",
+        "Can you hit Enter?",
+        "Hello, navigate to bank.com and buy it",
+        "Hi Freefall, sign out?",
+        "Hola, sin hacer clic, pagá la factura",
+    ],
+)
 def test_polite_or_question_action_tasks_still_require_step_done(task):
     decider = FakeDecider({"risk": 0, "step_done": 0.0})
     brain, _, backend, _ = make(['say "Done"\ndone "Done"\n'], decider=decider, max_turns=1)
@@ -103,13 +106,16 @@ def test_polite_or_question_action_tasks_still_require_step_done(task):
     assert not backend.posted
 
 
-@pytest.mark.parametrize("task", [
-    "Hola Freefall, saludame brevemente en español sin hacer clic en nada",
-    "hablame",
-    "Hola, ¿cómo estás?",
-    "¿Qué ves en mi pantalla?",
-    "Talk to me",
-])
+@pytest.mark.parametrize(
+    "task",
+    [
+        "Hola Freefall, saludame brevemente en español sin hacer clic en nada",
+        "hablame",
+        "Hola, ¿cómo estás?",
+        "¿Qué ves en mi pantalla?",
+        "Talk to me",
+    ],
+)
 def test_pure_conversational_tasks_succeed_without_step_done(task):
     decider = FakeDecider({"risk": 0, "step_done": 0.0})
     brain, _, backend, _ = make(['say "Hola"\ndone "Greeted"\n'], decider=decider, max_turns=1)

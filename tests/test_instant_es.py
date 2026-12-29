@@ -141,11 +141,15 @@ def test_spanish_repeat_commands_within_window():
     last = (100.0, 0, 360)
     assert instant.match("otra vez", last_scroll=last, now=105.0) == instant.Intent("repeat", dx=0, dy=360, scale=1.0)
     assert instant.match("de nuevo", last_scroll=last, now=110.0) == instant.Intent("repeat", dx=0, dy=360, scale=1.0)
-    assert instant.match("un poco más", last_scroll=last, now=102.0) == instant.Intent("repeat", dx=0, dy=360, scale=0.5)
+    assert instant.match("un poco más", last_scroll=last, now=102.0) == instant.Intent(
+        "repeat", dx=0, dy=360, scale=0.5
+    )
     assert instant.match("más abajo", last_scroll=(100.0, 0, -360), now=103.0) == instant.Intent(
         "repeat", dx=0, dy=360, scale=1.0
     )
-    assert instant.match("más arriba", last_scroll=last, now=103.0) == instant.Intent("repeat", dx=0, dy=-360, scale=1.0)
+    assert instant.match("más arriba", last_scroll=last, now=103.0) == instant.Intent(
+        "repeat", dx=0, dy=-360, scale=1.0
+    )
     assert instant.match("un poco más abajo", last_scroll=(100.0, 0, -360), now=103.0) == instant.Intent(
         "repeat", dx=0, dy=360, scale=0.5
     )

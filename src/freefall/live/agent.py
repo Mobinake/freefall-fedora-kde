@@ -46,7 +46,9 @@ _SPOKEN_TURN = (
     "Avoid narrating routine steps and never read out coordinates."
 )
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {_LIVE_OS}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {
+    _LIVE_OS
+}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 {_DEFAULT_TURN}
 

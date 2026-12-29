@@ -266,13 +266,9 @@ class VoiceController:
         win._live_stt_inflight = 0
         win._cue_playing = False
         win._live_last_transcript = ""
-        win._sound_cues_enabled = bool(
-            win._cfg.get("sound_cues_enabled", config_store.DEFAULT_SOUND_CUES_ENABLED)
-        )
+        win._sound_cues_enabled = bool(win._cfg.get("sound_cues_enabled", config_store.DEFAULT_SOUND_CUES_ENABLED))
         is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
-        win._sound_cues = sound_cues.SoundCuePlayer(
-            enabled=win._sound_cues_enabled and not is_offscreen
-        )
+        win._sound_cues = sound_cues.SoundCuePlayer(enabled=win._sound_cues_enabled and not is_offscreen)
         win._live_turn_active = False
         win._live_task_title = ""
         win._live_subchip_text = ""
@@ -584,9 +580,7 @@ class VoiceController:
         if win._live_last_transcript:
             win.live_transcript_label.setText(win._live_last_transcript)
         else:
-            win.live_transcript_label.setText(
-                'Speak naturally — say "stop" or "para" anytime to cancel.'
-            )
+            win.live_transcript_label.setText('Speak naturally — say "stop" or "para" anytime to cancel.')
 
         win.live_mute_btn.setChecked(win._live_muted)
         win.live_mute_btn.setText("Unmute Mic" if win._live_muted else "Mute Mic")
@@ -874,7 +868,9 @@ class VoiceController:
                         model=stt_model,
                         language=win._active_stt_language(),
                         base_url=child_env.get("FREEFALL_GEMINI_BASE_URL", ""),
-                        on_interim=lambda g, s, txt, p, m: win._live_interim_result_sig.emit(g, s, txt, float(p), int(m)),
+                        on_interim=lambda g, s, txt, p, m: win._live_interim_result_sig.emit(
+                            g, s, txt, float(p), int(m)
+                        ),
                         on_final=lambda g, s, txt, p, m: win._live_stt_result_sig.emit(g, txt, float(p), int(m), s),
                         on_error=lambda g, s, err: win._live_stt_error_sig.emit(g, err, s),
                         on_fallback=lambda g, s, wav, p, m: win._on_live_stream_fallback(g, s, wav, float(p), int(m)),
@@ -1003,7 +999,9 @@ class VoiceController:
             speech_ms,
             noise_floor=win._live_mic.noise_floor,
         ):
-            win._log.write("live", f"Ignored ambient noise/filler ({speech_ms}ms, rms={peak_rms:.3f}, text={combined!r})")
+            win._log.write(
+                "live", f"Ignored ambient noise/filler ({speech_ms}ms, rms={peak_rms:.3f}, text={combined!r})"
+            )
             if (
                 not win._live_turn_active
                 and not win._live_tts_speaking
@@ -1073,11 +1071,7 @@ class VoiceController:
         stream = win._live_stt_stream
         if stream is not None and not stream.continuous and win._live_utterance_seq > 0:
             stream.cancel_turn(win._live_utterance_seq)
-        if (
-            not win._live_turn_active
-            and not win._live_tts_speaking
-            and win._live_stt_inflight == 0
-        ):
+        if not win._live_turn_active and not win._live_tts_speaking and win._live_stt_inflight == 0:
             self.restore_live_idle_phase()
             self.sync_live_idle_timer(reset=True)
             self.refresh_live_bar()
@@ -1145,9 +1139,7 @@ class VoiceController:
         self.stop_live_idle_timer()
         if win._live_coalesce_timer.isActive():
             # why: resuming speech after a pause must extend coalescing before Gemini sends the first interim.
-            win._live_coalesce_timer.start(
-                _facade_attr("LIVE_COALESCE_CONTINUE_MS", LIVE_COALESCE_CONTINUE_MS)
-            )
+            win._live_coalesce_timer.start(_facade_attr("LIVE_COALESCE_CONTINUE_MS", LIVE_COALESCE_CONTINUE_MS))
         win._log.write("live", f"speech start (seq={win._live_utterance_seq})")
         stream = win._live_stt_stream
         if stream is not None and stream.is_running:
@@ -1219,9 +1211,7 @@ class VoiceController:
             return
         win._live_interim_busy = False
         is_continuous = (
-            win._live_stt_stream is not None
-            and win._live_stt_stream.is_running
-            and win._live_stt_stream.continuous
+            win._live_stt_stream is not None and win._live_stt_stream.is_running and win._live_stt_stream.continuous
         )
         if (not is_continuous and utt_seq != win._live_utterance_seq) or utt_seq in win._live_cancelled_seqs:
             return
@@ -1257,9 +1247,7 @@ class VoiceController:
         # Show interim words for immediate feedback only; dispatch the complete utterance at end of speech
         # so multi-clause requests (e.g. "open Telegram and enter the first chat") are never split into steer.
         if win._live_coalesce_timer.isActive():
-            win._live_coalesce_timer.start(
-                max(win._live_coalesce_timer.interval(), win._coalesce_delay_ms(cleaned))
-            )
+            win._live_coalesce_timer.start(max(win._live_coalesce_timer.interval(), win._coalesce_delay_ms(cleaned)))
         win._live_last_transcript = f"Hearing: {cleaned}"
         self.refresh_live_bar()
 
@@ -1277,9 +1265,7 @@ class VoiceController:
         self.stop_live_idle_timer()
         stt_spec = win._active_stt()
         if stt_spec == "off":
-            win._live_last_transcript = (
-                "Voice input is off — type a prompt above or configure STT in Settings."
-            )
+            win._live_last_transcript = "Voice input is off — type a prompt above or configure STT in Settings."
             if not win._live_turn_active and not win._live_tts_speaking and win._live_stt_inflight == 0:
                 self.restore_live_idle_phase()
                 self.sync_live_idle_timer(reset=True)
@@ -1354,9 +1340,7 @@ class VoiceController:
         win._live_stt_inflight = max(0, win._live_stt_inflight - 1)
         lv_mod = _facade_attr("live_voice", live_voice)
         is_continuous = (
-            win._live_stt_stream is not None
-            and win._live_stt_stream.is_running
-            and win._live_stt_stream.continuous
+            win._live_stt_stream is not None and win._live_stt_stream.is_running and win._live_stt_stream.continuous
         )
         is_current = is_continuous or utt_seq is None or utt_seq == win._live_utterance_seq
         if is_current:
@@ -1390,7 +1374,9 @@ class VoiceController:
             speech_ms,
             noise_floor=win._live_mic.noise_floor,
         ):
-            win._log.write("live", f"Ignored ambient noise/filler ({speech_ms}ms, rms={peak_rms:.3f}, text={cleaned!r})")
+            win._log.write(
+                "live", f"Ignored ambient noise/filler ({speech_ms}ms, rms={peak_rms:.3f}, text={cleaned!r})"
+            )
             if is_current:
                 win._action_extractor.reset()
             if can_restore:
@@ -1457,9 +1443,7 @@ class VoiceController:
             return
         win._live_stt_inflight = max(0, win._live_stt_inflight - 1)
         is_continuous = (
-            win._live_stt_stream is not None
-            and win._live_stt_stream.is_running
-            and win._live_stt_stream.continuous
+            win._live_stt_stream is not None and win._live_stt_stream.is_running and win._live_stt_stream.continuous
         )
         is_current = is_continuous or utt_seq is None or utt_seq == win._live_utterance_seq
         win._log.write("live", f"STT error: {err}" if is_current else f"Ignored stale STT error (seq={utt_seq}): {err}")

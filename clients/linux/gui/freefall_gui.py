@@ -30,9 +30,9 @@ def _configure_qt_platform(argv: list[str]) -> None:
     """Prefer native Wayland when layer-shell-qt is available, with --xcb fallback."""
     if "QT_QPA_PLATFORM" in os.environ:
         return
-    if ("--smoke-screenshot" in argv or "--smoke-resized-screenshot" in argv or "--smoke-settings-screenshot" in argv) and not (
-        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-    ):
+    if (
+        "--smoke-screenshot" in argv or "--smoke-resized-screenshot" in argv or "--smoke-settings-screenshot" in argv
+    ) and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         return
     if "--xcb" in argv:
@@ -309,11 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     smoke_img_path = args.smoke_screenshot or args.smoke_resized_screenshot
     window = FreefallWindow(
         start_expanded=bool(
-            args.expanded
-            or smoke_img_path
-            or args.doctor
-            or args.smoke_live_preview
-            or args.smoke_doctor_sample
+            args.expanded or smoke_img_path or args.doctor or args.smoke_live_preview or args.smoke_doctor_sample
         ),
         initial_mode=args.mode,
         smoke_live_preview=args.smoke_live_preview,

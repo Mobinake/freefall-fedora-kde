@@ -253,9 +253,7 @@ class GlobalHotkeyManager(QObject):
                 self._active = True
                 self._log(f"GlobalShortcuts active ({SHORTCUT_ID}, trigger={self.trigger})")
 
-            bind_sub_holder.append(
-                self._subscribe(bus, REQUEST_IFACE, "Response", bind_req, _on_bind_response)
-            )
+            bind_sub_holder.append(self._subscribe(bus, REQUEST_IFACE, "Response", bind_req, _on_bind_response))
             shortcuts = [
                 (
                     SHORTCUT_ID,
@@ -318,9 +316,7 @@ class GlobalHotkeyManager(QObject):
                 self._session_handle = session_handle
             _bind_shortcuts(session_handle)
 
-        create_sub_holder.append(
-            self._subscribe(bus, REQUEST_IFACE, "Response", create_req, _on_create_response)
-        )
+        create_sub_holder.append(self._subscribe(bus, REQUEST_IFACE, "Response", create_req, _on_create_response))
         create_args = GLib.Variant(
             "(a{sv})",
             (

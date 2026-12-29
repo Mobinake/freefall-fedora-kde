@@ -485,9 +485,7 @@ class GeminiLiveSttStream:
     def end_turn(self, gen: int, utt_seq: int, peak_rms: float, speech_ms: int) -> None:
         if self._stop_event.is_set():
             return
-        self._queue.put(
-            _StreamCmd("end", gen=gen, utt_seq=utt_seq, peak_rms=float(peak_rms), speech_ms=int(speech_ms))
-        )
+        self._queue.put(_StreamCmd("end", gen=gen, utt_seq=utt_seq, peak_rms=float(peak_rms), speech_ms=int(speech_ms)))
 
     def cancel_turn(self, utt_seq: int) -> None:
         with self._lock:
@@ -907,9 +905,7 @@ class GeminiLiveSttStream:
                     pending_turns.append((cmd.gen, cmd.utt_seq, cmd.peak_rms, cmd.speech_ms))
                     turn_waiting_end = True
                     try:
-                        await ws.send(
-                            json.dumps({"realtimeInput": {"audioStreamEnd": True}}, separators=(",", ":"))
-                        )
+                        await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}, separators=(",", ":")))
                     except Exception as exc:
                         self._log(f"Gemini Live STT audioStreamEnd failed: {type(exc).__name__}: {exc}")
                         if pending_turns:

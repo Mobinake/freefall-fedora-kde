@@ -283,10 +283,9 @@ def discover_installed_apps(
             localized_name = _localized_value(data, "Name", locales)
             generic_name = _localized_value(data, "GenericName", locales) or data.get("GenericName", "").strip()
             icon_name = data.get("Icon", "").strip()
-            keywords = (
-                _localized_value(data, "Keywords", locales)
-                or data.get("Keywords", "").strip()
-            ).replace(";", " ")
+            keywords = (_localized_value(data, "Keywords", locales) or data.get("Keywords", "").strip()).replace(
+                ";", " "
+            )
             running = _is_entry_running(desktop_id, exec_token, running_lower)
             search_text = " ".join(
                 part for part in (name, localized_name, generic_name, exec_token, desktop_id, keywords) if part

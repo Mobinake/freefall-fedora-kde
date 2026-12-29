@@ -44,6 +44,7 @@ def tearDownModule() -> None:  # noqa: N802
         _TEST_DATA_DIR.cleanup()
         _TEST_DATA_DIR = None
 
+
 import apps_catalog  # noqa: E402
 import config_store  # noqa: E402
 import voice_stt  # noqa: E402
@@ -190,7 +191,9 @@ class ConfigStoreTests(unittest.TestCase):
             config_store.write_secrets({"OPENROUTER_API_KEY": "sk-1234"}, link_dir / "secrets.env")
 
     def test_build_child_env_precedence(self) -> None:
-        config_store.write_config("openrouter:deepseek/deepseek-v4.1-flash-1214", "jev:openrouter:typesafe/jev-1.16", 1920, self.cfg_path)
+        config_store.write_config(
+            "openrouter:deepseek/deepseek-v4.1-flash-1214", "jev:openrouter:typesafe/jev-1.16", 1920, self.cfg_path
+        )
         config_store.write_secrets(
             {
                 "OPENROUTER_API_KEY": "sk-from-file-1111",
@@ -227,7 +230,9 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertEqual(env2["FREEFALL_DECIDER"], "local")
 
     def test_provider_needs_key(self) -> None:
-        self.assertEqual(config_store.provider_needs_key("openrouter:deepseek/deepseek-v4.1-flash-1214"), "OPENROUTER_API_KEY")
+        self.assertEqual(
+            config_store.provider_needs_key("openrouter:deepseek/deepseek-v4.1-flash-1214"), "OPENROUTER_API_KEY"
+        )
         self.assertIsNone(config_store.provider_needs_key("fake:demo"))
         self.assertIsNone(config_store.provider_needs_key("ollama:llama3"))
         ok, env_name = config_store.has_key_for_provider("openrouter:foo/bar", secrets_path=self.sec_path, environ={})
@@ -271,9 +276,7 @@ class EventHelperTests(unittest.TestCase):
         self.assertEqual(ev2["event"], "confirm.request")
         self.assertEqual(ev2["id"], "c1")
 
-        ev3 = config_store.parse_event_line(
-            '{"event":"consent.required","recipients":["OpenRouter"]}'
-        )
+        ev3 = config_store.parse_event_line('{"event":"consent.required","recipients":["OpenRouter"]}')
         self.assertEqual(ev3["recipients"], ["OpenRouter"])
 
         malformed = [
@@ -360,7 +363,9 @@ class VoiceSttTests(unittest.TestCase):
         tiny = Path(self._tmp.name) / "tiny.wav"
         tiny.write_bytes(b"RIFF123")
         with self.assertRaises(voice_stt.SttError):
-            voice_stt.transcribe_file(tiny, "openrouter:openai/whisper-large-v3-turbo", env={"OPENROUTER_API_KEY": "sk-test"})
+            voice_stt.transcribe_file(
+                tiny, "openrouter:openai/whisper-large-v3-turbo", env={"OPENROUTER_API_KEY": "sk-test"}
+            )
         with self.assertRaises(ValueError):
             voice_stt.transcribe_file(self.wav, "off")
 
@@ -625,10 +630,7 @@ class GuiIconsAndLoggingTests(unittest.TestCase):
             self.skipTest("PySide6 not installed")
 
         secret = "or-custom-secret-token-xyz987"
-        raw = (
-            f"Authorization: Bearer sk-or-v1-abcdefgh12345678 "
-            f"api_key={secret} bare=sk-proj-1234567890"
-        )
+        raw = f"Authorization: Bearer sk-or-v1-abcdefgh12345678 api_key={secret} bare=sk-proj-1234567890"
         redacted = freefall_gui._redact_log_text(raw, (secret,))
         self.assertNotIn(secret, redacted)
         self.assertNotIn("sk-or-v1-abcdefgh12345678", redacted)
@@ -1248,9 +1250,7 @@ class PiiConfigAndHelpersTests(unittest.TestCase):
     def test_write_and_read_config_pii_round_trip_preserves_existing_keys(self) -> None:
         self.cfg_dir.mkdir(parents=True, mode=0o700)
         self.cfg_path.write_text(
-            '# user comment\n'
-            'provider = "openrouter:old/model"\n'
-            'custom_flag = true\n',
+            '# user comment\nprovider = "openrouter:old/model"\ncustom_flag = true\n',
             encoding="utf-8",
         )
         config_store.write_config(
@@ -1396,9 +1396,7 @@ class PiiConfigAndHelpersTests(unittest.TestCase):
         self.assertTrue(config_store.pii_model_installed(str(custom), models_dir=self.models_dir))
 
     def test_parse_pii_model_status(self) -> None:
-        needs_rt, models = config_store.parse_pii_model_status(
-            "needs-runtime\nrfdetr:v11 missing\nrfdetr:v38 ready\n"
-        )
+        needs_rt, models = config_store.parse_pii_model_status("needs-runtime\nrfdetr:v11 missing\nrfdetr:v38 ready\n")
         self.assertTrue(needs_rt)
         self.assertEqual(models, {"rfdetr:v11": "missing", "rfdetr:v38": "ready"})
 
@@ -1587,6 +1585,7 @@ class PiiGuiWidgetTests(unittest.TestCase):
 
                 dlg.gemini_key_input.setText("AIzaSySavedGeminiKey1234567890xy")
                 from PySide6.QtWidgets import QApplication
+
                 with mock.patch(
                     "voice_stt.verify_gemini_api_key",
                     return_value=(True, "Valid Google API key (42 models; gemini-3.5-flash-lite ready)"),
@@ -1656,12 +1655,7 @@ class ConfirmToggleConfigTests(unittest.TestCase):
     def test_write_and_read_config_confirmations_round_trip_preserves_comments(self) -> None:
         self.cfg_dir.mkdir(parents=True, mode=0o700)
         self.cfg_path.write_text(
-            "# Safety header\n"
-            'provider = "fake:demo" # inline comment\n'
-            "custom_flag = true\n"
-            "\n"
-            "[extra]\n"
-            'note = "keep"\n',
+            '# Safety header\nprovider = "fake:demo" # inline comment\ncustom_flag = true\n\n[extra]\nnote = "keep"\n',
             encoding="utf-8",
         )
         config_store.write_config(

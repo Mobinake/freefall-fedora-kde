@@ -127,10 +127,7 @@ def _drop_glyph_svg(state: str) -> str:
             '<circle cx="19.6" cy="16.0" r="1.35" fill="#FFFFFF" opacity="0.8"/>'
         )
     if state == "working":
-        return (
-            '<path d="M16.9 11.1 L12.7 16.6 H15.8 L15.0 20.9 L19.3 15.2 H16.2 Z" '
-            'fill="#FFFFFF"/>'
-        )
+        return '<path d="M16.9 11.1 L12.7 16.6 H15.8 L15.0 20.9 L19.3 15.2 H16.2 Z" fill="#FFFFFF"/>'
     if state == "connecting":
         return (
             '<path d="M12.4 16 A3.6 3.6 0 0 1 18.8 13.8" fill="none" stroke="#FFFFFF" '
@@ -156,27 +153,27 @@ def _drop_svg(state: str, private: bool) -> str:
             '<path d="M3.4 4.7 V3.6 A1.6 1.6 0 0 1 6.6 3.6 V4.7" fill="none" '
             'stroke="#7EAFFF" stroke-width="1.1" stroke-linecap="round"/>'
             '<rect x="2.7" y="4.6" width="4.6" height="3.4" rx="0.9" fill="#7EAFFF"/>'
-            '</g>'
+            "</g>"
         )
     # Exact DropShape from BuddyViews.swift: tip (3,3), tangent to circle r=9 at (16,16).
     drop_d = "M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z"
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28">'
-        '<defs>'
+        "<defs>"
         '<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
         f'<stop offset="0%" stop-color="{c0}"/>'
         f'<stop offset="52%" stop-color="{c1}"/>'
         f'<stop offset="100%" stop-color="{c2}"/>'
-        '</linearGradient>'
-        '</defs>'
+        "</linearGradient>"
+        "</defs>"
         f'<path d="{drop_d}" fill="url(#g)"/>'
         '<ellipse cx="12.5" cy="12.3" rx="4.0" ry="2.5" fill="#FFFFFF" opacity="0.30" '
         'transform="rotate(-45 12.5 12.3)"/>'
         f'<path d="{drop_d}" fill="none" stroke="#FFFFFF" stroke-width="1.55" '
         'stroke-linejoin="round" opacity="0.95"/>'
-        f'{glyph}'
-        f'{lock_badge}'
-        '</svg>'
+        f"{glyph}"
+        f"{lock_badge}"
+        "</svg>"
     )
 
 
@@ -189,8 +186,8 @@ def _ui_svg(name: str, color: str) -> str:
         "settings": (
             f'<circle cx="12" cy="12" r="3.1" {stroke}/>'
             f'<path d="M12 2.8 L13.4 5.1 L16 4.7 L16.9 7.2 L19.4 8.2 L18.9 10.8 '
-            f'L21.2 12 L18.9 13.2 L19.4 15.8 L16.9 16.8 L16 19.3 L13.4 18.9 '
-            f'L12 21.2 L10.6 18.9 L8 19.3 L7.1 16.8 L4.6 15.8 L5.1 13.2 '
+            f"L21.2 12 L18.9 13.2 L19.4 15.8 L16.9 16.8 L16 19.3 L13.4 18.9 "
+            f"L12 21.2 L10.6 18.9 L8 19.3 L7.1 16.8 L4.6 15.8 L5.1 13.2 "
             f'L2.8 12 L5.1 10.8 L4.6 8.2 L7.1 7.2 L8 4.7 L10.6 5.1 Z" '
             f'stroke="{color}" stroke-width="1.5" stroke-linejoin="round" fill="none"/>'
         ),
@@ -204,9 +201,7 @@ def _ui_svg(name: str, color: str) -> str:
             f'<path d="M8.5 8.5 A5 5 0 0 0 8.5 15.5 M15.5 8.5 A5 5 0 0 1 15.5 15.5" {stroke}/>'
             f'<path d="M5.3 5.3 A9.5 9.5 0 0 0 5.3 18.7 M18.7 5.3 A9.5 9.5 0 0 1 18.7 18.7" {stroke}/>'
         ),
-        "drive": (
-            f'<path d="M5.5 3.5 L18.5 11.2 L12.4 12.6 L15.4 19.4 L12.7 20.6 L9.7 13.8 L5.5 18.0 Z" {stroke}/>'
-        ),
+        "drive": (f'<path d="M5.5 3.5 L18.5 11.2 L12.4 12.6 L15.4 19.4 L12.7 20.6 L9.7 13.8 L5.5 18.0 Z" {stroke}/>'),
         "speaker": (
             f'<path d="M4.5 9.5 H8.2 L13 5.2 V18.8 L8.2 14.5 H4.5 Z" {stroke}/>'
             f'<path d="M16.2 9.2 A4.2 4.2 0 0 1 16.2 14.8" {stroke}/>'
@@ -220,10 +215,7 @@ def _ui_svg(name: str, color: str) -> str:
             f'<circle cx="12" cy="12" r="7.2" stroke="{color}" stroke-width="1.6" fill="none" opacity="0.72"/>'
             f'<path d="M8.8 12 H15.2" stroke="{color}" stroke-width="1.6" stroke-linecap="round" opacity="0.72"/>'
         ),
-        "refresh": (
-            f'<path d="M20 12 A8 8 0 1 1 17.4 6.1" {stroke}/>'
-            f'<path d="M20 4.5 V8.8 H15.7" {stroke}/>'
-        ),
+        "refresh": (f'<path d="M20 12 A8 8 0 1 1 17.4 6.1" {stroke}/><path d="M20 4.5 V8.8 H15.7" {stroke}/>'),
         "chevron-down": f'<path d="M6.5 9.5 L12 15 L17.5 9.5" {stroke}/>',
         "expand": f'<path d="M6.5 9.5 L12 15 L17.5 9.5" {stroke}/>',
         "collapse": f'<path d="M6.5 14.5 L12 9 L17.5 14.5" {stroke}/>',
@@ -253,26 +245,18 @@ def _ui_svg(name: str, color: str) -> str:
             f'<rect x="3" y="4.5" width="18" height="15" rx="2.6" {stroke}/>'
             f'<path d="M7.5 9.5 L10.5 12 L7.5 14.5 M12.5 14.5 H16.5" {stroke}/>'
         ),
-        "doctor": (
-            f'<path d="M3.5 12 H7.5 L9.8 6.5 L13.8 17.5 L16.2 12 H20.5" {stroke}/>'
-        ),
+        "doctor": (f'<path d="M3.5 12 H7.5 L9.8 6.5 L13.8 17.5 L16.2 12 H20.5" {stroke}/>'),
         "play": f'<path d="M8 5.8 L18.5 12 L8 18.2 Z" {fill}/>',
         "tray": (
-            f'<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" {stroke}/>'
-            f'<path d="M3.5 14.5 H20.5" {stroke}/>'
+            f'<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" {stroke}/><path d="M3.5 14.5 H20.5" {stroke}/>'
         ),
         "dot": f'<circle cx="12" cy="12" r="4.2" {fill}/>',
         "key": (
-            f'<circle cx="8.5" cy="14" r="3.6" {stroke}/>'
-            f'<path d="M11.2 11.4 L19.5 4.8 M16.8 7 L19 9.2" {stroke}/>'
+            f'<circle cx="8.5" cy="14" r="3.6" {stroke}/><path d="M11.2 11.4 L19.5 4.8 M16.8 7 L19 9.2" {stroke}/>'
         ),
-        "quit": (
-            f'<path d="M12 3.8 V11.5" {stroke}/>'
-            f'<path d="M7.2 6.8 A7.2 7.2 0 1 0 16.8 6.8" {stroke}/>'
-        ),
+        "quit": (f'<path d="M12 3.8 V11.5" {stroke}/><path d="M7.2 6.8 A7.2 7.2 0 1 0 16.8 6.8" {stroke}/>'),
         "shield": (
-            f'<path d="M12 3.2 L19.2 6.1 V11.4 C19.2 16 16.1 19.6 12 21 '
-            f'C7.9 19.6 4.8 16 4.8 11.4 V6.1 Z" {stroke}/>'
+            f'<path d="M12 3.2 L19.2 6.1 V11.4 C19.2 16 16.1 19.6 12 21 C7.9 19.6 4.8 16 4.8 11.4 V6.1 Z" {stroke}/>'
         ),
         "shield_alert": (
             f'<path d="M12 3.2 L19.2 6.1 V11.4 C19.2 16 16.1 19.6 12 21 '
@@ -380,7 +364,7 @@ def ui_icon(name: str, color: str = INK, size: int = 16) -> QIcon:
 # Fallback matching clients/linux/packaging/freefall.svg & app/scripts/make_icon.swift
 _APP_ICON_FALLBACK_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">'
-    '<defs>'
+    "<defs>"
     '<clipPath id="squircleClip"><rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35"/></clipPath>'
     '<linearGradient id="bgGrad" x1="25" y1="25" x2="231" y2="231" gradientUnits="userSpaceOnUse">'
     '<stop offset="0%" stop-color="#1C233B"/><stop offset="55%" stop-color="#12172A"/>'
@@ -397,7 +381,7 @@ _APP_ICON_FALLBACK_SVG = (
     '<stop offset="0%" stop-color="#FF9666"/><stop offset="52%" stop-color="#FF6233"/>'
     '<stop offset="100%" stop-color="#DF4216"/></linearGradient>'
     '<clipPath id="dropClip"><path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z"/></clipPath>'
-    '</defs>'
+    "</defs>"
     '<rect x="25" y="28" width="206" height="206" rx="46.35" ry="46.35" fill="#000000" fill-opacity="0.16"/>'
     '<rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="#0E1222"/>'
     '<g clip-path="url(#squircleClip)">'
@@ -409,11 +393,11 @@ _APP_ICON_FALLBACK_SVG = (
     '<g clip-path="url(#dropClip)">'
     '<path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z" fill="url(#dropGrad)"/>'
     '<ellipse cx="13.6" cy="13.8" rx="4.2" ry="2.4" fill="#FFFFFF" fill-opacity="0.34" transform="rotate(-45 13.6 13.8)"/>'
-    '</g>'
+    "</g>"
     '<path d="M 3 3 L 18.43 7.34 A 9 9 0 1 1 7.34 18.43 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.25" stroke-width="0.242" stroke-linejoin="round"/>'
-    '</g>'
+    "</g>"
     '<rect x="25" y="25" width="206" height="206" rx="46.35" ry="46.35" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2.05"/>'
-    '</g></svg>'
+    "</g></svg>"
 )
 
 

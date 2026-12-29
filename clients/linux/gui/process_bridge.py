@@ -343,8 +343,7 @@ def _reset_stale_brain(backend: tuple[str, list[str], bool] | None) -> tuple[boo
     if _wait_for_port_closed("127.0.0.1", 8765, timeout_s=2.8):
         return True, "; ".join(notes) or "Cleared stale brain."
     return False, (
-        "Port 127.0.0.1:8765 is still busy. "
-        + ("; ".join(notes) if notes else "No owned freefall-brain PID found.")
+        "Port 127.0.0.1:8765 is still busy. " + ("; ".join(notes) if notes else "No owned freefall-brain PID found.")
     )
 
 
@@ -894,7 +893,9 @@ class ProcessBridge:
                             "speak": bool(win._live_tts_enabled),
                         }
                     )
-                    win._log.write("live", f"Sent live.start (provider={live_provider}, speak={bool(win._live_tts_enabled)})")
+                    win._log.write(
+                        "live", f"Sent live.start (provider={live_provider}, speak={bool(win._live_tts_enabled)})"
+                    )
                 if not win._live_mic.is_running:
                     lv_mod = _facade_attr("live_voice", live_voice)
                     capture_cmd = lv_mod.find_live_capture_cmd()
@@ -917,7 +918,9 @@ class ProcessBridge:
             provider = str(ev.get("provider") or "").strip()
             err = str(ev.get("error") or "").strip()
             if is_on:
-                label = f"Live Multimodal ({config_store.short_model_name(provider)})" if provider else "Live Multimodal"
+                label = (
+                    f"Live Multimodal ({config_store.short_model_name(provider)})" if provider else "Live Multimodal"
+                )
                 win._clear_slow_connection()
                 if win._live_active:
                     win._live_subchip_text = label

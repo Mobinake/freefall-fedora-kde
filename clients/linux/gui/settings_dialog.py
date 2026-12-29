@@ -205,9 +205,7 @@ class CollapsibleSection(QFrame):
 
     def _update_summary_elision(self) -> None:
         avail = max(80, self.width() - self.title_label.sizeHint().width() - 56)
-        elided = self.summary_label.fontMetrics().elidedText(
-            self._summary_full, Qt.TextElideMode.ElideRight, avail
-        )
+        elided = self.summary_label.fontMetrics().elidedText(self._summary_full, Qt.TextElideMode.ElideRight, avail)
         self.summary_label.setText(elided)
         self.summary_label.setToolTip(self._summary_full)
 
@@ -319,12 +317,12 @@ class SettingsDialog(QDialog):
                 background: rgba(255, 255, 255, 22);
             }}
             QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
-                image: url("{qss_icons['up_sm']}");
+                image: url("{qss_icons["up_sm"]}");
                 width: 9px;
                 height: 9px;
             }}
             QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
-                image: url("{qss_icons['down_sm']}");
+                image: url("{qss_icons["down_sm"]}");
                 width: 9px;
                 height: 9px;
             }}
@@ -354,7 +352,7 @@ class SettingsDialog(QDialog):
                 background: transparent;
             }}
             QComboBox::down-arrow {{
-                image: url("{qss_icons['down']}");
+                image: url("{qss_icons["down"]}");
                 width: 11px;
                 height: 11px;
             }}
@@ -390,7 +388,7 @@ class SettingsDialog(QDialog):
             QCheckBox::indicator:checked {{
                 background-color: #FF7246;
                 border-color: #FF7246;
-                image: url("{qss_icons['check']}");
+                image: url("{qss_icons["check"]}");
             }}
             QCheckBox::indicator:disabled {{
                 border-color: rgba(255, 255, 255, 25);
@@ -486,13 +484,9 @@ class SettingsDialog(QDialog):
         self.confirm_actions_cb = QCheckBox("Ask before executing commands or closing programs")
         raw_confirm = cfg.get("confirmations", config_store.DEFAULT_CONFIRMATIONS)
         raw_confirm_close = cfg.get("confirm_close", config_store.DEFAULT_CONFIRM_CLOSE)
-        confirm_val = (
-            raw_confirm if isinstance(raw_confirm, bool) else config_store.DEFAULT_CONFIRMATIONS
-        )
+        confirm_val = raw_confirm if isinstance(raw_confirm, bool) else config_store.DEFAULT_CONFIRMATIONS
         confirm_close_val = (
-            raw_confirm_close
-            if isinstance(raw_confirm_close, bool)
-            else config_store.DEFAULT_CONFIRM_CLOSE
+            raw_confirm_close if isinstance(raw_confirm_close, bool) else config_store.DEFAULT_CONFIRM_CLOSE
         )
         self.confirm_actions_cb.setChecked(bool(confirm_val) or bool(confirm_close_val))
         confirm_hint = QLabel(
@@ -519,9 +513,7 @@ class SettingsDialog(QDialog):
             ("live_multimodal", "Live Multimodal (Direct Audio+Video)"),
         ):
             self.voice_engine_box.addItem(label, code)
-        cur_engine = config_store.normalize_voice_engine(
-            cfg.get("voice_engine", config_store.DEFAULT_VOICE_ENGINE)
-        )
+        cur_engine = config_store.normalize_voice_engine(cfg.get("voice_engine", config_store.DEFAULT_VOICE_ENGINE))
         eng_idx = self.voice_engine_box.findData(cur_engine)
         self.voice_engine_box.setCurrentIndex(eng_idx if eng_idx >= 0 else 0)
         self.voice_engine_box.setMinimumWidth(210)
@@ -537,9 +529,7 @@ class SettingsDialog(QDialog):
         for preset in config_store.LIVE_PROVIDER_PRESETS:
             self.live_provider_box.addItem(preset)
         self.live_provider_box.setCurrentText(
-            config_store.normalize_live_provider(
-                cfg.get("live_provider", config_store.DEFAULT_LIVE_PROVIDER)
-            )
+            config_store.normalize_live_provider(cfg.get("live_provider", config_store.DEFAULT_LIVE_PROVIDER))
         )
         voice_body.addWidget(live_prov_lbl)
         voice_body.addWidget(self.live_provider_box)
@@ -579,9 +569,7 @@ class SettingsDialog(QDialog):
             ("energy", "Energy + ZCR"),
         ):
             self.vad_backend_box.addItem(label, code)
-        cur_vad = config_store.normalize_vad_backend(
-            cfg.get("vad_backend", config_store.DEFAULT_VAD_BACKEND)
-        )
+        cur_vad = config_store.normalize_vad_backend(cfg.get("vad_backend", config_store.DEFAULT_VAD_BACKEND))
         vad_idx = self.vad_backend_box.findData(cur_vad)
         self.vad_backend_box.setCurrentIndex(vad_idx if vad_idx >= 0 else 0)
         self.vad_backend_box.setMinimumWidth(175)
@@ -608,9 +596,7 @@ class SettingsDialog(QDialog):
         self.tts_rate_spin.setSingleStep(0.05)
         self.tts_rate_spin.setDecimals(2)
         self.tts_rate_spin.setSuffix("x")
-        self.tts_rate_spin.setValue(
-            config_store.clamp_tts_rate(cfg.get("tts_rate", config_store.DEFAULT_TTS_RATE))
-        )
+        self.tts_rate_spin.setValue(config_store.clamp_tts_rate(cfg.get("tts_rate", config_store.DEFAULT_TTS_RATE)))
         self.tts_rate_spin.setMinimumWidth(98)
         self.tts_rate_spin.setToolTip("Speech playback speed")
         tts_speed_lbl = QLabel("Speed")
@@ -665,9 +651,7 @@ class SettingsDialog(QDialog):
         self.verify_gemini_btn = QPushButton("Verify")
         self.verify_gemini_btn.setObjectName("secondary")
         self.verify_gemini_btn.setFixedWidth(78)
-        self.verify_gemini_btn.setToolTip(
-            "Verify key via GET /v1beta/models using x-goog-api-key header"
-        )
+        self.verify_gemini_btn.setToolTip("Verify key via GET /v1beta/models using x-goog-api-key header")
         self.verify_gemini_btn.clicked.connect(self._on_verify_gemini_key)
         gemini_row.addWidget(self.gemini_key_input, 1)
         gemini_row.addWidget(self.verify_gemini_btn)
@@ -681,9 +665,7 @@ class SettingsDialog(QDialog):
         self.remove_gemini_key_cb.setEnabled(bool(saved_secrets.get("GEMINI_API_KEY")))
         self.remove_gemini_key_cb.toggled.connect(self._on_remove_gemini_toggled)
 
-        key_hint = QLabel(
-            "Stored in ~/.config/freefall/secrets.env (mode 0600, never passed on argv)."
-        )
+        key_hint = QLabel("Stored in ~/.config/freefall/secrets.env (mode 0600, never passed on argv).")
         key_hint.setObjectName("muted")
         key_hint.setWordWrap(True)
 
@@ -736,9 +718,7 @@ class SettingsDialog(QDialog):
             ("deliberate", "Deliberate (slow)"),
         ):
             self.mouse_speed_box.addItem(label, code)
-        cur_speed = config_store.normalize_mouse_speed(
-            cfg.get("mouse_speed", config_store.DEFAULT_MOUSE_SPEED)
-        )
+        cur_speed = config_store.normalize_mouse_speed(cfg.get("mouse_speed", config_store.DEFAULT_MOUSE_SPEED))
         speed_idx = self.mouse_speed_box.findData(cur_speed)
         self.mouse_speed_box.setCurrentIndex(speed_idx if speed_idx >= 0 else 0)
         self.mouse_speed_box.setMinimumWidth(160)
@@ -747,9 +727,7 @@ class SettingsDialog(QDialog):
         mouse_row.addWidget(self.mouse_speed_box)
         privacy_body.addLayout(mouse_row)
 
-        self.wayland_takeover_cb = QCheckBox(
-            "Physical takeover & double-Esc on Wayland (evdev, opt-in)"
-        )
+        self.wayland_takeover_cb = QCheckBox("Physical takeover & double-Esc on Wayland (evdev, opt-in)")
         self.wayland_takeover_cb.setStyleSheet("color: #F3F4F7; font-size: 11.5px; spacing: 6px;")
         self.wayland_takeover_cb.setChecked(
             config_store.normalize_wayland_physical_takeover(
@@ -773,13 +751,9 @@ class SettingsDialog(QDialog):
         pii_lbl.setObjectName("fieldLabel")
         privacy_body.addWidget(pii_lbl)
 
-        self.pii_checkbox = QCheckBox(
-            "Redact sensitive info (PII) locally before sending screenshots"
-        )
+        self.pii_checkbox = QCheckBox("Redact sensitive info (PII) locally before sending screenshots")
         self.pii_checkbox.setStyleSheet("color: #F3F4F7; font-size: 11.5px; spacing: 6px;")
-        self.pii_checkbox.setChecked(
-            config_store.normalize_pii_redaction(cfg.get("pii_redaction")) == "on"
-        )
+        self.pii_checkbox.setChecked(config_store.normalize_pii_redaction(cfg.get("pii_redaction")) == "on")
         privacy_body.addWidget(self.pii_checkbox)
 
         self.pii_model_box = QComboBox()
@@ -820,8 +794,7 @@ class SettingsDialog(QDialog):
         privacy_body.addLayout(pii_ctrl_row)
 
         self.pii_license_label = QLabel(
-            "Model: screenpipe/pii-image-redactor (CC BY-NC 4.0, non-commercial; "
-            "downloaded on demand, runs locally)."
+            "Model: screenpipe/pii-image-redactor (CC BY-NC 4.0, non-commercial; downloaded on demand, runs locally)."
         )
         self.pii_license_label.setObjectName("muted")
         self.pii_license_label.setWordWrap(True)
@@ -922,9 +895,7 @@ class SettingsDialog(QDialog):
         gm_ready = not self.remove_gemini_key_cb.isChecked() and (
             bool(self.gemini_key_input.text().strip()) or config_store.secret_status("GEMINI_API_KEY").is_set
         )
-        self.keys_section.set_summary(
-            f"OpenRouter {'✓' if or_ready else '—'} · Google {'✓' if gm_ready else '—'}"
-        )
+        self.keys_section.set_summary(f"OpenRouter {'✓' if or_ready else '—'} · Google {'✓' if gm_ready else '—'}")
 
         pii_state = "On" if self.pii_checkbox.isChecked() else "Off"
         speed_val = config_store.normalize_mouse_speed(self.mouse_speed_box.currentData())
@@ -1079,7 +1050,7 @@ class SettingsDialog(QDialog):
         if s == "needs-runtime":
             self.pii_status_label.setText("ONNX runtime missing — rebuild AppImage")
         elif s.startswith("progress "):
-            raw = s[len("progress "):].strip()
+            raw = s[len("progress ") :].strip()
             try:
                 pct = max(0, min(100, int(round(float(raw) * 100))))
                 self.pii_status_label.setText(f"Downloading {pct}%")
@@ -1092,7 +1063,7 @@ class SettingsDialog(QDialog):
             self.pii_status_label.setText("Not downloaded")
             self.pii_model_btn.setText("Download Model")
         elif s.startswith("error "):
-            self._pii_last_error = s[len("error "):].strip()
+            self._pii_last_error = s[len("error ") :].strip()
             self.pii_status_label.setText(f"Error: {self._pii_last_error}")
 
     def _on_pii_stdout_ready(self) -> None:

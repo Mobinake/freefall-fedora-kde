@@ -360,6 +360,7 @@ def _norm_open_target(text: str) -> str:
         return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, parts.fragment))
     return " ".join(cleaned.lower().split())
 
+
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
 # "field", "combobox" and "password" (a password field, listed by role and
@@ -3534,7 +3535,9 @@ class Brain:
             res = await self._wait_line(cmd, frame, verdict)
         else:
             await self._hold_for_start(cmd)
-            if self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            if self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)  # stopped while Start opened
                 return
             start_key = self._starts_windows_search(cmd)
@@ -3573,13 +3576,17 @@ class Brain:
                 timing.extra["risk"] = round(verdict.risk, 3)
             if verdict.action == "deny":
                 res = ExecResult(cmd, error=f"denied: {verdict.reason}")
-            elif self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            elif self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)  # stopped during the re-check: no re-send
                 return
             elif refocus_error := await self._refocus(cmd):  # the re-check may have asked
                 self._restore_gate(held, typed_state)
                 res = ExecResult(cmd, error=refocus_error)
-            elif self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            elif self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)
                 return
             elif refocus_error := await self._still_in_front(cmd):
@@ -3605,13 +3612,17 @@ class Brain:
             timing.extra["verdict"] = verdict.action
             if verdict.action == "deny":
                 res = ExecResult(cmd, error=f"denied: {verdict.reason}")
-            elif self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            elif self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)
                 return
             elif refocus_error := await self._refocus(cmd):  # the question took time
                 self._restore_gate(held, typed_state)
                 res = ExecResult(cmd, error=refocus_error)
-            elif self._stopping() or (self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing):
+            elif self._stopping() or (
+                self._in_turn and self._steer_epoch != self._turn_steer_epoch and not self._releasing
+            ):
                 self._skip_stopped(cmd, timing, held, typed_state)
                 return
             elif refocus_error := await self._still_in_front(cmd):
@@ -5491,9 +5502,7 @@ class Brain:
         steer_task = asyncio.create_task(self._steer_event.wait())
         intr_task = asyncio.create_task(self.interrupted.wait())
         try:
-            done, pending = await asyncio.wait(
-                {wait_task, steer_task, intr_task}, return_when=asyncio.FIRST_COMPLETED
-            )
+            done, pending = await asyncio.wait({wait_task, steer_task, intr_task}, return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()
             if pending:
@@ -6014,9 +6023,7 @@ class Brain:
             if early is not None:
                 steer_task = asyncio.create_task(self._steer_event.wait())
                 try:
-                    done_tasks, pending = await asyncio.wait(
-                        {early, steer_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
+                    done_tasks, pending = await asyncio.wait({early, steer_task}, return_when=asyncio.FIRST_COMPLETED)
                     for pend in pending:
                         pend.cancel()
                     if pending:

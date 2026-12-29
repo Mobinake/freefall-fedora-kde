@@ -863,8 +863,7 @@ def load_config(
     pii_model = str(cfg.pii_redaction_model).strip()
     if not pii_model:
         raise ConfigError(
-            "pii_redaction_model cannot be blank "
-            "(check --pii-model, FREEFALL_PII_REDACTION_MODEL or the config file)"
+            "pii_redaction_model cannot be blank (check --pii-model, FREEFALL_PII_REDACTION_MODEL or the config file)"
         )
     cfg.pii_redaction_model = pii_model
     if not math.isfinite(cfg.pii_redaction_threshold) or not (0.0 < cfg.pii_redaction_threshold <= 1.0):

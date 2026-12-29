@@ -412,8 +412,11 @@ def _group_logical_entries(lines: list[str]) -> list[tuple[str, str, str]]:
         if section == "Data folder":
             if lead >= 4 and entries and entries[-1][1] == "data_store":
                 append_to_last(stripped)
-            elif lead <= 2 and entries and entries[-1][1] == "data_folder" and not re.match(
-                r"^\s{1,2}(?:nothing stored yet|\S+\s{2,})", line
+            elif (
+                lead <= 2
+                and entries
+                and entries[-1][1] == "data_folder"
+                and not re.match(r"^\s{1,2}(?:nothing stored yet|\S+\s{2,})", line)
             ):
                 append_to_last(stripped)
             else:
@@ -446,17 +449,22 @@ def _group_logical_entries(lines: list[str]) -> list[tuple[str, str, str]]:
             continue
 
         # Single-item top-level sections wrap with leading spaces (`rest="  "`).
-        if entries and entries[-1][0] == section and entries[-1][1] in {
-            "configured",
-            "selected",
-            "pointer",
-            "voice",
-            "chatgpt",
-            "note",
-            "all_good",
-            "banner",
-            "raw",
-        }:
+        if (
+            entries
+            and entries[-1][0] == section
+            and entries[-1][1]
+            in {
+                "configured",
+                "selected",
+                "pointer",
+                "voice",
+                "chatgpt",
+                "note",
+                "all_good",
+                "banner",
+                "raw",
+            }
+        ):
             append_to_last(stripped)
         else:
             entries.append((section, "raw", stripped))

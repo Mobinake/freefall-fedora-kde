@@ -35,7 +35,7 @@ class ConfigStoreMouseSpeedTests(unittest.TestCase):
     def test_write_and_read_mouse_speed_preserves_comments_and_sections(self) -> None:
         self.cfg_path.parent.mkdir(parents=True, mode=0o700)
         self.cfg_path.write_text(
-            "# keep header\ncustom_note = \"yes\"\n\n[extra]\nflag = true\n",
+            '# keep header\ncustom_note = "yes"\n\n[extra]\nflag = true\n',
             encoding="utf-8",
         )
         config_store.write_config(

@@ -522,11 +522,7 @@ class TtsSpeaker:
             voice = Path(self._explicit_voice)
             if not voice.is_file():
                 return None
-            rate = (
-                int(self._explicit_rate)
-                if self._explicit_rate is not None
-                else read_piper_sample_rate(voice)
-            )
+            rate = int(self._explicit_rate) if self._explicit_rate is not None else read_piper_sample_rate(voice)
             return voice, rate
         found = discover_piper_voice(self._voices_dir)
         if found is None:
@@ -568,7 +564,9 @@ class TtsSpeaker:
             return self._espeak_bin() is not None and self._player_cmd_fn(_ESPEAK_DEFAULT_SAMPLE_RATE) is not None
         if vendor == "openai":
             env = self._effective_env()
-            return bool(env.get("OPENAI_API_KEY", "").strip()) and self._player_cmd_fn(_CLOUD_PCM_SAMPLE_RATE) is not None
+            return (
+                bool(env.get("OPENAI_API_KEY", "").strip()) and self._player_cmd_fn(_CLOUD_PCM_SAMPLE_RATE) is not None
+            )
         if vendor == "openai-compatible":
             env = self._effective_env()
             base = (
