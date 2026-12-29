@@ -3450,7 +3450,8 @@ class Brain:
             return "clipboard capability not advertised by client"
         return None
 
-    def _safe_history_line(self, cmd: Command) -> str:
+    @staticmethod
+    def _safe_history_line(cmd: Command) -> str:
         if cmd.verb == "clipboard.write":
             return f"clipboard.write ({len(str(cmd.args.get('text') or ''))} chars)"
         return cmd.as_written
@@ -4930,7 +4931,7 @@ class Brain:
         is how the logs find and hide the typed text (typed_text.py). The name is
         untrusted app text, quoted and capped as in the table; the safety
         checker never sees this copy."""
-        shown = self._safe_history_line(cmd)
+        shown = Brain._safe_history_line(cmd)
         self.confirmed.append(f"{shown} ({status})")
         if what := element_text(cmd):
             self._confirmed_named[len(self.confirmed) - 1] = f"{element_report(cmd, what, status)} ({status})"
