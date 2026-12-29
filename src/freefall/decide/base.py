@@ -29,6 +29,8 @@ __all__ = [
     "step_done",
     "risk",
     "needs_replan",
+    "steer_replaces",
+    "close_more",
     "MalformedDecision",
     "http_refusal",
 ]
@@ -221,5 +223,31 @@ def needs_replan() -> Question:
             "Given the latest screenshot and the plan in the text, is the plan stale "
             "(the screen changed in a way that makes the remaining steps wrong, e.g. a "
             "dialog, error, login wall or a different app appeared)?"
+        ),
+    )
+
+
+def steer_replaces() -> Question:
+    return Question(
+        name="steer_replaces",
+        kind="predicate",
+        instructions=(
+            "Given the original task and the new user message in the text, is the user "
+            "cancelling or replacing the entire goal with a completely new task (True), "
+            "rather than refining, correcting, adding a constraint, or steering the "
+            "ongoing task (False)?"
+        ),
+    )
+
+
+def close_more() -> Question:
+    return Question(
+        name="close_more",
+        kind="predicate",
+        instructions=(
+            "Given the task text, the number of closes already executed in this request, "
+            "the candidate close command, and the latest screenshot, did the user explicitly "
+            "ask to close another window, tab, or application (True), rather than stopping "
+            "after the close already done (False)?"
         ),
     )

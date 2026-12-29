@@ -1379,7 +1379,12 @@ class SessionBrain(Brain):
             self._done_summary = None
             self.killswitch.trigger("command failed or denied")
             return
-        if timing.extra.get("steer_skipped"):
+        if (
+            timing.extra.get("steer_skipped")
+            or timing.extra.get("close_skipped")
+            or timing.extra.get("after_close_skipped")
+            or timing.extra.get("action_capped")
+        ):
             self._done_summary = None
             return
         if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):

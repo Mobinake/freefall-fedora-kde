@@ -107,6 +107,18 @@ class TaskStore:
             self._write_history("task_activate", "", task_id)
         return self.get(task_id)
 
+    def rename(self, task_id: int, title: str) -> Task | None:
+        title = redact_value(title)
+        if self.get(task_id) is None:
+            return None
+        with self.db:
+            self.db.execute(
+                "UPDATE tasks SET title=?, updated=? WHERE id=?",
+                (title, time.time(), task_id),
+            )
+            self._write_history("task_rename", title, task_id)
+        return self.get(task_id)
+
     def done(self, task_id: int, *, reason: str = "") -> Task | None:
         """With a reason, the task is closed, not finished: a re-run of the
         same request superseded it (public #3034)."""
