@@ -579,3 +579,58 @@ def test_draw_strokes_are_excluded_from_six_action_mutating_cap(monkeypatch):
     assert brain._turn_mutating_count == 6
     assert len([e for e in backend.posted if e.kind == "mouse_down"]) == 6
     assert not any(t.extra.get("action_capped") for t in result.timings)
+
+
+def test_steer_arriving_during_steer_replaces_decide_is_not_lost(monkeypatch):
+    brain_host.as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        decide_started = asyncio.Event()
+        gate_ev = asyncio.Event()
+
+        class _RacingDecider:
+            name = "racing"
+
+            async def decide(self, questions, *, text="", images=(), state=None):
+                out = []
+                for q in questions:
+                    if q.name == "steer_replaces":
+                        decide_started.set()
+                        await gate_ev.wait()
+                        # First steer replaces; any follow-up refinement stays as a live steer.
+                        p = 0.9 if "Open Calculator" in text else 0.1
+                        out.append(dq.Answer(q.name, q.kind, probability=p))
+                    elif q.name == "step_done":
+                        out.append(dq.Answer(q.name, q.kind, probability=0.9))
+                    else:
+                        out.append(dq.Answer(q.name, q.kind, score=0.0))
+                return out
+
+        brain, provider, _, _ = _make_brain(
+            ["click 10 10\n", 'done "ok"\n'],
+            decider=_RacingDecider(),
+            platform="linux",
+            early_done_threshold=None,
+        )
+        _screen_moves_after_each_action(brain)
+        orig_settle = brain._settle
+
+        async def steer_then_race():
+            if brain._turn_no == 1:
+                brain.steer("Open Calculator")
+
+                async def inject_second_steer():
+                    await decide_started.wait()
+                    brain.steer("also set dark mode")
+                    gate_ev.set()
+
+                asyncio.create_task(inject_second_steer())
+            return await orig_settle()
+
+        brain._settle = steer_then_race
+        result = await brain.run("Initial task")
+        assert result.status == "done"
+        turn2_ctx = provider.calls[1]["messages"][1].content
+        assert "also set dark mode" in turn2_ctx or "also set dark mode" in brain.transcript
+
+    asyncio.run(run())

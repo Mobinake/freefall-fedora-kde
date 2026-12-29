@@ -12066,17 +12066,27 @@ class Brain:
                 await self.ground_target(utterance, self.ring.newest() or first)
                 grounded = True
             while self._steer_eval_idx < len(self._steer_updates):
-                latest_steer = self._steer_updates[-1]
-                self._steer_eval_idx = len(self._steer_updates)
-                if self.decider is not None:
-                    answers = await self._decide(
-                        [dq.steer_replaces()],
-                        text=f"Current task: {self.task}\nNew user message: {latest_steer}",
-                        images=(),
-                    )
-                    if answers and answers[0].probability is not None and answers[0].probability > 0.5:
-                        self._replace_task(latest_steer)
+                eval_end = len(self._steer_updates)
+                latest_steer = self._steer_updates[eval_end - 1]
+                if self.decider is None:
+                    self._steer_eval_idx = eval_end
+                    break
+                answers = await self._decide(
+                    [dq.steer_replaces()],
+                    text=f"Current task: {self.task}\nNew user message: {latest_steer}",
+                    images=(),
+                )
+                tail = list(self._steer_updates[eval_end:])
+                replace = bool(answers and answers[0].probability is not None and answers[0].probability > 0.5)
+                if replace:
+                    self._replace_task(latest_steer)
+                    if tail:
+                        self._steer_updates.extend(tail)
+                        self.transcript.extend(tail)
+                    else:
                         self._steer_event.clear()
+                else:
+                    self._steer_eval_idx = eval_end
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
