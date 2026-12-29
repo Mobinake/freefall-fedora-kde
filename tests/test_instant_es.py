@@ -183,3 +183,19 @@ def test_spanish_intents_plan_and_respect_safety_gate(monkeypatch):
         cmd = parse_line(lines[0], width=1280, height=800)
         assert isinstance(cmd, Command)
         assert asyncio.run(gate.check(cmd)).action == "allow", phrase
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "entrá a github.com sin cerrar esto",
+        "abrí Kate sin guardar",
+        "abre Firefox antes",
+        "abrí Terminal hasta ver algo",
+        "abre Firefox mientras carga",
+        "entrá a github.com ni cierres",
+        "abre Chrome no Firefox",
+    ],
+)
+def test_spanish_compound_negation_and_temporal_clauses_return_none(text):
+    assert instant.match(text, platform="linux", app="Firefox") is None, text

@@ -41,7 +41,7 @@ _OPEN_NAME_ES = re.compile(r"^[\w .'&+~/-]+$")
 _COMPOUND_ES = re.compile(
     r"\b(?:y|e|o|luego|despues|entonces|para|busca|buscar|escribe|escribir|"
     r"pon|pone|poner|click|clic|haz|hace|hacer|mira|mirar|con|en|de|del|al|"
-    r"donde|cuando|que|como|si|pero|porque)\b|[,;?!]"
+    r"donde|cuando|que|como|si|pero|porque|sin|antes|hasta|mientras|ni|no)\b|[,;?!]"
 )
 _NOT_AN_OPEN_ES = frozenset(
     {
