@@ -32,7 +32,6 @@ FRAME_MS = 30
 FRAME_SAMPLES = 480
 FRAME_BYTES = 960
 
-_DEFAULT_PIPER_SAMPLE_RATE = 22050
 _NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _STDERR_TAIL_BYTES = 1024
@@ -1142,14 +1141,14 @@ def _terminate_process(proc: subprocess.Popen[bytes] | None, timeout: float = 1.
                 proc.kill()
                 proc.wait(timeout=0.5)
             except OSError:
-                pass
+                pass  # why: the process is already gone — teardown continues
         except OSError:
-            pass
+            pass  # why: terminate on an exited process is harmless — teardown continues
     else:
         try:
             proc.wait(timeout=0.1)
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            pass  # why: the process already exited before the grace wait — nothing left to reap
 
 
 class LiveMicStream:
@@ -1235,12 +1234,12 @@ class LiveMicStream:
                     if len(self._stderr_buf) > _STDERR_TAIL_BYTES:
                         del self._stderr_buf[: len(self._stderr_buf) - _STDERR_TAIL_BYTES]
         except (OSError, ValueError):
-            pass
+            pass  # why: stderr is diagnostic only — the read loop reports the process exit
         finally:
             try:
                 stderr.close()
             except (OSError, ValueError):
-                pass
+                pass  # why: the exit of the capture process may have closed the pipe already
 
     def _stderr_snippet(self) -> str:
         with self._lock:
@@ -1307,7 +1306,7 @@ class LiveMicStream:
             try:
                 proc.stdout.close()
             except OSError:
-                pass
+                pass  # why: the exit of the capture process may have closed the pipe already
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.5)
         if stderr_thread is not None and stderr_thread is not threading.current_thread():
@@ -1318,7 +1317,7 @@ class LiveMicStream:
             try:
                 self._on_error(msg)
             except Exception:
-                pass
+                pass  # why: a failing error callback must not abort the caller reporting the error
 
     def _read_loop(self, proc: subprocess.Popen[bytes]) -> None:
         stdout = proc.stdout
@@ -1356,39 +1355,39 @@ class LiveMicStream:
                         try:
                             self._on_raw_frame(out_frame, gated)
                         except Exception:
-                            pass
+                            pass  # why: a failing UI callback must not stop audio capture
                     if self._on_level is not None:
                         try:
                             self._on_level(event.level, event.speaking)
                         except Exception:
-                            pass
+                            pass  # why: a failing level callback must not stop audio capture
                     if event.speech_started and self._on_speech_start is not None:
                         try:
                             self._on_speech_start()
                         except Exception:
-                            pass
+                            pass  # why: a failing speech-start callback must not stop audio capture
                     if event.stream_pcm is not None and self._on_speech_audio is not None:
                         try:
                             self._on_speech_audio(event.stream_pcm)
                         except Exception:
-                            pass
+                            pass  # why: a failing speech-audio callback must not stop audio capture
                     if event.interim_pcm is not None and self._on_interim is not None:
                         wav_bytes = pcm_to_wav_bytes(event.interim_pcm, SAMPLE_RATE)
                         try:
                             self._on_interim(wav_bytes, event.peak_rms, event.speech_ms)
                         except Exception:
-                            pass
+                            pass  # why: a failing interim callback must not stop audio capture
                     if event.speech_discarded and self._on_speech_discarded is not None:
                         try:
                             self._on_speech_discarded()
                         except Exception:
-                            pass
+                            pass  # why: a failing discard callback must not stop audio capture
                     if event.utterance_pcm is not None and self._on_utterance is not None:
                         wav_bytes = pcm_to_wav_bytes(event.utterance_pcm, SAMPLE_RATE)
                         try:
                             self._on_utterance(wav_bytes, event.peak_rms, event.speech_ms)
                         except Exception:
-                            pass
+                            pass  # why: a failing utterance callback must not stop audio capture
         except (OSError, ValueError) as exc:
             if not self._stop_event.is_set():
                 self._emit_error(f"Live audio read error: {exc}")
@@ -1397,7 +1396,7 @@ class LiveMicStream:
             try:
                 stdout.close()
             except (OSError, ValueError):
-                pass
+                pass  # why: the exit of the capture process may have closed the pipe already
             with self._lock:
                 if self._proc is proc:
                     self._proc = None

@@ -130,7 +130,8 @@ def test_every_session_but_the_hubs_loads_the_task_path_at_once():
 
     s = session_mod.Session(Config(provider="fake", decider="fake", stt="fake:search"))
     assert session_mod._task_path_loaded
-    assert s.typed_line is s.typed_line  # one per session, made on first use
+    first = s.typed_line  # made on first use
+    assert s.typed_line is first
 
 
 def test_package_names_still_import_and_list():

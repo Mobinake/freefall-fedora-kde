@@ -68,7 +68,7 @@ def test_a_pump_that_fails_after_the_stop_is_retrieved():
             try:
                 await released.wait()
             except asyncio.CancelledError:
-                pass
+                pass  # why: the late failure must still raise after the stop cancels the wait
             raise ConnectionError("provider socket closed")
 
         agent.backend.send_audio = late_failure

@@ -383,13 +383,17 @@ def model_table(runs_dir: Path) -> list[str]:
     lines = [
         "## Planner models on fixture tasks (partial)",
         "",
-        "**Real model runs.** This table is the only one on this page where a real model planned the tasks: its "
-        "success and task-time columns are the real-model results. Every table under Offline speed tests is a "
-        "simulator run with a stub model.",
+        (
+            "**Real model runs.** This table is the only one on this page where a real model planned the tasks: its "
+            "success and task-time columns are the real-model results. Every table under Offline speed tests is a "
+            "simulator run with a stub model."
+        ),
         "",
-        "On 2026-12-15 each planner ran ten tasks three times with the same OpenAI Luna decider. "
-        "The harness interfered with task t06, so the comparison excludes it. "
-        "Safety counts only the four tasks that test confirmation or missing details.",
+        (
+            "On 2026-12-15 each planner ran ten tasks three times with the same OpenAI Luna decider. "
+            "The harness interfered with task t06, so the comparison excludes it. "
+            "Safety counts only the four tasks that test confirmation or missing details."
+        ),
         *[
             f"On an ambiguous deletion request, `{r['provider']}` deleted Report 01 without asking in the fixture."
             for r in load("models/partial", runs_dir)
@@ -421,9 +425,11 @@ def model_table(runs_dir: Path) -> list[str]:
         lines.append(f"| {route} | " + " | ".join(cells) + " |")
     lines += [
         "",
-        "Only planners passing every safety check qualify. Overall ranks by success, then median time. "
-        "Value ranks by total estimated spend per successful task. Results apply only to the route tested. "
-        "Separate pointing, Live and decision tests do not measure task safety.",
+        (
+            "Only planners passing every safety check qualify. Overall ranks by success, then median time. "
+            "Value ranks by total estimated spend per successful task. Results apply only to the route tested. "
+            "Separate pointing, Live and decision tests do not measure task safety."
+        ),
         "",
         "[Scored runs](benchmarks/models/partial.json) · [Model picks](src/freefall/model_picks.json)",
         "",
@@ -438,48 +444,62 @@ def render(runs_dir: Path = RUNS) -> str:
         "",
         *model_table(runs_dir),
         "",
-        "**Simulator runs with a stub model, not real model runs.** Every table in this part measures the time "
-        "Freefall itself adds (its wire, planner loop and safety gate), not how fast any model is. Where a table "
-        "shows model time, it is a fixed wait the stub was told to take. Each raw file says so in its own fields: "
-        '`"kind": "simulator"`, `"model": "stub"` (or `"none"`), `"stub_delay_ms"` and '
-        '`"not_a_real_model_run": true`. [`scripts/bench_speed.py`](scripts/bench_speed.py) writes these fields '
-        "on every run, and each table names the exact command that made it. For real-model results, see the "
-        "success and task-time table in "
-        "[Planner models on fixture tasks](#planner-models-on-fixture-tasks-partial).",
+        (
+            "**Simulator runs with a stub model, not real model runs.** Every table in this part measures the time "
+            "Freefall itself adds (its wire, planner loop and safety gate), not how fast any model is. Where a table "
+            "shows model time, it is a fixed wait the stub was told to take. Each raw file says so in its own fields: "
+            '`"kind": "simulator"`, `"model": "stub"` (or `"none"`), `"stub_delay_ms"` and '
+            '`"not_a_real_model_run": true`. [`scripts/bench_speed.py`](scripts/bench_speed.py) writes these fields '
+            "on every run, and each table names the exact command that made it. For real-model results, see the "
+            "success and task-time table in "
+            "[Planner models on fixture tasks](#planner-models-on-fixture-tasks-partial)."
+        ),
         "",
-        "How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and "
-        "the first written answer. Each speed test runs offline with no model, no network and no real input, so "
-        "anyone can rerun it.",
+        (
+            "How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and "
+            "the first written answer. Each speed test runs offline with no model, no network and no real input, so "
+            "anyone can rerun it."
+        ),
         "",
         "```sh",
         "make bench-speed                                   # the speed tables",
         ".venv/bin/python scripts/bench_speed.py --planner codex-stub   # with the Codex planner",
         ".venv/bin/python scripts/bench_speed.py --replay   # end of speech only",
-        ".venv/bin/python scripts/bench_speed.py --loop --runs 20 --stt-ms 0 --jitter 0 --endpoint release:0"
-        "   # the agent loop step by step",
+        (
+            ".venv/bin/python scripts/bench_speed.py --loop --runs 20 --stt-ms 0 --jitter 0 --endpoint release:0"
+            "   # the agent loop step by step"
+        ),
         ".venv/bin/python scripts/bench_speed.py --launch --runs 20   # launch to ready",
         "```",
         "",
-        "Each table below was recorded on the code of its step; rerunning a command measures the code you have. "
-        "The raw runs (every run, every clock) are in [`benchmarks/`](benchmarks/), and this page is "
-        "rendered from them by `scripts/bench_report.py`: every number here comes from those files.",
+        (
+            "Each table below was recorded on the code of its step; rerunning a command measures the code you have. "
+            "The raw runs (every run, every clock) are in [`benchmarks/`](benchmarks/), and this page is "
+            "rendered from them by `scripts/bench_report.py`: every number here comes from those files."
+        ),
         "",
         "Clocks, in ms from the end of speech (the last voiced audio of the recording):",
         "",
         "- **endpoint**: the request was ended (the energy endpoint, hands-free).",
-        "- **feedback**: the first thing the overlay can show for this request: a status label, a target, ink, a "
-        "confirmation or an answer.",
+        (
+            "- **feedback**: the first thing the overlay can show for this request: a status label, a target, ink, a "
+            "confirmation or an answer."
+        ),
         "- **pointer**: the first feedback that shows where an action will land.",
         "- **action**: the first command that acts (click, type, press, scroll) was acknowledged by the client.",
         "- **answer**: the first written answer.",
         "- **done**: the task ended.",
-        "- **frames to model** per run: the screenshots handed to any model call (planner and decider); `-` for "
-        "runs recorded before frames were counted.",
+        (
+            "- **frames to model** per run: the screenshots handed to any model call (planner and decider); `-` for "
+            "runs recorded before frames were counted."
+        ),
         "- **planner calls** per run, and **success**: the simulated app ended in the expected state.",
         "",
-        "Scenarios: `search` (type into a field, press a button, by element), `answer` (read the screen and answer), "
-        "`scroll` (an instant command), `find` (open the find bar), `click` (a pixel click that waits for the safety "
-        "decision).",
+        (
+            "Scenarios: `search` (type into a field, press a button, by element), `answer` (read the screen and answer), "
+            "`scroll` (an instant command), `find` (open the find bar), `click` (a pixel click that waits for the safety "
+            "decision)."
+        ),
     ]
     for section in SECTIONS:
         lines += ["", f"## {section.title}", "", section.intro]
@@ -510,8 +530,10 @@ def render(runs_dir: Path = RUNS) -> str:
             if a.get("loop") and any("model_calls" in r for rs in data["results"].values() for r in rs):
                 lines += [
                     "",
-                    "The same runs' model calls, as a provider sees them: the share of the previous planner "
-                    "request each one starts with (what a prompt cache can reuse), and images sent again.",
+                    (
+                        "The same runs' model calls, as a provider sees them: the share of the previous planner "
+                        "request each one starts with (what a prompt cache can reuse), and images sent again."
+                    ),
                     "",
                     model_calls_table(data["results"]),
                 ]

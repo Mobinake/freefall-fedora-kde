@@ -31,7 +31,8 @@ class Pointer(Protocol):
         frames,
         dispatch: Callable[[str], Awaitable[bool]],
         should_stop: Callable[[], bool] = ...,
-    ) -> PointResult: ...
+    ) -> PointResult:
+        pass
 
 
 def pointer_url(spec: str, cfg: Config) -> str:

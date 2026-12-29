@@ -12,10 +12,9 @@ import sys
 import tempfile
 import threading
 import tomllib
-import unittest
 import wave
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, main, mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
@@ -65,7 +64,7 @@ def _make_dc_ramp_frame(start: int, end: int, samples: int = live_voice.FRAME_SA
     return data.tobytes()
 
 
-class AudioUtilsTests(unittest.TestCase):
+class AudioUtilsTests(TestCase):
     def test_pcm_rms_values(self) -> None:
         self.assertEqual(live_voice.pcm_rms(b""), 0.0)
         self.assertEqual(live_voice.pcm_rms(_make_frame(0)), 0.0)
@@ -93,7 +92,7 @@ class AudioUtilsTests(unittest.TestCase):
             self.assertEqual(reader.readframes(reader.getnframes()), pcm)
 
 
-class VadStateMachineTests(unittest.TestCase):
+class VadStateMachineTests(TestCase):
     def test_default_vad_config_is_fast_for_realtime_drive(self) -> None:
         cfg = live_voice.VadConfig()
         self.assertAlmostEqual(cfg.min_speech_rms, 0.012, places=4)
@@ -535,7 +534,7 @@ class VadStateMachineTests(unittest.TestCase):
         self.assertTrue(ev.speech_started)
 
 
-class StreamingActionExtractorTests(unittest.TestCase):
+class StreamingActionExtractorTests(TestCase):
     def test_spanish_sequential_clauses_dispatch_mid_speech_without_duplicates(self) -> None:
         ext = live_voice.StreamingActionExtractor()
 
@@ -624,7 +623,7 @@ class StreamingActionExtractorTests(unittest.TestCase):
         self.assertIsNone(ext.extract_final("Hablame sobre el clima hoy."))
 
 
-class TextFilterTests(unittest.TestCase):
+class TextFilterTests(TestCase):
     def test_is_likely_hallucination(self) -> None:
         self.assertTrue(live_voice.is_likely_hallucination("", 0.05, 1000))
         self.assertTrue(live_voice.is_likely_hallucination("...", 0.05, 1000))
@@ -731,7 +730,7 @@ class TextFilterTests(unittest.TestCase):
             self.assertFalse(live_voice.looks_like_incomplete_clause(phrase), f"expected complete/false for {phrase!r}")
 
 
-class DiscoveryAndLiveMicTests(unittest.TestCase):
+class DiscoveryAndLiveMicTests(TestCase):
     def test_find_live_capture_cmd_includes_raw_flag(self) -> None:
         def fake_which(name: str) -> str | None:
             return f"/usr/bin/{name}" if name in ("pw-record", "arecord") else None
@@ -869,7 +868,7 @@ class DiscoveryAndLiveMicTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
-class VoiceSttKeepAliveAndBytesTests(unittest.TestCase):
+class VoiceSttKeepAliveAndBytesTests(TestCase):
     def test_transcribe_wav_bytes_posts_without_temp_file(self) -> None:
         wav_bytes = live_voice.pcm_to_wav_bytes(_make_frame(500, 16000))
         captured: dict[str, object] = {}
@@ -947,7 +946,7 @@ class VoiceSttKeepAliveAndBytesTests(unittest.TestCase):
         pool.close_all()
 
 
-class ConfigStoreTtsAndGeometryTests(unittest.TestCase):
+class ConfigStoreTtsAndGeometryTests(TestCase):
     def test_read_config_defaults_include_tts_and_window_geometry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config_store.read_config(Path(tmp) / "missing.toml")
@@ -1022,16 +1021,18 @@ class ConfigStoreTtsAndGeometryTests(unittest.TestCase):
             self.assertEqual(cfg2["window_height"], 0)
 
 
-class ResizeGripIconTests(unittest.TestCase):
+class ResizeGripIconTests(TestCase):
     def test_resize_grip_svg_is_distinct(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        QGuiApplication = None
+        icons = None
         try:
             from PySide6.QtGui import QGuiApplication  # noqa: PLC0415
             import icons  # noqa: PLC0415
         except ImportError:
             self.skipTest("PySide6 not installed")
-
-        _app = QGuiApplication.instance() or QGuiApplication([])
+        assert QGuiApplication is not None and icons is not None
+        self._app = QGuiApplication.instance() or QGuiApplication([])
         grip = icons._ui_svg("resize_grip", "#FFFFFF")
         fallback = icons._ui_svg("__nonexistent__", "#FFFFFF")
         self.assertIn("<svg", grip)
@@ -1039,7 +1040,7 @@ class ResizeGripIconTests(unittest.TestCase):
         self.assertTrue(not icons.ui_icon("resize_grip", "#FFFFFF", 16).isNull() or not icons._HAS_QT_SVG)
 
 
-class RawFrameBargeInGatingTests(unittest.TestCase):
+class RawFrameBargeInGatingTests(TestCase):
     def test_raw_frame_gated_during_tts_but_passes_on_barge_in(self) -> None:
         captured: list[tuple[bytes, bool]] = []
         tts_echo = _make_tone_frame(6500)  # ~0.14 RMS (below echo_min_rms=0.22)
@@ -1090,7 +1091,7 @@ class RawFrameBargeInGatingTests(unittest.TestCase):
         self.assertTrue(any(not gated and pcm == barge_in for pcm, gated in barge_frames))
 
 
-class TenVadAndPipeWireAecTests(unittest.TestCase):
+class TenVadAndPipeWireAecTests(TestCase):
     def test_missing_onnxruntime_falls_back_to_energy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             model_path = Path(tmp) / "ten-vad.onnx"
@@ -1394,7 +1395,7 @@ class TenVadAndPipeWireAecTests(unittest.TestCase):
             self.assertEqual(config_store.read_config(cfg_path)["vad_backend"], "auto")
 
 
-class LiveMultimodalBridgeGuiTests(unittest.TestCase):
+class LiveMultimodalBridgeGuiTests(TestCase):
     def test_resample_pcm16_mono_16k_and_48k_to_24k(self) -> None:
         import voice_controller
 
@@ -1548,4 +1549,4 @@ class LiveMultimodalBridgeGuiTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()

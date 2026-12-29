@@ -222,7 +222,7 @@ class Hub:
                         message="Invalid event or busy session",
                     )
         except ConnectionClosed:
-            pass
+            pass  # why: the app closed its socket — the session lookup already ended
         finally:
             self.sessions.discard(s)
             await s.close()
