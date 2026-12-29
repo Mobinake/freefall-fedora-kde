@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import numpy as np
 import pytest
 from PIL import Image
 
 from freefall.capture import pii_redactor
+
+np = pytest.importorskip("numpy")
 
 
 @dataclass
