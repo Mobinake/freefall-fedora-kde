@@ -147,7 +147,8 @@ class FakeGitHub:
                 path = urlsplit(self.path).path
                 if path == f"/api/repos/{REPO}/releases":
                     f = outer.root / "releases.json"
-                    return self._send(f.read_bytes() if f.exists() else b"[]", "application/json")
+                    self._send(f.read_bytes() if f.exists() else b"[]", "application/json")
+                    return
                 prefix = f"/{REPO}/releases/download/"
                 if path.startswith(prefix):
                     tag, _, name = path[len(prefix) :].partition("/")
@@ -160,7 +161,8 @@ class FakeGitHub:
                     root = outer.root.resolve()
                     f = (root / tag / name).resolve()
                     if f.is_relative_to(root) and f.is_file():
-                        return self._send(f.read_bytes(), "application/octet-stream")
+                        self._send(f.read_bytes(), "application/octet-stream")
+                        return
                 self._send(b"not found", "text/plain", 404)
 
             def _send(self, body: bytes, ctype: str, code: int = 200):

@@ -39,6 +39,10 @@ from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
 
 
+def _no_lines() -> list[Command] | None:
+    return None
+
+
 def target(cmd, frame):
     if cmd.verb in ELEMENT_REF_VERBS:
         el = cmd.args["element"]
@@ -1077,7 +1081,7 @@ class SessionBrain(Brain):
         try:
             async with asyncio.timeout(loop_mod.LET_GO_TIMEOUT_S):
                 await self._release_held_keys(timing, frame)
-        except BaseException:
+        except (Exception, KeyboardInterrupt, asyncio.CancelledError):
             pass  # best effort, like the mouse: the client releases its own keys as it stops
 
     def _ended_unrefused(self):
@@ -1337,7 +1341,8 @@ class SessionBrain(Brain):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
             # Guide mode refuses acting lines before they get a command id.
-            return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
+            await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
+            return
         s = self.executor.s
         if (
             self.interrupted.is_set()
@@ -1837,7 +1842,7 @@ class SessionBrain(Brain):
                     if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
                         break
             finally:
-                self._lines_after = lambda: None
+                self._lines_after = _no_lines
                 # MCP act, Live act and Insert end here, and the caller then goes
                 # back to Listening: never leave the mouse button down.
                 await self._let_go_bounded("direct commands ended")

@@ -86,7 +86,7 @@ def test_a_yes_on_the_retry_runs_it(monkeypatch):
         await answer(ws, True)
         return await to_the_end(ws)
 
-    (state, posted, asked), seen = run_task(monkeypatch, [[DELETE], [DELETE], ['done "deleted"']], 0.95, script)
+    (state, posted, asked), _ = run_task(monkeypatch, [[DELETE], [DELETE], ['done "deleted"']], 0.95, script)
     assert state == "done" and posted[0] == DELETE and DELETE not in posted[1:] and asked == 0
 
 

@@ -611,13 +611,18 @@ def kill_pid_tree(pid: int, sig: int = 9) -> None:
         pass
 
 
+def _consume_task_result(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 def kill_tree(p: Any) -> None:
     """kill_pid_tree for a subprocess.Popen or asyncio process, then the process itself."""
     kill_pid_tree(p.pid)
     try:
         p.kill()
     except OSError:
-        pass
+        pass  # why: the process already exited — the pid tree was killed above
 
 
 def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
@@ -648,7 +653,7 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
         try:
             p.communicate(timeout=1)
         except subprocess.TimeoutExpired:
-            pass
+            pass  # why: the process was killed — it did not flush its pipes
         return None
     return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
@@ -904,7 +909,7 @@ class ProcessTransport(Transport):
                 try:
                     await p.wait()
                 except ProcessLookupError:
-                    pass
+                    pass  # why: the tree kill reaped the process — waiting finds no child
         _LIVE.pop(p.pid, None)
         if self._err_task:
             self._err_task.cancel()
@@ -954,7 +959,7 @@ class CodexClient:
                     if fut and not fut.done():
                         fut.set_result(msg)
         except ProviderError:
-            pass
+            pass  # why: the transport failed — the finally block wakes every waiter
         finally:
             self.closed = True
             gone = ProviderError(
@@ -997,7 +1002,7 @@ class CodexClient:
         try:
             await self.t.send(body)
         except ProviderError:
-            pass
+            pass  # why: the client is already closed — the reply goes nowhere
 
     def subscribe(self, thread_id: str) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
@@ -1298,7 +1303,7 @@ class ChatGPTProvider:
                     task = asyncio.ensure_future(
                         client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
                     )
-                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                    task.add_done_callback(_consume_task_result)
                 except RuntimeError:
                     pass  # the event loop is already shutting down
             self.timing.mark_done()

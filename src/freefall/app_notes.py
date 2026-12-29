@@ -235,7 +235,7 @@ class AppNotes:
         try:
             _while_shared(self.path.unlink)
         except FileNotFoundError:
-            pass
+            pass  # why: the unlink reached its goal — the notes file is already gone
 
     def add(self, app: str, line: str) -> tuple[str, list[str]]:
         """Append one note for `app`; returns the app's stored name (as first

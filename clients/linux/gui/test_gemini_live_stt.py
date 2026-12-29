@@ -7,9 +7,8 @@ import json
 import sys
 import threading
 import time
-import unittest
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, main, mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
@@ -40,7 +39,7 @@ class _FakeWs:
         self.closed = True
 
 
-class GeminiLiveSttHelpersTests(unittest.TestCase):
+class GeminiLiveSttHelpersTests(TestCase):
     def test_is_live_model_and_language_mapping(self) -> None:
         self.assertTrue(gemini_live_stt.is_gemini_live_stt_model("gemini-transcribe-live-1"))
         self.assertTrue(gemini_live_stt.is_gemini_live_stt_model("models/gemini-3.5-transcribe-live"))
@@ -79,7 +78,7 @@ class GeminiLiveSttHelpersTests(unittest.TestCase):
         self.assertFalse(any(len(t) > gemini_live_stt.MAX_VOCAB_TERM_LEN for t in vocab))
 
 
-class GeminiLiveSttStreamTests(unittest.TestCase):
+class GeminiLiveSttStreamTests(TestCase):
     def test_cancel_closes_ws_and_prevents_stale_final_emission(self) -> None:
         sockets: list[_FakeWs] = []
         done = threading.Event()
@@ -483,4 +482,4 @@ class GeminiLiveSttStreamTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()

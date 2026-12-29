@@ -909,7 +909,6 @@ def test_local_backend_trace_gate_starts_the_brain_through_the_trace_wrapper(tmp
 
 def test_brain_trace_logs_verdicts_and_client_state_without_changing_them(tmp_path):
     import importlib.util
-    import json
 
     from freefall.clock import SessionClock
     from freefall.telemetry import Telemetry
@@ -943,9 +942,7 @@ def test_brain_trace_logs_verdicts_and_client_state_without_changing_them(tmp_pa
 
 
 def test_brain_trace_answers_only_the_cases_expected_asks_yes(tmp_path, monkeypatch):
-    import asyncio
     import importlib.util
-    import json
 
     from freefall.clock import SessionClock
     from freefall.server import session as session_mod
