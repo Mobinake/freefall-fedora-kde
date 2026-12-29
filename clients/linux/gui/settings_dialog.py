@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import os
 import shutil
 import tempfile
@@ -70,14 +71,10 @@ STT_LANGUAGES: tuple[tuple[str, str], ...] = (
     ("it", "Italian (it)"),
 )
 
-_SETTINGS_ICON_PATHS: dict[str, str] | None = None
 
-
+@functools.cache
 def _settings_icon_paths() -> dict[str, str]:
     """Return process-scoped SVG icon paths for SettingsDialog QSS subcontrols."""
-    global _SETTINGS_ICON_PATHS
-    if _SETTINGS_ICON_PATHS is not None:
-        return _SETTINGS_ICON_PATHS
     icon_dir = Path(tempfile.mkdtemp(prefix="freefall-settings-icons-"))
     atexit.register(shutil.rmtree, icon_dir, True)
     svgs = {
@@ -112,7 +109,6 @@ def _settings_icon_paths() -> dict[str, str]:
         path = icon_dir / f"{name}.svg"
         path.write_text(body, encoding="utf-8")
         paths[name] = path.as_posix()
-    _SETTINGS_ICON_PATHS = paths
     return paths
 
 
@@ -935,7 +931,7 @@ class SettingsDialog(QDialog):
             if file_val:
                 return file_val
         except (OSError, ValueError):
-            pass
+            pass  # why: the secrets file is missing or unreadable — fall back to GOOGLE_API_KEY
         return os.environ.get("GOOGLE_API_KEY", "").strip()
 
     def _on_verify_gemini_key(self) -> None:
@@ -1055,7 +1051,7 @@ class SettingsDialog(QDialog):
                 pct = max(0, min(100, int(round(float(raw) * 100))))
                 self.pii_status_label.setText(f"Downloading {pct}%")
             except ValueError:
-                pass
+                pass  # why: the progress payload is not a number — the status label stays unchanged
         elif s == "ready":
             self.pii_status_label.setText("Installed")
             self.pii_model_btn.setText("Remove Model")

@@ -14,7 +14,7 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QPushButton
@@ -35,9 +35,6 @@ from process_bridge import (
     _redact_log_text,
     summarize_task_title,
 )
-
-if TYPE_CHECKING:
-    from window import FreefallWindow
 
 PTT_MIN_PEAK_RMS = 0.008
 PTT_MIN_DURATION_MS = 220
@@ -165,11 +162,11 @@ class LiveVoiceOutPlayer:
             try:
                 self._queue.get_nowait()
             except queue.Empty:
-                pass
+                pass  # why: the queue emptied concurrently — the put below retries
             try:
                 self._queue.put_nowait((pcm, int(sample_rate)))
             except queue.Full:
-                pass
+                pass  # why: the queue is still full — the newest frame is dropped and capture continues
 
     def _stop_proc_locked(self) -> None:
         proc = self._proc
@@ -180,11 +177,11 @@ class LiveVoiceOutPlayer:
             if proc.stdin is not None:
                 proc.stdin.close()
         except OSError:
-            pass
+            pass  # why: stdin was already closed — the process is terminated next
         try:
             proc.terminate()
         except OSError:
-            pass
+            pass  # why: the process already exited — nothing to terminate
 
     def interrupt(self) -> None:
         while True:
@@ -201,7 +198,7 @@ class LiveVoiceOutPlayer:
         try:
             self._queue.put_nowait(None)
         except queue.Full:
-            pass
+            pass  # why: the queue is full while closing — the worker checks the closed flag
 
     def _run(self) -> None:
         while not self._closed:
@@ -242,7 +239,7 @@ class LiveVoiceOutPlayer:
 class VoiceController:
     """Manages push-to-talk, always-on Live streaming, coalescing, sound cues, and TTS."""
 
-    def __init__(self, window: FreefallWindow) -> None:
+    def __init__(self, window: Any) -> None:
         self._win = window
 
     def init_window_state(self, *, smoke_live_preview: bool) -> None:
@@ -444,7 +441,7 @@ class VoiceController:
             try:
                 wav_path.unlink(missing_ok=True)
             except OSError:
-                pass
+                pass  # why: the temp WAV may already be gone — the recording is discarded either way
             win._log.write(
                 "voice",
                 f"Skipped silent/short push-to-talk clip ({duration_ms}ms, rms={peak_rms:.4f})",
@@ -481,7 +478,7 @@ class VoiceController:
                 try:
                     wav_path.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    pass  # why: the temp WAV may already be gone — the transcription result is kept
             win.transcript_ready.emit(gen, text, err, float(peak_rms), int(duration_ms))
 
         threading.Thread(target=_worker, name="freefall-stt", daemon=True).start()
@@ -956,7 +953,7 @@ class VoiceController:
                 proc.waitForBytesWritten(200)
                 proc.closeWriteChannel()
             except RuntimeError:
-                pass
+                pass  # why: the process was already deleted — the stop timer is still scheduled
             QTimer.singleShot(1800, lambda p=proc: win._process_bridge.terminate_if_current(p))
         if not win._running:
             win._set_state("idle", "")
@@ -1029,7 +1026,7 @@ class VoiceController:
                     try:
                         win._live_audio_chunk_sig.emit(b64)
                     except RuntimeError:
-                        pass
+                        pass  # why: the window was already deleted — the audio chunk is dropped
             return
         stream = win._live_stt_stream
         if stream is not None and stream.is_running and stream.continuous:

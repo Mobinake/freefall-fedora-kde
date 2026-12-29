@@ -42,8 +42,6 @@ import icons
 import overlay
 import voice_stt
 from process_bridge import (
-    _DOCTOR_SECTION_DISPLAY,
-    _DOCTOR_SECTION_ORDER,
     ProcessBridge,
     _facade_attr,
     _find_freefall_backend,
@@ -91,60 +89,26 @@ _MODE_LABELS: dict[str, str] = {
     "guide": "Guide",
 }
 
-_APP_STYLESHEET = """
-QWidget {
-    font-family: "Inter", "Noto Sans", "Sans Serif";
-    color: #F3F4F7;
+
+_DOCTOR_SECTION_ORDER: dict[str, int] = {
+    "To fix": 0,
+    "Permissions": 1,
+    "Configured": 2,
+    "Voice": 3,
+    "Data folder": 4,
+    "Displays": 5,
+    "Ping": 6,
+    "Summary": 7,
+    "Notes": 8,
+    "Local servers": 9,
+    "Provider keys": 10,
+    "Agent CLIs": 11,
+    "Overview": 12,
 }
-QToolTip {
-    background-color: #141720;
-    color: #F3F4F7;
-    border: 1px solid rgba(255, 255, 255, 48);
-    border-radius: 7px;
-    padding: 5px 9px;
-    font-size: 11px;
+
+_DOCTOR_SECTION_DISPLAY: dict[str, str] = {
+    "Configured": "Active Setup",
 }
-QMenu {
-    background-color: rgba(24, 27, 36, 246);
-    color: #F3F4F7;
-    border: 1px solid rgba(255, 255, 255, 38);
-    border-radius: 10px;
-    padding: 6px;
-}
-QMenu::item {
-    padding: 6px 14px;
-    border-radius: 6px;
-    font-size: 12px;
-}
-QMenu::item:selected {
-    background-color: rgba(255, 114, 70, 62);
-}
-QMenu::separator {
-    height: 1px;
-    background: rgba(255, 255, 255, 24);
-    margin: 4px 8px;
-}
-QScrollArea {
-    background: transparent;
-    border: none;
-}
-QScrollBar:vertical {
-    background: transparent;
-    width: 6px;
-    margin: 2px 0;
-}
-QScrollBar::handle:vertical {
-    background: rgba(255, 255, 255, 58);
-    border-radius: 3px;
-    min-height: 22px;
-}
-QScrollBar::handle:vertical:hover {
-    background: rgba(255, 255, 255, 86);
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-}
-"""
 
 
 def clamp_window_to_screen(
@@ -2005,7 +1969,7 @@ class FreefallWindow(QWidget):
                 return
             self._hide_app_picker()
         except RuntimeError:
-            pass
+            pass  # why: the widgets were already deleted — there is nothing to hide
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if hasattr(self, "pill_task_label") and obj is self.pill_task_label:
@@ -2331,7 +2295,7 @@ class FreefallWindow(QWidget):
             sb = self.timeline_scroll.verticalScrollBar()
             sb.setValue(sb.maximum())
         except RuntimeError:
-            pass
+            pass  # why: the scrollbar was already deleted — the scroll is skipped
 
     @staticmethod
     def _escape_html(text: str) -> str:
@@ -2545,7 +2509,7 @@ class FreefallWindow(QWidget):
             if not banner.isHidden():
                 banner.raise_()
         except RuntimeError:
-            pass
+            pass  # why: the widgets were already deleted — the banner stays as it is
 
     def _reply_consent(self, approved: bool) -> None:
         self.consent_banner.setVisible(False)

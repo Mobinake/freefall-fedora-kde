@@ -62,8 +62,6 @@ import icons  # noqa: E402
 import sound_cues  # noqa: E402
 import voice_stt  # noqa: E402
 from process_bridge import (  # noqa: E402
-    _DOCTOR_SECTION_DISPLAY,
-    _DOCTOR_SECTION_ORDER,
     _PLAIN_CMD_RE,
     _SECRET_ENV_NAMES,
     LOG_MAX_BYTES,
@@ -95,7 +93,6 @@ from settings_dialog import (  # noqa: E402
     _settings_icon_paths,
 )
 from tray import TrayController  # noqa: E402
-from overlay import SkydiveOverlayWindow  # noqa: E402
 from voice_controller import (  # noqa: E402
     LIVE_COALESCE_CONTINUE_MS,
     LIVE_COALESCE_FAST_MS,
@@ -120,7 +117,8 @@ from widgets import (  # noqa: E402
     _glass_card_style,
 )
 from window import (  # noqa: E402
-    _APP_STYLESHEET,
+    _DOCTOR_SECTION_DISPLAY,
+    _DOCTOR_SECTION_ORDER,
     _GUI_STATES,
     _MODE_LABELS,
     _STATE_WORDS,
@@ -174,7 +172,6 @@ __all__ = [
     "STT_PRESETS",
     "SettingsDialog",
     "SkydiveOrbBadge",
-    "SkydiveOverlayWindow",
     "TASK_TIMEOUT_SECONDS",
     "TASK_TITLE_MAX_LEN",
     "TIMELINE_MAX_HEIGHT",
@@ -227,6 +224,69 @@ __all__ = [
     "tts_engine",
     "voice_stt",
 ]
+
+
+_APP_STYLESHEET = """
+QWidget {
+    font-family: "Inter", "Noto Sans", "Sans Serif";
+    color: #F3F4F7;
+}
+QToolTip {
+    background-color: #141720;
+    color: #F3F4F7;
+    border: 1px solid rgba(255, 255, 255, 48);
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 11px;
+}
+QMenu {
+    background-color: rgba(24, 27, 36, 246);
+    color: #F3F4F7;
+    border: 1px solid rgba(255, 255, 255, 38);
+    border-radius: 10px;
+    padding: 6px;
+}
+QMenu::item {
+    padding: 6px 14px;
+    border-radius: 6px;
+    font-size: 12px;
+}
+QMenu::item:selected {
+    background-color: rgba(255, 114, 70, 62);
+}
+QMenu::separator {
+    height: 1px;
+    background: rgba(255, 255, 255, 24);
+    margin: 4px 8px;
+}
+QScrollArea {
+    background: transparent;
+    border: none;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 6px;
+    margin: 2px 0;
+}
+QScrollBar::handle:vertical {
+    background: rgba(255, 255, 255, 58);
+    border-radius: 3px;
+    min-height: 22px;
+}
+QScrollBar::handle:vertical:hover {
+    background: rgba(255, 255, 255, 86);
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+"""
+
+
+def __getattr__(name: str):
+    """Resolve the overlay window lazily so `overlay` keeps a single import form."""
+    if name == "SkydiveOverlayWindow":
+        return overlay.SkydiveOverlayWindow
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:

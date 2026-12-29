@@ -9,6 +9,7 @@ model is downloaded), callers fall back seamlessly to the built-in energy VAD.
 from __future__ import annotations
 
 import array
+import math
 import os
 import stat
 import sys
@@ -34,11 +35,11 @@ class VadBackend(Protocol):
 
     def feed_frame(self, pcm_16k: bytes) -> float:
         """Return speech probability in [0.0, 1.0] for little-endian 16 kHz PCM16."""
-        ...
+        pass
 
     def reset(self) -> None:
         """Reset any buffered samples and recurrent model state."""
-        ...
+        pass
 
 
 def normalize_vad_backend(value: Any) -> str:
@@ -240,7 +241,7 @@ class TenVadBackend:
             for name, next_val in zip(self._state_input_names, next_states):
                 self._state_values[name] = next_val
 
-        if prob_val != prob_val:  # NaN guard
+        if math.isnan(prob_val):
             return 0.0
         return max(0.0, min(1.0, prob_val))
 
