@@ -3348,7 +3348,7 @@ class Brain:
         self._last_mutation_closed = False
         self._closed_turn = False
         self._skip_mutating_turn = False
-        self._post_confirm_barrier = False
+        self._post_confirm_barrier = None
         self._turn_mutating_count = 0
         self._steer_skipped_turn = False
         self._open_counts.clear()
@@ -8362,7 +8362,7 @@ class Brain:
             status = f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
-        if not self._releasing and cmd.verb in MUTATING and (verdict.confirmed or verdict.action == "confirm"):
+        if not self._releasing and cmd.verb in MUTATING and verdict.confirmed:
             # why: after a human-confirmed action, remaining queued actions in
             # the same turn must wait until the brain re-observes the screen;
             # keep return/space right after confirmed typing so they still hit
