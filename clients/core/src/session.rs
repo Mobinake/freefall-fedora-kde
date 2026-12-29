@@ -621,6 +621,9 @@ fn draw_bounding_rect(verb: &str, args: &Value, element: Option<&AxElement>) -> 
     }
 }
 
+/// How long a subtle last-click feedback ring stays visible on captured frames.
+pub const LAST_CLICK_RING_TTL: Duration = Duration::from_secs(10);
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 /// How long after a command a focus read is sent again: the brain counts a
@@ -715,6 +718,9 @@ pub struct Client<T: Transport> {
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
+    /// Global coordinates and time of the last executed pixel click, passed
+    /// to capture backends so recent frames can draw a subtle feedback ring.
+    last_click: Option<([f64; 2], Instant)>,
     /// The last element line acted on a password field (`focus #N`,
     /// `press #N`, a confirmed `type #N`).
     secure_focus: bool,
@@ -787,6 +793,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             clicked: None,
+            last_click: None,
             secure_focus: false,
             log: Vec::new(),
             said: Vec::new(),
@@ -1063,6 +1070,17 @@ impl<T: Transport> Client<T> {
         h
     }
 
+    fn active_last_click(&mut self) -> Option<([f64; 2], Instant)> {
+        match self.last_click {
+            Some((pt, at)) if at.elapsed() < LAST_CLICK_RING_TTL => Some((pt, at)),
+            Some(_) => {
+                self.last_click = None;
+                None
+            }
+            None => None,
+        }
+    }
+
     fn capture_frame(&mut self, dedup_max_age: Option<Duration>) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
@@ -1100,7 +1118,10 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
+        let last_click = self.active_last_click();
+        self.b.capture.set_last_click(last_click);
         let frame = self.b.capture.grab(display, &plan)?;
+        let monitor_rect = self.b.capture.last_monitor_rect();
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -1127,22 +1148,26 @@ impl<T: Transport> Client<T> {
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
         let private = plan.keep.is_some();
+        // why: when a backend crops a combined multi-monitor desktop to one
+        // monitor, coordinates and scale must match the cropped monitor rect.
+        let effective_region = monitor_rect.map_or(plan.region, |m| m.map(|v| v as f64));
         let meta = FrameMeta {
             seq,
             width: frame.width,
             height: frame.height,
             display,
-            scale: frame.width as f64 / plan.region[2],
+            scale: frame.width as f64 / effective_region[2],
             changed_rect: None,
-            region: private.then_some(plan.region),
+            region: (private || monitor_rect.is_some()).then_some(effective_region),
             windows: plan.windows,
             captured: Some(captured),
+            monitor_rect,
         };
         self.send(ev::FRAME_META, &meta)?;
         self.frames.push_back((
             seq,
             Mapping {
-                region: plan.region,
+                region: effective_region,
                 frame: size,
             },
         ));
@@ -1151,9 +1176,9 @@ impl<T: Transport> Client<T> {
             self.frames.pop_front();
         }
         if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+            self.send_table(target, seq, effective_region, size)?;
         } else if self.b.ax.supports_active_window_table() {
-            self.send_active_window_table(seq, plan.region, size)?;
+            self.send_active_window_table(seq, effective_region, size)?;
         }
         Ok(true)
     }
@@ -1590,7 +1615,11 @@ impl<T: Transport> Client<T> {
         }
         match line {
             Line::Click { x, y, .. } | Line::Double { x, y } => {
-                self.clicked = Some(((x, y), mapping.expect("click requires a frame mapping")));
+                let m = mapping.expect("click requires a frame mapping");
+                self.clicked = Some(((x, y), m));
+                if let Ok((gx, gy)) = m.to_global(x, y) {
+                    self.last_click = Some(([gx, gy], Instant::now()));
+                }
                 self.secure_focus = false;
             }
             _ => {}

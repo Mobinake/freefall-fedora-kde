@@ -19,6 +19,7 @@ use zbus::blocking::Connection;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
+use crate::display;
 use crate::eis;
 use crate::input::{self, MouseSpeed, Op};
 use crate::keysyms;
@@ -506,6 +507,12 @@ pub struct PortalCapture {
     /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
     /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
     pending: Option<Result<RawFrame, String>>,
+    /// Active monitor rect `[x, y, w, h]` when the most recent grab cropped a
+    /// combined multi-monitor desktop.
+    last_monitor_rect: Option<[i64; 4]>,
+    /// Last executed click `(global_xy, timestamp)` for subtle feedback ring.
+    last_click: Option<([f64; 2], Instant)>,
+    warned_monitor_fallback: bool,
 }
 
 impl PortalCapture {
@@ -523,6 +530,9 @@ impl PortalCapture {
             target,
             last_size: [first.width, first.height],
             pending: None,
+            last_monitor_rect: None,
+            last_click: None,
+            warned_monitor_fallback: false,
         })
     }
 
@@ -608,31 +618,78 @@ impl Capture for PortalCapture {
             height: f.height,
             rgb,
         };
-        // The plan's region in buffer pixels (HiDPI buffers are larger than points).
+        // Determine whether to crop a combined multi-monitor stream to the active monitor.
+        let mut effective_region = plan.region;
+        let mut cropped_monitor = None;
+        if self.target.is_none() && pixels::active_monitor_only() {
+            let combined = display::is_combined_desktop(bounds[2], bounds[3]);
+            let ctx = kwin_windows::query_active_monitor_context();
+            let multi_screen = ctx.as_ref().is_some_and(|c| c.screens.len() > 1);
+            if combined || multi_screen {
+                let selected = ctx
+                    .as_ref()
+                    .and_then(|c| display::select_active_monitor(plan.region, &c.screens, c.cursor, c.active_window));
+                match selected {
+                    Some(mon) if display::is_strict_subrect(mon, plan.region) => {
+                        effective_region = mon;
+                        cropped_monitor = Some(display::rect_to_i64(mon));
+                        self.warned_monitor_fallback = false;
+                    }
+                    Some(_) => {}
+                    None if combined && !self.warned_monitor_fallback => {
+                        self.warned_monitor_fallback = true;
+                        eprintln!(
+                            "warning: active-monitor-only could not determine active monitor for {}x{} desktop; falling back to full frame",
+                            bounds[2].round(),
+                            bounds[3].round()
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        self.last_monitor_rect = cropped_monitor;
+
+        // The effective region in buffer pixels (HiDPI buffers are larger than points).
         let region = [
-            plan.region[0] - bounds[0],
-            plan.region[1] - bounds[1],
-            plan.region[2],
-            plan.region[3],
+            effective_region[0] - bounds[0],
+            effective_region[1] - bounds[1],
+            effective_region[2],
+            effective_region[3],
         ];
         let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
-        let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
-        canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
+        let mut canvas = full.crop(r);
         let hide = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
-        freefall_client_core::privacy::black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
+        freefall_client_core::privacy::black_out(
+            &mut canvas.rgb,
+            canvas.width,
+            canvas.height,
+            3,
+            effective_region,
+            &hide,
+        );
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
             (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
             (true, _) => return Err("Private mode without a window stream".into()),
         };
-        let canvas = canvas.fit_width(pixels::frame_width());
+        let mut canvas = canvas.fit_width(pixels::frame_width());
+        canvas.draw_last_click_ring_global(self.last_click, effective_region, Instant::now());
         Ok(Frame {
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
+            jpeg: canvas.jpeg(pixels::jpeg_quality())?,
             width: canvas.width,
             height: canvas.height,
             owner,
         })
+    }
+
+    fn last_monitor_rect(&self) -> Option<[i64; 4]> {
+        self.last_monitor_rect
+    }
+
+    fn set_last_click(&mut self, click: Option<([f64; 2], Instant)>) {
+        self.last_click = click;
     }
 }
 

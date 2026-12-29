@@ -445,6 +445,94 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+/// Active monitor layout reported by KWin on KDE Plasma Wayland.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct KWinMonitorContext {
+    /// Output screen rectangles `[x, y, w, h]` in logical global coordinates.
+    pub screens: Vec<[f64; 4]>,
+    /// Global cursor position `[x, y]` if reported.
+    pub cursor: Option<[f64; 2]>,
+    /// Focused/active window geometry `[x, y, w, h]` if reported.
+    pub active_window: Option<[f64; 4]>,
+}
+
+/// Parse JSON payload emitted by the KWin active-monitor query script:
+/// `{"screens":[[x,y,w,h],...],"cursor":[x,y],"activeWindow":[x,y,w,h]}`.
+pub fn parse_kwin_monitor_json(input: &str) -> Result<KWinMonitorContext, String> {
+    let mut p = JsonParser::new(input);
+    p.expect(b'{')?;
+    let mut ctx = KWinMonitorContext::default();
+    p.skip_ws();
+    if p.peek() != Some(b'}') {
+        loop {
+            let key = p.parse_string()?;
+            p.skip_ws();
+            p.expect(b':')?;
+            p.skip_ws();
+            match key.as_str() {
+                "screens" => {
+                    p.expect(b'[')?;
+                    p.skip_ws();
+                    if p.peek() != Some(b']') {
+                        loop {
+                            let r = p.parse_rect()?;
+                            if r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0 {
+                                ctx.screens.push(r);
+                            }
+                            p.skip_ws();
+                            match p.peek() {
+                                Some(b',') => {
+                                    p.advance();
+                                    p.skip_ws();
+                                }
+                                Some(b']') => break,
+                                _ => return Err("expected ',' or ']' in screens array".into()),
+                            }
+                        }
+                    }
+                    p.expect(b']')?;
+                }
+                "cursor" => {
+                    if p.bytes[p.pos..].starts_with(b"null") {
+                        p.pos += 4;
+                    } else {
+                        p.expect(b'[')?;
+                        let x = p.parse_f64()?;
+                        p.expect(b',')?;
+                        let y = p.parse_f64()?;
+                        p.expect(b']')?;
+                        if x.is_finite() && y.is_finite() {
+                            ctx.cursor = Some([x, y]);
+                        }
+                    }
+                }
+                "activeWindow" => {
+                    if p.bytes[p.pos..].starts_with(b"null") {
+                        p.pos += 4;
+                    } else {
+                        let r = p.parse_rect()?;
+                        if r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0 {
+                            ctx.active_window = Some(r);
+                        }
+                    }
+                }
+                _ => p.skip_value()?,
+            }
+            p.skip_ws();
+            match p.peek() {
+                Some(b',') => {
+                    p.advance();
+                    p.skip_ws();
+                }
+                Some(b'}') => break,
+                _ => return Err("unexpected token in KWin monitor JSON object".into()),
+            }
+        }
+    }
+    p.expect(b'}')?;
+    Ok(ctx)
+}
+
 /// Parse `kdotool getwindowgeometry <id>` output (`Position: X,Y` + `Geometry: WxH`).
 pub fn parse_kdotool_geometry(output: &str) -> Option<[f64; 4]> {
     let mut pos: Option<[f64; 2]> = None;
@@ -725,6 +813,167 @@ mod linux_query {
         Ok(visible_password_manager_logical_rects(&windows, false))
     }
 
+    struct CachedMonitorQuery {
+        at: Instant,
+        ctx: Option<KWinMonitorContext>,
+    }
+
+    static MONITOR_CACHE: Mutex<Option<CachedMonitorQuery>> = Mutex::new(None);
+    static LOGGED_MONITOR_FAILURE: AtomicBool = AtomicBool::new(false);
+
+    fn log_monitor_failure_once(err: &str) {
+        if !LOGGED_MONITOR_FAILURE.swap(true, Ordering::Relaxed) {
+            eprintln!("freefall-linux: KDE Wayland monitor query failed ({err}); falling back to full frame");
+        }
+    }
+
+    fn build_kwin_monitor_script(dest: &str) -> String {
+        format!(
+            r#"(function () {{
+    var screens = [];
+    var rawScreens = workspace.screens || [];
+    for (var i = 0; i < rawScreens.length; i++) {{
+        var s = rawScreens[i];
+        var g = s && s.geometry;
+        if (!g || g.width <= 0 || g.height <= 0) continue;
+        screens.push([Number(g.x || 0), Number(g.y || 0), Number(g.width || 0), Number(g.height || 0)]);
+    }}
+    var cp = workspace.cursorPos;
+    var cursor = (cp && typeof cp.x === "number" && typeof cp.y === "number") ? [Number(cp.x), Number(cp.y)] : null;
+    var aw = workspace.activeWindow || workspace.activeClient;
+    var activeWindow = null;
+    if (aw) {{
+        var ag = aw.frameGeometry || aw.bufferGeometry || aw.clientGeometry;
+        if (ag && ag.width > 0 && ag.height > 0) {{
+            activeWindow = [Number(ag.x || 0), Number(ag.y || 0), Number(ag.width || 0), Number(ag.height || 0)];
+        }}
+    }}
+    callDBus("{dest}", "{REPORT_PATH}", "{REPORT_IFACE}", "Report", JSON.stringify({{screens: screens, cursor: cursor, activeWindow: activeWindow}}));
+}})();
+"#
+        )
+    }
+
+    fn query_monitors_via_kwin_dbus(started: Instant) -> Result<KWinMonitorContext, String> {
+        let conn = zbus::blocking::connection::Builder::session()
+            .map_err(|e| e.to_string())?
+            .method_timeout(QUERY_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let unique = conn
+            .unique_name()
+            .ok_or_else(|| "no session bus unique name".to_string())?
+            .to_string();
+        if !unique
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
+        {
+            return Err("unexpected D-Bus unique name format".into());
+        }
+        let (tx, rx) = mpsc::channel();
+        conn.object_server()
+            .at(
+                REPORT_PATH,
+                ReportReceiver {
+                    tx: Mutex::new(Some(tx)),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        let seq = SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let plugin_name = format!("freefall_mon_{}_{seq}", std::process::id());
+        let path = runtime_script_path(seq);
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| e.to_string())?;
+            file.write_all(build_kwin_monitor_script(&unique).as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+
+        let guard = ScriptGuard {
+            conn: &conn,
+            plugin_name: plugin_name.clone(),
+            path: path.clone(),
+        };
+        let path_str = path.to_str().ok_or_else(|| "non-UTF-8 runtime path".to_string())?;
+
+        let _ = conn.call_method(
+            Some(KWIN_DEST),
+            KWIN_SCRIPTING_PATH,
+            Some(KWIN_SCRIPTING_IFACE),
+            "unloadScript",
+            &(plugin_name.as_str(),),
+        );
+
+        let script_id: i32 = conn
+            .call_method(
+                Some(KWIN_DEST),
+                KWIN_SCRIPTING_PATH,
+                Some(KWIN_SCRIPTING_IFACE),
+                "loadScript",
+                &(path_str, plugin_name.as_str()),
+            )
+            .map_err(|e| e.to_string())?
+            .body()
+            .deserialize()
+            .map_err(|e| e.to_string())?;
+        if script_id < 0 {
+            return Err("KWin rejected monitor script load".into());
+        }
+
+        let script_path = format!("/Scripting/Script{script_id}");
+        conn.call_method(
+            Some(KWIN_DEST),
+            script_path.as_str(),
+            Some(KWIN_SCRIPT_IFACE),
+            "run",
+            &(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let remaining = QUERY_TIMEOUT.saturating_sub(started.elapsed());
+        let payload = rx
+            .recv_timeout(remaining)
+            .map_err(|_| "KWin monitor query timed out".to_string())?;
+        drop(guard);
+
+        parse_kwin_monitor_json(&payload)
+    }
+
+    pub fn query_active_monitor_context() -> Option<KWinMonitorContext> {
+        let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        if !is_kde_desktop(xdg.as_deref(), wayland.as_deref()) {
+            return None;
+        }
+        if let Ok(guard) = MONITOR_CACHE.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.at.elapsed() < CACHE_TTL
+        {
+            return cached.ctx.clone();
+        }
+        let started = Instant::now();
+        let ctx = match query_monitors_via_kwin_dbus(started) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                log_monitor_failure_once(&err);
+                None
+            }
+        };
+        if let Ok(mut guard) = MONITOR_CACHE.lock() {
+            *guard = Some(CachedMonitorQuery {
+                at: Instant::now(),
+                ctx: ctx.clone(),
+            });
+        }
+        ctx
+    }
+
     pub fn query_password_manager_logical_rects() -> Vec<[f64; 4]> {
         let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
         let wayland = std::env::var("WAYLAND_DISPLAY").ok();
@@ -777,6 +1026,18 @@ pub fn query_password_manager_logical_rects() -> Vec<[f64; 4]> {
 #[cfg(not(target_os = "linux"))]
 pub fn query_password_manager_logical_rects() -> Vec<[f64; 4]> {
     Vec::new()
+}
+
+/// Query KWin screens, cursor position, and active window geometry on KDE
+/// Plasma Wayland (cached 250 ms, <= 150 ms budget).
+#[cfg(target_os = "linux")]
+pub fn query_active_monitor_context() -> Option<KWinMonitorContext> {
+    linux_query::query_active_monitor_context()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn query_active_monitor_context() -> Option<KWinMonitorContext> {
+    None
 }
 
 #[cfg(test)]
@@ -868,5 +1129,22 @@ mod tests {
         let out = "Window 123\n  Position: 120,80 (screen: 0)\n  Geometry: 450x320\n";
         assert_eq!(parse_kdotool_geometry(out), Some([120.0, 80.0, 450.0, 320.0]));
         assert_eq!(parse_kdotool_geometry("Position: 0,0\nGeometry: 0x100\n"), None);
+    }
+
+    #[test]
+    fn parses_kwin_monitor_json() {
+        let raw = r#"{"screens":[[0,0,1920,1080],[1920,0,2560,1440]],"cursor":[2100.5,400],"activeWindow":[1960,40,1200,800]}"#;
+        let ctx = parse_kwin_monitor_json(raw).unwrap();
+        assert_eq!(
+            ctx.screens,
+            vec![[0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 2560.0, 1440.0]]
+        );
+        assert_eq!(ctx.cursor, Some([2100.5, 400.0]));
+        assert_eq!(ctx.active_window, Some([1960.0, 40.0, 1200.0, 800.0]));
+
+        let empty = parse_kwin_monitor_json(r#"{"screens":[],"cursor":null,"activeWindow":null}"#).unwrap();
+        assert!(empty.screens.is_empty());
+        assert_eq!(empty.cursor, None);
+        assert_eq!(empty.active_window, None);
     }
 }

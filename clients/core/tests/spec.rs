@@ -121,6 +121,7 @@ fn client_payloads_fit_the_spec() {
             region: Some([0.0; 4]),
             windows: Some(1),
             captured: Some(0.5),
+            monitor_rect: Some([0, 0, 1920, 1080]),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });
