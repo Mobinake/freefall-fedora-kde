@@ -1729,6 +1729,7 @@ class SessionBrain(Brain):
             or (self._in_turn and self._steer_epoch != self._turn_steer_epoch)
         ) and not self._releasing:
             self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "interrupted")
             timing.extra["skipped"] = "interrupted"
             if assessment:
                 assessment.cancel()
@@ -1824,6 +1825,8 @@ class SessionBrain(Brain):
             elif held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
+                if not timing.extra.get("visual_stale"):
+                    self._record_visual_drop(cmd.raw, "stale")
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (why := covered(error, cmd, s)) and self._count_refusal() < MAX_RECOVERIES:
@@ -1924,6 +1927,7 @@ class SessionBrain(Brain):
         if missed and _host(missed) == _host(link) and link.startswith("https://"):
             return False
         self._not_run(cmd)
+        self._record_visual_drop(cmd.raw, "rejected")
         if assessment is not None:
             assessment.cancel()
         timing.dispatched_t = self.clock.now()
@@ -1949,6 +1953,7 @@ class SessionBrain(Brain):
         if why is None:
             return False
         self._not_run(cmd)
+        self._record_visual_drop(cmd.raw, "rejected")
         if assessment is not None:
             assessment.cancel()
         timing.dispatched_t = self.clock.now()

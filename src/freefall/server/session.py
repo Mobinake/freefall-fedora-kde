@@ -651,6 +651,13 @@ class Session:
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+        self.visual_ring = None
+        self._visual_ring_seq = 0
+        if getattr(cfg, "debug_visual_ring", False):
+            from ..telemetry import VisualRingBuffer
+
+            ring_dir = getattr(cfg, "visual_ring_dir", "") or None
+            self.visual_ring = VisualRingBuffer(ring_dir, session_id=self.id)
 
     async def decider_unavailable(self, cls: str) -> None:
         """The risk decider failed and the local check scores the line. Say
@@ -1758,6 +1765,17 @@ class Session:
         # model object when one is given (a routine's NoModel), else the spec.
         sink = WireSink(self, scripted=planning and scripted(spec), provider=model.name if model else spec)
         planned = planning and model is None
+        visual_ring = None
+        if planned and getattr(cfg, "debug_visual_ring", False):
+            from ..telemetry import VisualRingBuffer
+
+            self._visual_ring_seq += 1
+            if self.visual_ring is not None and not self.visual_ring.used:
+                visual_ring = self.visual_ring
+            else:
+                ring_dir = getattr(cfg, "visual_ring_dir", "") or None
+                visual_ring = VisualRingBuffer(ring_dir, session_id=f"{self.id}-r{self._visual_ring_seq:02d}")
+                self.visual_ring = visual_ring
         try:
             client_platform = resolve_platform(self.platform)
         except ValueError:
@@ -1785,6 +1803,7 @@ class Session:
             elements=self.elements if self.takes_tables else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
+            visual_ring=visual_ring,
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(

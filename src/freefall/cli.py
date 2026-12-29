@@ -1232,12 +1232,18 @@ async def _run_async(args, cfg: Config) -> int:
     from .safety import KillSwitch, SafetyGate, terminal_confirm
     from .safety.acting import held
     from .tasks import Task, TaskStore, queue
-    from .telemetry import Telemetry
+    from .telemetry import Telemetry, VisualRingBuffer
 
     live = bool(args.live)
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
+    visual_ring_seq = 0
+    first_visual_ring = (
+        VisualRingBuffer(cfg.visual_ring_dir or None, session_id=tele.session_id)
+        if getattr(cfg, "debug_visual_ring", False)
+        else None
+    )
     mode = "LIVE" if live else "dry-run (nothing is injected)"
     out(f"freefall {__version__} | mode={mode} | session {tele.session_id}")
     if notice := gate_profile_notice(cfg):
@@ -1335,10 +1341,18 @@ async def _run_async(args, cfg: Config) -> int:
     read_back = read_back_flags(cfg, "macos" if sys.platform == "darwin" else None)
 
     def new_brain() -> Brain:
+        nonlocal visual_ring_seq
         # One brain and one safety gate per task of a task list, as the app
         # session does: what one task was allowed never counts for the next,
         # and each task is checked exactly as a single task is. What it sent
         # does count (carry_sends in run_one below).
+        ring_buf = None
+        if getattr(cfg, "debug_visual_ring", False):
+            visual_ring_seq += 1
+            if first_visual_ring is not None and not first_visual_ring.used and visual_ring_seq == 1:
+                ring_buf = first_visual_ring
+            else:
+                ring_buf = VisualRingBuffer(cfg.visual_ring_dir or None, session_id=f"{tele.session_id}-r{visual_ring_seq:02d}")
         return Brain(
             provider=provider,
             decider=decider,
@@ -1347,6 +1361,7 @@ async def _run_async(args, cfg: Config) -> int:
             gate=new_gate(),
             clock=clock,
             telemetry=tele,
+            visual_ring=ring_buf,
             tasks=tasks,
             killswitch=killswitch,
             printer=out,
