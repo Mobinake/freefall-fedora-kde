@@ -312,3 +312,57 @@ def test_linux_plain_return_unknown_focus_confirms_on_missing_or_failed_decider(
         )
     )
     assert v_fail.action == "confirm" and v_fail.reason == "the focused element is unknown"
+
+
+# ------------------------------------------------------------------ PRO-23 regressions
+
+
+def test_linux_unknown_return_confirms_when_ctrl_is_held(monkeypatch):
+    # why: hold ctrl + press return must never pass the plain-Return guard (PRO-23).
+    gate = _gate(monkeypatch, "linux", FakeDecider({"risk": 0}))
+    gate.front_app = "plasmashell"
+    v_arg = asyncio.run(
+        gate.assess(
+            parse_line("press return"),
+            Frame(b"img", 1280, 720, 0.0),
+            context="Task: open menu",
+            held={"ctrl"},
+        )
+    )
+    assert v_arg.action == "confirm" and v_arg.reason == "the focused element is unknown", v_arg
+
+    gate_state = _gate(monkeypatch, "linux", FakeDecider({"risk": 0}))
+    gate_state.front_app = "plasmashell"
+    gate_state.held.add("ctrl")
+    v_held = asyncio.run(
+        gate_state.assess(
+            parse_line("press return"),
+            Frame(b"img", 1280, 720, 0.0),
+            context="Task: open menu",
+        )
+    )
+    assert v_held.action == "confirm" and v_held.reason == "the focused element is unknown", v_held
+
+
+@pytest.mark.parametrize(
+    "front_app, target_app",
+    [
+        ("Brave", "Telegram"),
+        ("plasmashell", "Konsole"),
+        ("Brave", "org.telegram.desktop"),
+        ("Telegram", "Brave"),
+    ],
+)
+def test_linux_unknown_return_checks_both_front_app_and_target_app(monkeypatch, front_app, target_app):
+    # why: a non-sensitive front_app must not mask a sensitive caller-supplied app (PRO-23).
+    gate = _gate(monkeypatch, "linux", FakeDecider({"risk": 0}))
+    gate.front_app = front_app
+    v = asyncio.run(
+        gate.assess(
+            parse_line("press return"),
+            Frame(b"img", 1280, 720, 0.0),
+            context="Task: open menu",
+            app=target_app,
+        )
+    )
+    assert v.action == "confirm" and v.reason == "the focused element is unknown", (front_app, target_app, v)

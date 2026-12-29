@@ -777,7 +777,13 @@ def test_instant_commands_never_open_live_while_voice_stays_local():
             self.sent.append(json.loads(msg))
 
     async def run():
-        cfg = Config(stt="whisper-local", live_provider="gemini-live:gemini-4-live", decider="local", max_seconds=0.5)
+        cfg = Config(
+            stt="whisper-local",
+            live_provider="gemini-live:gemini-4-live",
+            decider="local",
+            max_seconds=0.5,
+            enable_fast_paths=True,
+        )
         s = Session(cfg, ws=WS())
         task = await s.start("scroll down")
         assert task and s.job is not None

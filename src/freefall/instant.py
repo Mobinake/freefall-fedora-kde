@@ -404,9 +404,7 @@ def match(
         t, dx, dy = last_scroll
         if 0 <= now - t <= REPEAT_WINDOW_S and (dx or dy):
             return Intent("repeat", dx=dx, dy=dy, scale=0.5 if m.group(2) else 1.0)
-    from .instant_es import match_es
-
-    return match_es(text, last_scroll=last_scroll, now=now, platform=platform, app=app, home=home)
+    return None
 
 
 # "press Save", "click Send": exactly one control in the window must match.

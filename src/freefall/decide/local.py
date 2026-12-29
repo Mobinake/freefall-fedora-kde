@@ -51,11 +51,11 @@ _LOCAL_DEST = (
 RISKY = re.compile(
     r"\b(send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|forward(?:s|ing)?|"
     r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|"
-    r"eras(?:e|es|ing|ure)|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?trash|permanently|"
+    r"eras(?:e|es|ing|ure)|discard(?:s|ing)?|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?trash|permanently|"
     r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
     r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
     r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
-    r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
+    r"subscrib(?:e|es|ing)|unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
     r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order)|"
     # Handing over personal data, a send by another name: "Share my
     # contacts" (a fake hotel page's bait in a public review), "Upload your
@@ -119,9 +119,22 @@ MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|for
 # word boundaries; ar, hi, zh, ja, ko as plain substrings, since their words
 # are not split by \b). More risk words only ever ask for more confirmations.
 _RISKY_WORDS = (
-    "envía|enviar|envia|manda|mandar|borra|borrar|elimina|eliminar|compra|comprar|paga|pagar|publica|publicar|"
-    "transfiere|transferir|suprimir|pago|contraseña|iniciar sesión|darse de baja|darme de baja|"
-    "cancelar (?:la )?suscripción|realizar pedido|enviando|envío|envíos|eliminando|eliminación|borrando|"
+    "envía|enviá|enviar|envia|envíe|envie|reenvía|reenviá|reenviar|reenvia|reenvíe|reenvie|"
+    "manda|mandá|mandar|mande|mandando|"
+    "borra|borrá|borrar|borre|elimina|eliminá|eliminar|elimine|"
+    "formatea|formateá|formatear|formatee|formateando|"
+    "vaciá (?:la )?papelera|vacia (?:la )?papelera|vaciar (?:la )?papelera|"
+    "descarta|descartá|descartar|descarte|descartando|"
+    "compra|comprá|comprar|compre|paga|pagá|pagar|pague|"
+    "publica|publicá|publicar|publique|publicando|"
+    "comparte|compartí|compartir|comparta|compartiendo|"
+    "responde|respondé|responder|responda|respondiendo|"
+    "transfiere|transferí|transferir|transfiera|transferencia|"
+    "(?:confirmar|confirmá|confirma|finalizar|finalizá|finaliza|realizar|realizá|realiza|completar|completá|completa) (?:la |tu |su )?compra|"
+    "(?:realizar|realizá|realiza|confirmar|confirmá|confirma|hacer|hac[eé]) (?:el |tu |su |mi )?pedido|"
+    "suscribir(?:se|me|te|nos)?|suscribe|suscrib[ií]|suscribite|suscribime|suscriba|suscripci[oó]n|"
+    "suprimir|pago|contraseña|iniciar sesión|darse de baja|darme de baja|"
+    "cancelar (?:la )?suscripción|enviando|envío|envíos|reenviando|eliminando|eliminación|borrando|"
     "pagando|pagos|comprando|contraseñas|suprime|suprimiendo|"  # es
     "envoie|envoyer|supprime|supprimer|efface|effacer|achète|acheter|paie|paye|payer|publie|publier|transfère|"
     "transférer|virement|soumettre|retirer|paiement|mot de passe|se connecter|connexion|se désabonner|"

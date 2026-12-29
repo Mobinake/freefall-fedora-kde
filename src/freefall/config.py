@@ -444,7 +444,7 @@ class Config:
     # Reasoning effort for planner turns: one of REASONING_EFFORTS
     # ("off" | "low" | "medium"). Default "low" balances accuracy and latency.
     reasoning_effort: str = "low"
-    # Legacy phrase-matching fast paths (instant / instant_es). Off by default
+    # Legacy phrase-matching fast paths (instant). Off by default
     # so every user request goes through the planner model.
     enable_fast_paths: bool = False
     # Client-advertised native OS primitive capabilities.

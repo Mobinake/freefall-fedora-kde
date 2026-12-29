@@ -22,8 +22,6 @@ run's own lines often show the task is not done:
   blue mugs", the page reading "Added. Count: 6" after extra presses);
 - the switch or checkbox the task turns on (or off) reading the other way
   in the table ("Automatically hide and show the Dock" = 0 after "turn on");
-- a player's button still offering what the task asked ("Pause keyboard
-  shortcut k" after "pause the video": a second press set it playing);
 - a step of the task ("open Calculator and add 2 and 2") that names nothing
   this run acted on, when every line of the run named what it acted on (a
   press, typing, a key, an app it opened): the screen may show an earlier
@@ -55,7 +53,6 @@ from typing import Any
 
 from ..commands import SHOW_VERBS, element_names
 from ..decide.base import Question
-from ..named_press import AD_MARK
 from ..safety.gate import has_line_break
 from . import table_proof
 
@@ -107,9 +104,7 @@ def sent_evidence(lines: list[Any], rows_after: list[dict]) -> str | None:
 
 
 # The oldest the latest element table may be (received, seconds) when the
-# newest frame's own table has not come yet: the play-state reasons are read
-# on it (loop._written_done_check). A playing video changes every frame, so
-# the newest frame outruns its table (real-202: tables 0.6-0.9 s behind).
+# newest frame's own table has not come yet.
 STALE_TABLE_S = 2.0
 # How long the early done waits for a frame captured after the last input.
 FRESH_FRAME_S = 1.0
@@ -398,117 +393,6 @@ def toggle_against_goal(task: str, rows: list[dict]) -> str | None:
     return None
 
 
-def media_against_goal(task: str, rows: list[dict]) -> str | None:
-    """The task pauses a video or song and the player's button still offers
-    Pause ("Pause keyboard shortcut k": it is playing): why, or None.
-    A second press of the play/pause button can set it playing again, and
-    the early done then passed. Only pausing: a "Play" button after "play
-    the video titled ..." can be a page still loading, so a play task is
-    left alone, as is a task naming both."""
-    if not table_proof.PAUSE_TASK.search(task) or table_proof.UNPAUSE_TASK.search(task):
-        return None
-    if any(table_proof.player_state(row) == "pause" for row in rows):
-        return "the player's button still says Pause: it is playing"
-    return None
-
-
-_AD_NEAR = 120  # points from the player's button
-
-
-def ad_playing(task: str, rows: list[dict]) -> str | None:
-    """A play task whose player shows an ad: a "Sponsored", "Skip ad" or
-    "Ad 1 of 2" row next to the player's play/pause button. The button then
-    belongs to the ad, and the video itself has not started. Why, or None."""
-    if not table_proof.UNPAUSE_TASK.search(task) or table_proof.PAUSE_TASK.search(task):
-        return None
-    if _PRESS_PLAYER_TASK.search(task):
-        return None
-    buttons = [el for el in rows if table_proof.player_state(el) is not None]
-    for b in buttons:
-        bx, by = b.get("x"), b.get("y")
-        if not isinstance(bx, int | float) or not isinstance(by, int | float):
-            continue
-        for el in rows:
-            x, y = el.get("x"), el.get("y")
-            text = str(el.get("value") or el.get("title") or el.get("label") or "")
-            if (
-                isinstance(x, int | float)
-                and isinstance(y, int | float)
-                and abs(x - bx) <= _AD_NEAR
-                and abs(y - by) <= _AD_NEAR
-                and AD_MARK.match(text)
-            ):
-                return AD_PLAYING
-    return None
-
-
-AD_PLAYING = "an ad is playing in the player (a sponsored mark next to its button), not the video"
-NOT_STARTED = "the player's button still says Play: it is not playing"
-PLAY_STATE_REASONS = frozenset({AD_PLAYING, NOT_STARTED})
-
-
-def play_state(task: str, rows: list[dict]) -> str | None:
-    """The play-state reasons alone (ad_playing, player_not_started): what
-    the loop reads again on a done after a play-state send-back."""
-    return ad_playing(task, rows) or player_not_started(task, rows)
-
-
-_PRESS_PLAYER_TASK = re.compile(r"\b(?:press|click|hit|tap|push)\s+(?:the\s+|on\s+)?[\"'“]?(?:play|pause)\b", re.I)
-
-
-def player_not_started(task: str, rows: list[dict]) -> str | None:
-    """A play task whose table has a player button offering Play and none
-    offering Pause: the video or song is not playing. Why, or None. For a
-    written done only: the planner wrote "already playing" over a Play
-    button (Safari had not started the video). An early done is left alone,
-    as media_against_goal says: the page may still be starting it."""
-    if not table_proof.UNPAUSE_TASK.search(task) or table_proof.PAUSE_TASK.search(task):
-        return None
-    if _PRESS_PLAYER_TASK.search(task):
-        return None
-    states = {table_proof.player_state(el) for el in rows}
-    if "play" in states and "pause" not in states:
-        return NOT_STARTED
-    return None
-
-
-def player_toggle(task: str, lines: list[Any]) -> str | None:
-    """A play or pause task whose presses on the player's play/pause button
-    leave it the other way: why, or None. The button's name when it was
-    pressed says the state before ("Pause (k)": it was playing), and each
-    press on that button (same role, within a few points, Pause/Play name)
-    flips it. A press that paused a video already playing on its own, or a
-    second press that undid the first, both read here."""
-    pause_goal = table_proof.PAUSE_TASK.search(task) and not table_proof.UNPAUSE_TASK.search(task)
-    play_goal = table_proof.UNPAUSE_TASK.search(task) and not table_proof.PAUSE_TASK.search(task)
-    if not (pause_goal or play_goal) or _PRESS_PLAYER_TASK.search(task):
-        # "then press Play": the press is what is asked, not a state after it
-        return None
-    presses = [r for r in lines if r.ok and r.verb == "el_press" and table_proof.player_state(r.element) is not None]
-    if not presses:
-        return None
-    first = presses[0].element
-
-    def near(el: dict) -> bool:
-        return all(
-            isinstance(el.get(k), int | float)
-            and isinstance(first.get(k), int | float)
-            and abs(el[k] - first[k]) <= table_proof._NEAR
-            for k in ("x", "y")
-        ) and el.get("role") == first.get("role")
-
-    same = [r for r in presses if near(r.element)]
-    if len(same) != len(presses):
-        return None  # presses on two players: not one button to follow
-    was_playing = table_proof.player_state(first) == "pause"
-    playing = was_playing != (len(same) % 2 == 1)
-    if (pause_goal and playing) or (play_goal and not playing):
-        before = "playing" if was_playing else "paused"
-        now = "playing" if playing else "paused"
-        return f"the play/pause button was pressed {len(same)} time(s) on a video that was {before}: it is {now}"
-    return None
-
-
 def contradicts(
     task: str,
     lines: list[Any],
@@ -576,16 +460,10 @@ def contradicts(
         why = (
             count_mismatch(task, rows, before)
             or toggle_against_goal(task, rows)
-            or media_against_goal(task, rows)
-            or ad_playing(task, rows)
             or address_unchanged(task, rows, before)
-            or off_results_page(task, rows)
         )
         if why is not None:
             return why
-    # After the table reads: the button now on screen says more than a count.
-    if (why := player_toggle(task, ok)) is not None:
-        return why
     if any(unnamed(r) for r in ok):
         return None  # a pointer action or a chord may have done any step
     have = covered(ok)
@@ -1139,38 +1017,6 @@ def menu_open(lines: list[Any], rows_after: list[dict] | None) -> str | None:
     return MENU_OPEN
 
 
-# A task that pauses (not "resume", "unpause" or "un-pause").
-_PAUSE_TASK = re.compile(r"\bpause\b", re.I)
-_RESUME_TASK = re.compile(r"\b(?:un-?pause|resume)\b", re.I)
-PAUSE_KEYS = frozenset({"k", "space", "playpause"})
-_PAUSE_NAMES = re.compile(r"pause|play", re.I)
-NOT_PAUSED = (
-    "the task asks to pause and no line of this run pressed pause (the player's Pause button, k or Space on the player)"
-)
-
-
-def pause_never_pressed(task: str, lines: list[Any]) -> str | None:
-    """A task that asks to pause, and no line of the run that ran could have
-    paused: no k, Space or media key, no press on an element named pause or
-    play, and no pointer click, double click, drag or held button (any may
-    land on the video). Found when "pause the YouTube video in the other
-    window" pressed only a tab twice and step_done said done at 0.98; the
-    table listed the page's large Play button, which stays while the video
-    plays."""
-    if not _PAUSE_TASK.search(task or "") or _RESUME_TASK.search(task or ""):
-        return None
-    for r in lines:
-        if not r.ok:
-            continue
-        if r.verb in ("click", "double", "drag", "hold"):
-            return None
-        if r.verb == "press" and {str(k).casefold() for k in r.keys} & PAUSE_KEYS:
-            return None
-        if r.verb == "el_press" and _PAUSE_NAMES.search(_name(r.element)):
-            return None
-    return NOT_PAUSED
-
-
 # A question about a page's headline: "what's the first headline", "the top story".
 _HEADLINE_TASK = re.compile(r"\b(?:headlines?|top\s+stor(?:y|ies)|first\s+(?:item|story|article|post|entry))\b", re.I)
 # A task that opens the story: once open, its own tab title is the right name,
@@ -1264,17 +1110,11 @@ def written_done_check(
         copy_not_pasted(task, lines, rows_after),
         menu_open(lines, rows_after),
         text_in_older_document(task, lines, rows_after),
-        pause_never_pressed(task, lines),
         even_chord(task, lines),
         same_page(task, rows_after, rows_before) if rows_after is not None else None,
         address_unchanged(task, rows_after, rows_before) if rows_after is not None else None,
-        off_results_page(task, rows) if rows_after is not None else None,
-        ad_playing(task, rows) if rows_after is not None else None,
-        player_not_started(task, rows) if rows_after is not None else None,
         count_mismatch(task, rows, rows_before) if rows_after is not None else None,
         toggle_against_goal(task, rows) if rows_after is not None else None,
-        media_against_goal(task, rows) if rows_after is not None else None,
-        player_toggle(task, ok),
         unpressed_commit(lines, rows, rows_before, task) if rows_after is not None and not early else None,
         find_bar_section(task, lines, rows) if rows_after is not None else None,
     ):
@@ -1353,32 +1193,6 @@ def _address(rows: list[dict]) -> tuple[str, ...]:
         and ("address" in _name(el).casefold() or "smart search" in _name(el).casefold())
         and el.get("value")
     )
-
-
-# "search Google for the population of Canada": the engine named, and the
-# results page each one shows.
-_SEARCH_ENGINE_TASK = re.compile(r"\bsearch\s+(?:on\s+)?(google|bing|duckduckgo|youtube|wikipedia)\b", re.I)
-_RESULTS_PAGE = {
-    "google": re.compile(r"google\.[a-z.]+/search\?", re.I),
-    "bing": re.compile(r"bing\.com/search\?", re.I),
-    "duckduckgo": re.compile(r"duckduckgo\.com/\?(?:.*&)?q=", re.I),
-    "youtube": re.compile(r"youtube\.com/results\?", re.I),
-    "wikipedia": re.compile(r"wikipedia\.org/(?:w/index\.php\?search=|wiki/)", re.I),
-}
-
-
-def off_results_page(task: str, rows_after: list[dict]) -> str | None:
-    """A task that only searches a named engine ("search Google for X", no
-    second part) whose browser address is not that engine's results page:
-    the run went on to another page or tab. Why, or None."""
-    m = _SEARCH_ENGINE_TASK.search(task)
-    if m is None or table_proof._JOINER.search(task):
-        return None
-    engine = m.group(1).casefold()
-    addresses = _address(rows_after)
-    if not addresses or any(_RESULTS_PAGE[engine].search(a) for a in addresses):
-        return None
-    return f"the browser shows {addresses[0][:80]}, not the {engine.title()} results page the task searched"
 
 
 def address_unchanged(task: str, rows_after: list[dict], rows_before: list[dict] | None) -> str | None:
