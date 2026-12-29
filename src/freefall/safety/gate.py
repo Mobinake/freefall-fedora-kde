@@ -4112,8 +4112,7 @@ class SafetyGate:
             if not floor and (presses_focus(cmd) or returns) and not command_element(cmd) and not targets and not under:
                 decider_scored_visually = backend != "local" and not backend.startswith("local (")
                 if not (
-                    decider_scored_visually
-                    and self._linux_unknown_return_allowed(cmd, frame, context, app, screen)
+                    decider_scored_visually and self._linux_unknown_return_allowed(cmd, frame, context, app, screen)
                 ):
                     floor = "the focused element is unknown"
             if not floor and cmd.verb in TEXT_VERBS and presses_focus(cmd):

@@ -426,7 +426,9 @@ def test_close_budget_gates_second_close_and_preserves_non_mutating_commands(
         for cmd_text in ('done "ok"', 'say "hi"', "wait 10", "inspect 10 10 20 20"):
             brain._skip_mutating_turn = True
             assert not brain.refuses(parse_line(cmd_text))
-        turn2_trailing = [t for t in result.timings if t.command in ('say "done checking"', "wait 10", "inspect 10 10 20 20")]
+        turn2_trailing = [
+            t for t in result.timings if t.command in ('say "done checking"', "wait 10", "inspect 10 10 20 20")
+        ]
         assert len(turn2_trailing) == 3
         assert all(t.extra.get("verdict") != "deny" for t in turn2_trailing)
         turn3_ctx = provider.calls[2]["messages"][1].content
@@ -553,7 +555,10 @@ def test_six_mutating_actions_cap_per_turn(monkeypatch):
     assert capped.extra["verdict"] == "deny"
     assert capped.extra.get("action_capped") is True
     assert brain.said == ["after cap"]
-    assert "observe" in provider.calls[1]["messages"][1].content.lower() or "screen" in provider.calls[1]["messages"][1].content.lower()
+    assert (
+        "observe" in provider.calls[1]["messages"][1].content.lower()
+        or "screen" in provider.calls[1]["messages"][1].content.lower()
+    )
 
 
 def test_draw_strokes_are_excluded_from_six_action_mutating_cap(monkeypatch):

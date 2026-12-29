@@ -178,6 +178,7 @@ def _session(capabilities: list[str] | None = None, mode: str = "drive") -> Sess
 
 def test_session_input_steer_updates_active_brain_without_cancelling(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "linux")
+
     async def run():
         s = _session(["open"])
         emitted: list[tuple[str, dict]] = []
@@ -195,7 +196,9 @@ def test_session_input_steer_updates_active_brain_without_cancelling(monkeypatch
 
         s.job = asyncio.create_task(running())
         try:
-            await s.receive(json.dumps({"type": "input.steer", "data": {"text": "mete cuatro unidades", "spoken": True}}))
+            await s.receive(
+                json.dumps({"type": "input.steer", "data": {"text": "mete cuatro unidades", "spoken": True}})
+            )
             assert not s.job.done(), "steering must not cancel active job"
             assert brain._steer_updates == ["mete cuatro unidades"]
             assert s.transcript[-1] == "mete cuatro unidades"
@@ -213,6 +216,7 @@ def test_session_input_steer_updates_active_brain_without_cancelling(monkeypatch
 
 def test_session_input_steer_stop_word_cancels_active_job(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "linux")
+
     async def run():
         s = _session(["open"])
         brain = s.brain(model=FakeProvider(script='done "ok"\n'))
@@ -269,9 +273,7 @@ def test_session_input_text_append_steer_rejects_replay():
         try:
             with pytest.raises(ValueError, match="steer"):
                 await s.receive(
-                    json.dumps(
-                        {"type": "input.text.append", "data": {"text": "x", "steer": True, "replay": True}}
-                    )
+                    json.dumps({"type": "input.text.append", "data": {"text": "x", "steer": True, "replay": True}})
                 )
         finally:
             await s.close()
@@ -308,6 +310,7 @@ def test_macos_prompt_unchanged_with_app_client():
 
 def test_session_wires_open_capability_to_brain(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "linux")
+
     async def run():
         with_open = _session(["open"])
         without_open = _session(["ax.elements"])
@@ -626,7 +629,11 @@ def test_wait_line_aborts_immediately_on_steer_both_paths(after_lines):
 
         task = asyncio.create_task(fire_steer())
         t0 = time.monotonic()
-        res = await brain._wait_line(cmd, frame, SimpleNamespace(action="allow", reason="ok", risk=0.0, backend="local", fast=False, confirmed=False))
+        res = await brain._wait_line(
+            cmd,
+            frame,
+            SimpleNamespace(action="allow", reason="ok", risk=0.0, backend="local", fast=False, confirmed=False),
+        )
         elapsed = time.monotonic() - t0
         await task
         return res, elapsed

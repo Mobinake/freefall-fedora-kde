@@ -43,8 +43,7 @@ GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_DEFAULT_STT_MODEL = "gemini-transcribe-live-1"
 GEMINI_REST_FALLBACK_STT_MODEL = "gemini-transcribe-1"
 GEMINI_STT_PROMPT = (
-    "Transcribe this audio verbatim. Return only the spoken words, "
-    "or an empty string if there is no speech."
+    "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
 )
 
 _BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-+/=]+")
@@ -132,9 +131,7 @@ class KeepAliveHttpPool:
         headers: Mapping[str, str],
         timeout: float,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
-        status, _reason, resp_headers, data = self.request_with_reason(
-            method, url, body, headers, timeout
-        )
+        status, _reason, resp_headers, data = self.request_with_reason(method, url, body, headers, timeout)
         return status, resp_headers, data
 
     def request_with_reason(
@@ -763,9 +760,7 @@ def transcribe_wav_bytes(
     if vendor == "whisper-local":
         base = (environ.get("FREEFALL_WHISPER_LOCAL_BASE_URL") or WHISPER_LOCAL_DEFAULT_BASE).rstrip("/")
         if not is_loopback_url(base):
-            raise SttError(
-                f"whisper-local URL must use literal loopback 127.0.0.1 or ::1, got {base!r}."
-            )
+            raise SttError(f"whisper-local URL must use literal loopback 127.0.0.1 or ::1, got {base!r}.")
         fields = {"model": model or LOCAL_DEFAULT_MODEL, "response_format": "json"}
         if lang:
             fields["language"] = lang

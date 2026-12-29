@@ -742,7 +742,9 @@ class DiscoveryAndLiveMicTests(unittest.TestCase):
                 ["pw-record", "--raw", "--format=s16", "--rate=16000", "--channels=1", "-"],
             )
 
-        with mock.patch("live_voice.shutil.which", side_effect=lambda n: "/usr/bin/arecord" if n == "arecord" else None):
+        with mock.patch(
+            "live_voice.shutil.which", side_effect=lambda n: "/usr/bin/arecord" if n == "arecord" else None
+        ):
             self.assertEqual(
                 live_voice.find_live_capture_cmd(),
                 ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"],
@@ -839,7 +841,9 @@ class DiscoveryAndLiveMicTests(unittest.TestCase):
             speaker.shutdown()
 
     def test_find_player_cmd_prefers_pw_play(self) -> None:
-        with mock.patch("tts_engine.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-play", "aplay") else None):
+        with mock.patch(
+            "tts_engine.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-play", "aplay") else None
+        ):
             self.assertEqual(
                 live_voice.find_player_cmd(22050),
                 ["pw-play", "--raw", "--format=s16", "--rate=22050", "--channels=1", "-"],
@@ -957,12 +961,7 @@ class ConfigStoreTtsAndGeometryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.toml"
             cfg_path.write_text(
-                "# user comment\n"
-                'provider = "openrouter:old"\n'
-                'custom_flag = "keep-me"\n'
-                "\n"
-                "[extra]\n"
-                "answer = 42\n",
+                '# user comment\nprovider = "openrouter:old"\ncustom_flag = "keep-me"\n\n[extra]\nanswer = 42\n',
                 encoding="utf-8",
             )
             config_store.write_config(
@@ -1316,7 +1315,10 @@ class TenVadAndPipeWireAecTests(unittest.TestCase):
 
     def test_detect_aec_source_and_capture_cmd_targeting(self) -> None:
         with (
-            mock.patch("live_voice.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pactl", "pw-record") else None),
+            mock.patch(
+                "live_voice.shutil.which",
+                side_effect=lambda n: f"/usr/bin/{n}" if n in ("pactl", "pw-record") else None,
+            ),
             mock.patch(
                 "live_voice.subprocess.run",
                 return_value=mock.MagicMock(returncode=0, stdout="42\tfreefall_aec_source\tPipeWire\n"),
@@ -1339,16 +1341,24 @@ class TenVadAndPipeWireAecTests(unittest.TestCase):
             )
 
         with (
-            mock.patch("live_voice.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-cli", "pw-record") else None),
+            mock.patch(
+                "live_voice.shutil.which",
+                side_effect=lambda n: f"/usr/bin/{n}" if n in ("pw-cli", "pw-record") else None,
+            ),
             mock.patch(
                 "live_voice.subprocess.run",
-                return_value=mock.MagicMock(returncode=0, stdout='id 55, type PipeWire:Interface:Node\n\tnode.name = "freefall_aec_source"\n'),
+                return_value=mock.MagicMock(
+                    returncode=0, stdout='id 55, type PipeWire:Interface:Node\n\tnode.name = "freefall_aec_source"\n'
+                ),
             ),
         ):
             self.assertTrue(live_voice.detect_aec_source())
 
         with (
-            mock.patch("live_voice.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("pactl", "pw-record") else None),
+            mock.patch(
+                "live_voice.shutil.which",
+                side_effect=lambda n: f"/usr/bin/{n}" if n in ("pactl", "pw-record") else None,
+            ),
             mock.patch("live_voice.subprocess.run", side_effect=OSError("no pulse")),
         ):
             self.assertFalse(live_voice.detect_aec_source())
@@ -1405,7 +1415,9 @@ class LiveMultimodalBridgeGuiTests(unittest.TestCase):
     def test_find_voice_out_cmd_prefers_pw_play_24k_and_player_writes_and_interrupts(self) -> None:
         import voice_controller
 
-        with mock.patch("voice_controller.shutil.which", side_effect=lambda n: "/usr/bin/pw-play" if n == "pw-play" else None):
+        with mock.patch(
+            "voice_controller.shutil.which", side_effect=lambda n: "/usr/bin/pw-play" if n == "pw-play" else None
+        ):
             self.assertEqual(
                 voice_controller.find_voice_out_cmd(24000),
                 ["pw-play", "--raw", "--format=s16", "--rate=24000", "--channels=1", "-"],
@@ -1442,7 +1454,9 @@ class LiveMultimodalBridgeGuiTests(unittest.TestCase):
             return _FakeProc()
 
         player = voice_controller.LiveVoiceOutPlayer(popen_fn=_fake_popen)
-        with mock.patch("voice_controller.shutil.which", side_effect=lambda n: "/usr/bin/pw-play" if n == "pw-play" else None):
+        with mock.patch(
+            "voice_controller.shutil.which", side_effect=lambda n: "/usr/bin/pw-play" if n == "pw-play" else None
+        ):
             player.play(b"\x10\x20\x30\x40", sample_rate=24000)
             deadline = __import__("time").monotonic() + 1.0
             while bytes(written) != b"\x10\x20\x30\x40" and __import__("time").monotonic() < deadline:
@@ -1520,7 +1534,9 @@ class LiveMultimodalBridgeGuiTests(unittest.TestCase):
             self.assertEqual(played_voice, [(b"\x01\x02\x03\x04", 24000)])
 
             # live.transcript & live.state update UI cleanly
-            win._dispatch_event({"event": "live.state", "on": True, "provider": "gemini-live:gemini-live-1", "audio_rate": 24000})
+            win._dispatch_event(
+                {"event": "live.state", "on": True, "provider": "gemini-live:gemini-live-1", "audio_rate": 24000}
+            )
             win._dispatch_event({"event": "live.transcript", "role": "agent", "text": "Done!", "final": True})
             self.assertEqual(win._live_last_transcript, "Freefall: Done!")
 

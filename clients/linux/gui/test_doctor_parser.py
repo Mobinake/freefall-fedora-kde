@@ -82,7 +82,10 @@ class DoctorParserTests(unittest.TestCase):
         self.assertEqual(by_label["Voice (speech-to-text)"].status, "ok")
         self.assertEqual(by_label["Displays"].status, "info")
         self.assertNotIn("capture", [item.label for item in report.items])
-        self.assertNotIn("to https://openrouter.ai/api/v1", [item.detail for item in report.items if item.label != "Voice (speech-to-text)"])
+        self.assertNotIn(
+            "to https://openrouter.ai/api/v1",
+            [item.detail for item in report.items if item.label != "Voice (speech-to-text)"],
+        )
 
         # Banner and informational lines.
         self.assertEqual(report.items[0].status, "info")

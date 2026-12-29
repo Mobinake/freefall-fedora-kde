@@ -222,11 +222,7 @@ class FreefallWindow(QWidget):
         super().__init__()
         self._warmup_tts = bool(warmup_tts)
         self.setWindowTitle("Freefall")
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         self._log = _GuiSessionLog()
@@ -338,9 +334,10 @@ class FreefallWindow(QWidget):
         self._live_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
         self._live_shortcut.activated.connect(self.toggle_live_mode)
 
-        hotkey_trigger = str(
-            self._cfg.get("global_hotkey", config_store.DEFAULT_GLOBAL_HOTKEY)
-        ).strip() or config_store.DEFAULT_GLOBAL_HOTKEY
+        hotkey_trigger = (
+            str(self._cfg.get("global_hotkey", config_store.DEFAULT_GLOBAL_HOTKEY)).strip()
+            or config_store.DEFAULT_GLOBAL_HOTKEY
+        )
         self._global_hotkey = global_hotkey.GlobalHotkeyManager(
             trigger=hotkey_trigger,
             on_log=lambda msg: self._log.write("hotkey", msg),
@@ -407,24 +404,16 @@ class FreefallWindow(QWidget):
         return str(self._cfg.get("stt_language", config_store.DEFAULT_STT_LANGUAGE)).strip()
 
     def _active_voice_engine(self) -> str:
-        return config_store.normalize_voice_engine(
-            self._cfg.get("voice_engine", config_store.DEFAULT_VOICE_ENGINE)
-        )
+        return config_store.normalize_voice_engine(self._cfg.get("voice_engine", config_store.DEFAULT_VOICE_ENGINE))
 
     def _active_live_provider(self) -> str:
-        return config_store.normalize_live_provider(
-            self._cfg.get("live_provider", config_store.DEFAULT_LIVE_PROVIDER)
-        )
+        return config_store.normalize_live_provider(self._cfg.get("live_provider", config_store.DEFAULT_LIVE_PROVIDER))
 
     def _active_vad_backend(self) -> str:
-        return config_store.normalize_vad_backend(
-            self._cfg.get("vad_backend", config_store.DEFAULT_VAD_BACKEND)
-        )
+        return config_store.normalize_vad_backend(self._cfg.get("vad_backend", config_store.DEFAULT_VAD_BACKEND))
 
     def _active_mouse_speed(self) -> str:
-        return config_store.normalize_mouse_speed(
-            self._cfg.get("mouse_speed", config_store.DEFAULT_MOUSE_SPEED)
-        )
+        return config_store.normalize_mouse_speed(self._cfg.get("mouse_speed", config_store.DEFAULT_MOUSE_SPEED))
 
     def _active_wayland_physical_takeover(self) -> bool:
         return config_store.normalize_wayland_physical_takeover(
@@ -529,9 +518,7 @@ class FreefallWindow(QWidget):
         self.pii_pill_badge.setPixmap(icons.ui_pixmap("shield", icons.LANDED, 13))
         self.pii_pill_badge.setToolTip("PII Shield ON — local screenshot redaction active")
         self.pii_pill_badge.setStyleSheet(
-            "background-color: rgba(56, 201, 139, 36);"
-            "border: 1px solid rgba(56, 201, 139, 130);"
-            "border-radius: 10px;"
+            "background-color: rgba(56, 201, 139, 36);border: 1px solid rgba(56, 201, 139, 130);border-radius: 10px;"
         )
         self.pii_pill_badge.setVisible(False)
         pill_row.addWidget(self.pii_pill_badge)
@@ -624,9 +611,7 @@ class FreefallWindow(QWidget):
         sc_row.setSpacing(6)
         self.subchip_dot = QLabel()
         self.subchip_dot.setFixedSize(8, 8)
-        self.subchip_dot.setStyleSheet(
-            f"background-color: {icons.SKYDIVE_BLUE_HI}; border-radius: 4px;"
-        )
+        self.subchip_dot.setStyleSheet(f"background-color: {icons.SKYDIVE_BLUE_HI}; border-radius: 4px;")
         self.subchip_label = QLabel("Listening")
         self.subchip_label.setTextFormat(Qt.TextFormat.PlainText)
         self.subchip_label.setStyleSheet("font-size: 11px; font-weight: 500; color: #D8DEE9;")
@@ -693,9 +678,7 @@ class FreefallWindow(QWidget):
         consent_allow.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         consent_allow.setAutoDefault(False)
         consent_allow.setDefault(False)
-        consent_allow.setStyleSheet(
-            self._pill_btn_style(filled=True, bg=icons.SKYDIVE_BLUE_DEEP, text_color="#FFFFFF")
-        )
+        consent_allow.setStyleSheet(self._pill_btn_style(filled=True, bg=icons.SKYDIVE_BLUE_DEEP, text_color="#FFFFFF"))
         consent_allow.clicked.connect(lambda: self._reply_consent(True))
         cb_btns.addWidget(consent_cancel)
         cb_btns.addWidget(consent_allow)
@@ -936,7 +919,7 @@ class FreefallWindow(QWidget):
         )
         lb.addWidget(self.live_level_bar)
 
-        self.live_transcript_label = QLabel("Speak naturally — say \"stop\" or \"para\" anytime to cancel.")
+        self.live_transcript_label = QLabel('Speak naturally — say "stop" or "para" anytime to cancel.')
         self.live_transcript_label.setTextFormat(Qt.TextFormat.PlainText)
         self.live_transcript_label.setWordWrap(True)
         self.live_transcript_label.setStyleSheet("font-size: 11px; color: #D2D6E0;")
@@ -1435,7 +1418,7 @@ class FreefallWindow(QWidget):
                 "<br>"
                 "<b>Quick Guide</b><br>"
                 "• <b>Live Hands-Free</b>: click the live icon (<b>Ctrl+Shift+L</b>) to talk "
-                "continuously; say <b>\"stop\"</b> or <b>\"para\"</b> to cancel.<br>"
+                'continuously; say <b>"stop"</b> or <b>"para"</b> to cancel.<br>'
                 "• <b>Push-to-Talk</b>: click the mic icon (<b>Ctrl+Space</b> / <b>F8</b>).<br>"
                 "• <b>Emergency Stop</b>: press <b>Meta+Esc</b> anytime.<br>"
                 "• <b>Modes</b>: <b>Drive</b> (control), <b>Dry-run</b> (plan only), "
@@ -1486,7 +1469,10 @@ class FreefallWindow(QWidget):
         return config_store.normalize_pii_redaction(self._cfg.get("pii_redaction"))
 
     def _active_pii_model(self) -> str:
-        return str(self._cfg.get("pii_redaction_model", config_store.DEFAULT_PII_MODEL)).strip() or config_store.DEFAULT_PII_MODEL
+        return (
+            str(self._cfg.get("pii_redaction_model", config_store.DEFAULT_PII_MODEL)).strip()
+            or config_store.DEFAULT_PII_MODEL
+        )
 
     def _active_pii_threshold(self) -> float:
         return config_store.clamp_pii_threshold(self._cfg.get("pii_redaction_threshold"))
@@ -1522,9 +1508,7 @@ class FreefallWindow(QWidget):
         lang = self._active_stt_language() or "auto"
         model_short = config_store.short_model_name(provider)
         chip_avail = max(110, self._popover_width - 215)
-        chip_text = self.model_chip.fontMetrics().elidedText(
-            model_short, Qt.TextElideMode.ElideRight, chip_avail
-        )
+        chip_text = self.model_chip.fontMetrics().elidedText(model_short, Qt.TextElideMode.ElideRight, chip_avail)
         self.model_chip.setText(chip_text)
         tts_spec = str(self._cfg.get("tts", config_store.DEFAULT_TTS)).strip() or "off"
         tts_state = "on" if self._tts_enabled else "off"
@@ -1537,9 +1521,7 @@ class FreefallWindow(QWidget):
         full_subtitle = self._detail.strip() if self._detail.strip() else model_short
         sub_avail = 200 if self._expanded else 135
         self.subtitle_label.setText(
-            self.subtitle_label.fontMetrics().elidedText(
-                full_subtitle, Qt.TextElideMode.ElideRight, sub_avail
-            )
+            self.subtitle_label.fontMetrics().elidedText(full_subtitle, Qt.TextElideMode.ElideRight, sub_avail)
         )
         self.subtitle_label.setToolTip(full_subtitle)
         self.drop_badge.set_state(self._state, private=private)
@@ -1609,9 +1591,7 @@ class FreefallWindow(QWidget):
     def _sync_popover_spacer(self) -> None:
         if not hasattr(self, "_popover_flex_spacer"):
             return
-        self._popover_flex_spacer.setVisible(
-            self._popover_height > 0 and self.timeline_scroll.isHidden()
-        )
+        self._popover_flex_spacer.setVisible(self._popover_height > 0 and self.timeline_scroll.isHidden())
 
     def _apply_window_dimensions(self) -> None:
         avail_w, avail_h = self._available_screen_size()
@@ -1733,9 +1713,7 @@ class FreefallWindow(QWidget):
             return
         # why: check isHidden() instead of isVisible() because child.isVisible() is False while parent is hidden.
         any_visible = (
-            not self.consent_banner.isHidden()
-            or not self.confirm_banner.isHidden()
-            or not self.answer_card.isHidden()
+            not self.consent_banner.isHidden() or not self.confirm_banner.isHidden() or not self.answer_card.isHidden()
         )
         self.floating_cards.setVisible(any_visible)
 
@@ -1751,7 +1729,15 @@ class FreefallWindow(QWidget):
         if not hasattr(self, "pill_input"):
             return
         phase = self._live_phase if live_visible else "idle"
-        show_orb = live_visible and phase in ("starting", "listening", "hearing", "transcribing", "acting", "speaking", "muted")
+        show_orb = live_visible and phase in (
+            "starting",
+            "listening",
+            "hearing",
+            "transcribing",
+            "acting",
+            "speaking",
+            "muted",
+        )
         self.drop_badge.setVisible(not show_orb)
         self.skydive_orb.setVisible(show_orb)
         if show_orb:
@@ -1819,7 +1805,9 @@ class FreefallWindow(QWidget):
             secs = self._live_idle_remaining_seconds()
             if secs is not None:
                 text = f"{text} · {secs}s"
-        dot_color = icons.HOLD if (self._live_phase == "muted" or self._slow_connection_active) else icons.SKYDIVE_BLUE_HI
+        dot_color = (
+            icons.HOLD if (self._live_phase == "muted" or self._slow_connection_active) else icons.SKYDIVE_BLUE_HI
+        )
         self.subchip_dot.setStyleSheet(f"background-color: {dot_color}; border-radius: 4px;")
         self.subchip_label.setText(text)
         self.slow_conn_badge.setVisible(self._slow_connection_active)
@@ -2347,11 +2335,7 @@ class FreefallWindow(QWidget):
 
     @staticmethod
     def _escape_html(text: str) -> str:
-        return (
-            text.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-        )
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     # ---- Structured Doctor Renderer ----
     def _dismiss_doctor(self, *, refit: bool = True) -> None:
@@ -2437,17 +2421,14 @@ class FreefallWindow(QWidget):
             title = _DOCTOR_SECTION_DISPLAY.get(section, section).upper()
             hdr = QLabel(title)
             hdr.setStyleSheet(
-                "font-size: 9.8px; font-weight: 700; color: #7F889E; "
-                "letter-spacing: 0.7px; padding: 6px 4px 1px 4px;"
+                "font-size: 9.8px; font-weight: 700; color: #7F889E; letter-spacing: 0.7px; padding: 6px 4px 1px 4px;"
             )
             insert_pos = max(0, self.timeline_layout.count() - 1)
             self.timeline_layout.insertWidget(insert_pos, hdr)
             self._timeline_rows.append(hdr)
 
             for item in rows:
-                icon_name, color, text_color = status_map.get(
-                    item.status, ("dot", icons.SKY, "#B4BAC8")
-                )
+                icon_name, color, text_color = status_map.get(item.status, ("dot", icons.SKY, "#B4BAC8"))
                 self._append_timeline(
                     icon_name,
                     color,
@@ -2606,12 +2587,7 @@ class FreefallWindow(QWidget):
                 self.lower()
 
             def _send_deferred() -> None:
-                if (
-                    not self._running
-                    or self._stop_requested
-                    or proc is None
-                    or proc is not self._process
-                ):
+                if not self._running or self._stop_requested or proc is None or proc is not self._process:
                     return
                 self._write_stdin_json(payload)
 

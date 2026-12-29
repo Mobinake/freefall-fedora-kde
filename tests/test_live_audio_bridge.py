@@ -84,7 +84,9 @@ def test_config_store_voice_engine_and_live_provider_bridge(tmp_path: Path) -> N
 def test_session_live_audio_in_voice_out_and_fullscreen_active_window_table(monkeypatch) -> None:
     async def _run() -> None:
         ws = _RecordingWS()
-        cfg = Config(provider="fake:demo", decider="local", grounder="", live_provider="fake:fixture", live_silence_ms=100)
+        cfg = Config(
+            provider="fake:demo", decider="local", grounder="", live_provider="fake:fixture", live_silence_ms=100
+        )
         session = Session(cfg, ws=ws)
         session.owner = True
         await session.create(

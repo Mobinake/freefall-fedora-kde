@@ -316,10 +316,7 @@ def _detect_evdev_takeover_linux() -> tuple[str, str]:
     """Check if physical /dev/input/event* nodes are readable for opt-in Wayland takeover."""
     dev_input = Path("/dev/input")
     try:
-        nodes = sorted(
-            p for p in dev_input.iterdir()
-            if p.name.startswith("event") and p.name[5:].isdigit()
-        )
+        nodes = sorted(p for p in dev_input.iterdir() if p.name.startswith("event") and p.name[5:].isdigit())
     except OSError:
         nodes = []
     if not nodes:

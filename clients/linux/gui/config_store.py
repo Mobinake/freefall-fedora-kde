@@ -585,9 +585,7 @@ def write_config(
         updates["pii_redaction_padding"] = str(clamp_pii_padding(pii_redaction_padding))
     existing = _read_regular_text(target, MAX_CONFIG_BYTES)
     if existing is None:
-        lines = [
-            f"{key} = {value}" for key, value in updates.items()
-        ]
+        lines = [f"{key} = {value}" for key, value in updates.items()]
         _atomic_write(target, "\n".join(lines) + "\n", 0o600)
         return target
 
@@ -685,7 +683,7 @@ def read_secrets(path: Path | None = None) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
-            line = line[len("export "):].strip()
+            line = line[len("export ") :].strip()
         key, sep, value = line.partition("=")
         if not sep:
             continue

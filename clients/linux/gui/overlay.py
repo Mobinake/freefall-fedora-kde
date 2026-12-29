@@ -576,7 +576,9 @@ def render_overlay(
         fill = QColor(color)
         fill.setAlpha(int(38 * alpha_scale))
 
-        def map_rect(rx: float, ry: float, rw: float, rh: float, _it: DrawItem = item) -> tuple[float, float, float, float]:
+        def map_rect(
+            rx: float, ry: float, rw: float, rh: float, _it: DrawItem = item
+        ) -> tuple[float, float, float, float]:
             return logical_from_frame(
                 rx,
                 ry,

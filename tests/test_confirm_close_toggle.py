@@ -337,7 +337,10 @@ def test_cli_new_gate_passes_confirm_close(monkeypatch, tmp_path):
             under_lock()
         return types.SimpleNamespace(status="done", turns=1, commands=0, summary="ok", error=None, timings=[])
 
-    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda *a: types.SimpleNamespace(display_id=1, width_pt=100, height_pt=100, scale=1.0))
+    monkeypatch.setattr(
+        "freefall.capture.displays.pick_display",
+        lambda *a: types.SimpleNamespace(display_id=1, width_pt=100, height_pt=100, scale=1.0),
+    )
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *a: types.SimpleNamespace(name="fake"))
     monkeypatch.setattr("freefall.capture.capturer.Capturer", FakeCapturer)
     monkeypatch.setattr("freefall.providers.get_provider", lambda *a: types.SimpleNamespace(name="fake:demo"))
@@ -368,4 +371,3 @@ def test_cli_new_gate_passes_confirm_close(monkeypatch, tmp_path):
     assert rc == 0
     assert captured["confirmations"] is False
     assert captured["confirm_close"] is False
-
