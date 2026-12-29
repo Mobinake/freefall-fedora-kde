@@ -36,7 +36,9 @@ written inside it never run.
 
 from __future__ import annotations
 
+import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Union
 
@@ -46,6 +48,11 @@ from .draw import GRID, Command, Rejected, _unquote, grid_len_to_px, grid_to_px,
 from .open_links import link_error
 from .typed_text import remember as remember_typed
 
+# Native OS primitive verbs (media.*, window.*, clipboard.*).
+MEDIA_VERBS = frozenset({"media.play", "media.pause", "media.next", "media.previous", "media.seek"})
+WINDOW_VERBS = frozenset({"window.list", "window.focus"})
+CLIPBOARD_VERBS = frozenset({"clipboard.read", "clipboard.write"})
+OS_VERBS = MEDIA_VERBS | WINDOW_VERBS | CLIPBOARD_VERBS
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
 INK_VERBS = draw.DRAW_VERBS
 VERBS = {
@@ -69,7 +76,7 @@ VERBS = {
     "open",
     "ink",
     "copy",
-} | INK_VERBS
+} | INK_VERBS | OS_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
     "double_click": "double",
@@ -426,6 +433,9 @@ def parse_line(
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
+    m_os = re.match(r"((?:media|window|clipboard)\.[A-Za-z_.]+)(?:\s+|(?=[,:])|$)(.*)$", s, re.I)
+    if m_os and m_os.group(1).lower() in OS_VERBS:
+        return _parse_os_line(m_os.group(1).lower(), m_os.group(2).strip(), s, index)
     m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
     if not m:
         return None
@@ -632,11 +642,156 @@ PIXELS, NORM1000 = "pixels", "norm1000"
 COORDINATE_SPACES = (PIXELS, NORM1000)
 
 
+def _has_control(text: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def _split_os_tokens(rest: str) -> list[str] | None:
+    """Split OS primitive args on whitespace/commas while keeping quoted strings intact."""
+    out: list[str] = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        while i < n and (rest[i].isspace() or rest[i] == ","):
+            i += 1
+        if i >= n:
+            break
+        start = i
+        ch = rest[i]
+        if ch in "\"'":
+            i += 1
+            closed = False
+            while i < n:
+                if rest[i] == ch:
+                    i += 1
+                    closed = True
+                    break
+                if rest[i] == "\\":
+                    if i + 1 >= n:
+                        return None
+                    i += 2
+                else:
+                    i += 1
+            if not closed:
+                return None
+        else:
+            while i < n and not (rest[i].isspace() or rest[i] in ",\"'"):
+                i += 1
+        out.append(rest[start:i])
+    return out
+
+
+def _validate_short_os_arg(value: str, label: str) -> str | None:
+    if not value.strip() or len(value) > MAX_OPEN_CHARS or _has_control(value):
+        return f"{label} needs a non-empty name"
+    return None
+
+
+def _format_seek_seconds(seconds: float) -> str:
+    return str(int(seconds)) if float(seconds).is_integer() else str(seconds)
+
+
+def _parse_os_line(verb: str, rest: str, raw: str, index: int) -> Parsed:
+    """Parse one native OS primitive command (`media.*`, `window.*`, `clipboard.*`)."""
+
+    def bad(reason: str) -> Rejected:
+        return Rejected(raw=raw, reason=reason, index=index)
+
+    quoted = rest[1:] if rest.startswith(":") else rest
+    if verb in {"media.play", "media.pause", "media.next", "media.previous"}:
+        player: str | None = None
+        if rest:
+            parts = _split_os_tokens(rest)
+            if parts is None:
+                return bad("unterminated string")
+            if len(parts) != 1:
+                return bad(f"{verb} accepts at most one player name")
+            if _unterminated_quote(parts[0]):
+                return bad("unterminated string")
+            player = _unquote(parts[0])
+            if err := _validate_short_os_arg(player, verb):
+                return bad(err)
+        args: dict[str, Any] = {"player": player} if player is not None else {}
+        line = f"{verb} {quote(player)}" if player is not None else verb
+        return Command(verb, args, line, index, source=raw if raw != line else None)
+
+    if verb == "media.seek":
+        parts = _split_os_tokens(rest)
+        if parts is None:
+            return bad("unterminated string")
+        if not parts or len(parts) > 2:
+            return bad('media.seek needs <seconds> ["player"]')
+        try:
+            seconds = float(parts[0])
+        except ValueError:
+            return bad("media.seek needs finite seconds")
+        if not math.isfinite(seconds):
+            return bad("media.seek needs finite seconds")
+        player = None
+        if len(parts) == 2:
+            if _unterminated_quote(parts[1]):
+                return bad("unterminated string")
+            player = _unquote(parts[1])
+            if err := _validate_short_os_arg(player, "media.seek player"):
+                return bad(err)
+        args = {"seconds": seconds}
+        if player is not None:
+            args["player"] = player
+        line = f"media.seek {_format_seek_seconds(seconds)}" + (f" {quote(player)}" if player is not None else "")
+        return Command(verb, args, line, index, source=raw if raw != line else None)
+
+    if verb == "window.list":
+        if rest:
+            return bad("window.list takes no arguments")
+        return Command(verb, {}, "window.list", index, source=raw if raw != "window.list" else None)
+
+    if verb == "window.focus":
+        if _unterminated_quote(quoted):
+            return bad("unterminated string")
+        query = _unquote(quoted)
+        if err := _validate_short_os_arg(query, "window.focus"):
+            return bad(err)
+        line = f"window.focus {quote(query)}"
+        return Command(verb, {"query": query}, line, index, source=raw if raw != line else None)
+
+    if verb == "clipboard.read":
+        if rest:
+            return bad("clipboard.read takes no arguments")
+        return Command(verb, {}, "clipboard.read", index, source=raw if raw != "clipboard.read" else None)
+
+    if verb == "clipboard.write":
+        if _unterminated_quote(quoted):
+            return bad("unterminated string")
+        text = _unquote(quoted)
+        if not text:
+            return bad("clipboard.write needs text")
+        if len(text) > MAX_TYPE_CHARS:
+            return bad(f"clipboard.write text longer than {MAX_TYPE_CHARS} chars")
+        remember_typed(text)  # why: keep clipboard write payloads redacted in logs and visual ring metadata.
+        line = f"clipboard.write {quote(text)}"
+        return Command(verb, {"text": text}, line, index, source=raw if raw != line else None)
+
+    return bad(f"unknown verb {verb}")
+
+
 def format_command(cmd: Command) -> str:
     """Canonical line for a pointer command (used after a coordinate change)."""
     if cmd.verb in draw.ALL_DRAW_VERBS:
         return draw.format_line(cmd)
     a = cmd.args
+    if cmd.verb in {"media.play", "media.pause", "media.next", "media.previous"}:
+        return f"{cmd.verb} {quote(a['player'])}" if a.get("player") is not None else cmd.verb
+    if cmd.verb == "media.seek":
+        tail = f" {quote(a['player'])}" if a.get("player") is not None else ""
+        return f"media.seek {_format_seek_seconds(a['seconds'])}{tail}"
+    if cmd.verb == "window.list":
+        return "window.list"
+    if cmd.verb == "window.focus":
+        return f"window.focus {quote(a['query'])}"
+    if cmd.verb == "clipboard.read":
+        return "clipboard.read"
+    if cmd.verb == "clipboard.write":
+        return f"clipboard.write {quote(a['text'])}"
     if cmd.verb in {"move", "double"}:
         return f"{cmd.verb} {a['x']} {a['y']}"
     if cmd.verb == "click":
