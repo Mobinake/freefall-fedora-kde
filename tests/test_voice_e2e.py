@@ -157,7 +157,7 @@ class Client:
                 "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True, error="") for c in cmds]
             )
         except ConnectionClosed:
-            pass
+            pass  # why: the test server closed the socket early — the last result has nowhere to go
 
     async def speak(self, name):
         from freefall.server.session import HEADER

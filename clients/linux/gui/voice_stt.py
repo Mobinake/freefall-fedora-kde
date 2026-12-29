@@ -106,7 +106,7 @@ class KeepAliveHttpPool:
                     try:
                         conn.sock.settimeout(timeout)
                     except OSError:
-                        pass
+                        pass  # why: the socket may already be closed — the connection timeout still applies
                 return conn
         if scheme == "https":
             return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
@@ -121,7 +121,7 @@ class KeepAliveHttpPool:
         try:
             conn.close()
         except OSError:
-            pass
+            pass  # why: the connection is discarded — a failed close changes nothing
 
     def request(
         self,
@@ -171,20 +171,20 @@ class KeepAliveHttpPool:
                     try:
                         conn.close()
                     except OSError:
-                        pass
+                        pass  # why: the response is already read — a failed close does not change the result
                 return resp.status, (resp.reason or ""), resp.headers, data
             except _STALE_SOCKET_ERRORS:
                 try:
                     conn.close()
                 except OSError:
-                    pass
+                    pass  # why: the socket is stale — the connection is discarded before the retry
                 if attempt == 1:
                     raise
             except Exception:
                 try:
                     conn.close()
                 except OSError:
-                    pass
+                    pass  # why: the request failed — the connection is discarded before re-raising
                 raise
         raise SttError("Unreachable keep-alive pool state.")
 
@@ -197,7 +197,7 @@ class KeepAliveHttpPool:
                 try:
                     conn.close()
                 except OSError:
-                    pass
+                    pass  # why: the pool is closing — remaining connections still get closed
 
 
 _HTTP_POOL = KeepAliveHttpPool()
@@ -339,7 +339,7 @@ class VoiceRecorder:
                     proc.kill()
                     proc.wait(timeout=0.5)
             except OSError:
-                pass
+                pass  # why: the recorder process is already gone — its output path is returned
         return wav_path
 
     def cancel(self) -> None:
@@ -354,7 +354,7 @@ class VoiceRecorder:
         try:
             target.unlink(missing_ok=True)
         except OSError:
-            pass
+            pass  # why: the wav file may already be removed — unlink is idempotent
         if target == self._path:
             self._path = None
 
@@ -627,12 +627,12 @@ def _open_json(
             raw_err = exc.read(65536)
             body = raw_err.decode("utf-8", errors="replace").strip()
         except Exception:
-            pass
+            pass  # why: the body is only diagnostics — the HTTP error is reported regardless
         finally:
             try:
                 exc.close()
             except Exception:
-                pass
+                pass  # why: the response is already consumed — a failed close must not hide the STT error
         redacted_body = redact_secret(body or str(exc.reason), secrets)
         detail = redacted_body
         if body:
@@ -645,7 +645,7 @@ def _open_json(
                     elif err_json.get("message"):
                         detail = str(err_json["message"]).strip()
             except json.JSONDecodeError:
-                pass
+                pass  # why: the error body is not JSON — it falls back to the raw text
         detail = redact_secret(detail, secrets)[:300]
         raise SttError(f"Transcription failed (HTTP {exc.code}): {detail}") from None
     except urllib.error.URLError as exc:

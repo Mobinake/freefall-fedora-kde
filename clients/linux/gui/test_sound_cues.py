@@ -6,9 +6,8 @@ import array
 import io
 import sys
 import threading
-import unittest
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, main, mock
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
@@ -25,7 +24,7 @@ def _decode_s16le(pcm: bytes) -> array.array:
     return samples
 
 
-class SoundCueSynthesisTests(unittest.TestCase):
+class SoundCueSynthesisTests(TestCase):
     def test_cached_cues_are_valid_soft_s16le_with_clean_edges(self) -> None:
         expected = ("listen_start", "listen_stop", "confirm")
         for name in expected:
@@ -49,7 +48,7 @@ class SoundCueSynthesisTests(unittest.TestCase):
         self.assertIsNone(sound_cues.get_cue_pcm("unknown_cue"))
 
 
-class SoundCuePlayerTests(unittest.TestCase):
+class SoundCuePlayerTests(TestCase):
     def test_disabled_and_unknown_cue_return_false_without_spawning(self) -> None:
         calls: list[bool] = []
         player = sound_cues.SoundCuePlayer(enabled=False, player_cmd=["pw-play", "--raw", "-"])
@@ -193,4 +192,4 @@ class SoundCuePlayerTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()

@@ -72,7 +72,7 @@ def trusted(owner: str, aces: list[Ace] | None, user: str, folder: bool = False)
 
 def _api():
     import ctypes
-    from ctypes import wintypes
+    import ctypes.wintypes as wintypes
 
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)

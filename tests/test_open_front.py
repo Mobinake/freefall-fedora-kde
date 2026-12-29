@@ -151,9 +151,7 @@ def test_a_task_with_other_actions_never_activates(monkeypatch):
         await ack(ws, c, observed=dict(via="pid-events"))
         return not c["line"].startswith("done")
 
-    (w, end, s), _ = run_open_only(
-        monkeypatch, [['open "Notes"'], ["click 40 40"], ['done "clicked in Notes"']], answer
-    )
+    run_open_only(monkeypatch, [['open "Notes"'], ["click 40 40"], ['done "clicked in Notes"']], answer)
     assert not any(c.get("activate") for c in sent)
     assert [c["line"] for c in sent if c["line"].startswith("open")] == ['open "Notes"']
 

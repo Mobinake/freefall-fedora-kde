@@ -122,7 +122,8 @@ class Decider(Protocol):
         text: str = "",
         images: Sequence[Frame] = (),
         state: dict | None = None,
-    ) -> list[Answer]: ...
+    ) -> list[Answer]:
+        pass
 
 
 # The five standard questions. Builders keep wording in one place

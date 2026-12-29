@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -110,7 +111,7 @@ def clamp_tts_rate(value: Any) -> float:
         parsed = float(value)
     except (TypeError, ValueError):
         return DEFAULT_TTS_RATE
-    if parsed != parsed:  # NaN check
+    if math.isnan(parsed):
         return DEFAULT_TTS_RATE
     return round(max(TTS_RATE_MIN, min(TTS_RATE_MAX, parsed)), 2)
 
@@ -240,14 +241,14 @@ def _terminate_process(proc: subprocess.Popen[bytes] | None, timeout: float = 1.
                 proc.kill()
                 proc.wait(timeout=0.5)
             except OSError:
-                pass
+                pass  # why: the process is already gone or was killed — the timeout path ends with a kill
         except OSError:
-            pass
+            pass  # why: the process already exited — terminating a captured process is best effort
     else:
         try:
             proc.wait(timeout=0.1)
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            pass  # why: the process did not exit within the grace period — the caller only waits a short time
 
 
 def _read_exact(stream: Any, count: int) -> bytes:
@@ -350,18 +351,18 @@ class _WarmPiperWorker:
                 proc.stdin.write(b'{"op":"quit"}\n')
                 proc.stdin.flush()
             except OSError:
-                pass
+                pass  # why: the worker may have exited before reading the quit line — it is terminated below
             finally:
                 try:
                     proc.stdin.close()
                 except OSError:
-                    pass
+                    pass  # why: the worker may have closed its end of the pipe first — the pipe is discarded next
         _terminate_process(proc, timeout=0.6)
         if proc.stdout is not None:
             try:
                 proc.stdout.close()
             except OSError:
-                pass
+                pass  # why: the worker may have closed its stdout first — the pipe is discarded next
 
     def ensure_started(self) -> bool:
         with self._lock:
@@ -724,7 +725,7 @@ class TtsSpeaker:
                     try:
                         on_start()
                     except Exception:
-                        pass
+                        pass  # why: the start callback failed — it must not abort the speech
 
         try:
             if self._is_stale(gen):
@@ -736,7 +737,7 @@ class TtsSpeaker:
             elif vendor in ("openai", "openai-compatible"):
                 self._speak_cloud_pcm(gen, text, vendor, model, rate, mark_started)
         except OSError:
-            pass
+            pass  # why: speaking failed — the cleanup below still terminates the processes
         finally:
             with self._lock:
                 player_proc = self._player_proc
@@ -750,7 +751,7 @@ class TtsSpeaker:
                 try:
                     on_done()
                 except Exception:
-                    pass
+                    pass  # why: the done callback failed — the cleanup must still finish
 
     def _speak_piper(
         self,
@@ -799,7 +800,7 @@ class TtsSpeaker:
                     try:
                         player_proc.stdin.close()
                     except OSError:
-                        pass
+                        pass  # why: the player may have exited after its input was closed
                 player_proc.wait()
                 return
             if self._is_stale(gen):
@@ -865,7 +866,7 @@ class TtsSpeaker:
                 piper_proc.stdin.write(text.encode("utf-8"))
                 piper_proc.stdin.close()
             except OSError:
-                pass
+                pass  # why: the worker exited before taking the text — the wait below collects it
         piper_proc.wait()
         player_proc.wait()
 
@@ -980,7 +981,7 @@ class TtsSpeaker:
                 try:
                     resp.read(4096)
                 except Exception:
-                    pass
+                    pass  # why: the error response body is not needed — the connection is discarded
                 return
             while not self._is_stale(gen):
                 chunk = resp.read(4096)
@@ -1001,7 +1002,7 @@ class TtsSpeaker:
                     try:
                         player_proc.stdin.close()
                     except OSError:
-                        pass
+                        pass  # why: the player may have exited after its input was closed
                 player_proc.wait()
         except (OSError, http.client.HTTPException):
             return
@@ -1010,4 +1011,4 @@ class TtsSpeaker:
                 try:
                     conn.close()
                 except OSError:
-                    pass
+                    pass  # why: the response already finished — closing the connection is best effort
