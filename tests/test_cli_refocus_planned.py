@@ -911,7 +911,7 @@ DESKTOP = [
 
 def fake_windows(monkeypatch, desktop=DESKTOP, foreground=0x10):
     import ctypes
-    from ctypes import wintypes
+    import ctypes.wintypes as wintypes
     from types import SimpleNamespace
 
     user32 = FakeUser32(desktop, foreground)

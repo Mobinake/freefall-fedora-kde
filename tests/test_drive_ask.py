@@ -512,7 +512,7 @@ def test_no_ask_for_a_scripted_planner_a_stopped_task_or_a_dropped_shortcut():
         b.cfg = SimpleNamespace(guide=False, dry_run=False, background=True, platform="macos")
         b.interrupted, b.killswitch = asyncio.Event(), SimpleNamespace(stopped=False)
         b._drive_asked, b.drive_grant, b._releasing, b._refused_turn = False, None, False, False
-        b.gate = SimpleNamespace(held_keys=lambda: set())
+        b.gate = SimpleNamespace(held_keys=set)
         s.planning = b
         return b
 

@@ -63,7 +63,7 @@ pub struct WinInput {
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
-    move |e| format!("input: {what}: {e}")
+    move |e| format!("input: {}: {e}", what)
 }
 
 /// The window is the bound instance's (same pid, same start time).

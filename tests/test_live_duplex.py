@@ -65,10 +65,10 @@ class Connector:
         sock = self.sockets.pop(0)
 
         class CM:
-            async def __aenter__(self_inner):
+            async def __aenter__(self):
                 return sock
 
-            async def __aexit__(self_inner, *a):
+            async def __aexit__(self, *a):
                 return None
 
         return CM()

@@ -265,7 +265,7 @@ class SimWorld:
                 try:
                     delay = float(url.split("delay=")[1].split("&")[0])
                 except ValueError:
-                    pass
+                    pass  # why: the delay query is free-form input — keep the default on malformed numbers
             self.safari["loading_until"] = self.now() + delay
         else:
             self.safari["loading_until"] = None

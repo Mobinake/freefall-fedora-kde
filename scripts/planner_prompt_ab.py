@@ -219,7 +219,7 @@ def stat(xs: list) -> dict:
 
 
 async def run(args) -> dict:
-    from freefall.brain import prompt as head_mod
+    head_mod = importlib.import_module("freefall.brain.prompt")
     from freefall.providers import get_provider
 
     data = json.loads(Path(args.cases).read_text(encoding="utf-8"))
@@ -400,10 +400,10 @@ def main() -> int:
         return asyncio.run(check_cases(args.cases))
     if args.rescore:
         res = asyncio.run(rescore(args.rescore, args.cases))
-    elif not args.spec:
-        ap.error("--spec is required unless --check-cases or --rescore")
-    else:
+    elif args.spec:
         res = asyncio.run(run(args))
+    else:
+        ap.error("--spec is required unless --check-cases or --rescore")
     out = ROOT / args.out
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(res, indent=1), encoding="utf-8")

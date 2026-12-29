@@ -82,7 +82,7 @@ async def stop(task):
     try:
         await task
     except asyncio.CancelledError:
-        pass
+        pass  # why: the server task is cancelled on purpose — CancelledError is the expected outcome
 
 
 def test_a_remote_brain_answers_401_without_the_bearer_token(brain, monkeypatch):

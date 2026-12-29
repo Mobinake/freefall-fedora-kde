@@ -238,7 +238,7 @@ def _atomic_write(path: Path, content: str, mode: int) -> None:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
-            pass
+            pass  # why: a failed temp cleanup must not hide the original write error
         raise
 
 
@@ -279,7 +279,7 @@ def clamp_tts_rate(value: Any) -> float:
         parsed = float(value)
     except (TypeError, ValueError):
         return DEFAULT_TTS_RATE
-    if parsed != parsed:
+    if math.isnan(parsed):
         return DEFAULT_TTS_RATE
     return round(max(TTS_RATE_MIN, min(TTS_RATE_MAX, parsed)), 2)
 
