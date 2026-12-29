@@ -1,6 +1,14 @@
 """Audio: sources (WAV, mic), energy VAD, pluggable STT, voice pipeline."""
 
+from typing import TYPE_CHECKING
+
 from .._lazy import lazy_exports
+
+if TYPE_CHECKING:
+    from .sources import mic_chunks, read_wav, wav_chunks, write_wav
+    from .stt import FakeSTT, make_stt
+    from .vad import EnergyVAD, rms_dbfs
+    from .voice import VoiceEvent, VoicePipeline
 
 __all__ = [
     "EnergyVAD",
