@@ -457,6 +457,7 @@ impl PortalSession {
             .map_err(e)
     }
 
+    #[cfg(feature = "eis")]
     fn connect_to_eis(&self) -> Result<OwnedFd, String> {
         let handle = ObjectPath::from(&self.handle);
         self.conn
