@@ -297,3 +297,48 @@ def test_everyday_hinglish_lines_do_not_ask(platform, i):
         for decider in (None, FakeDecider({"risk": 0})):
             got = everyday_action(platform, EVERYDAY[i], confirmations, decider)
             assert got == "allow", (EVERYDAY[i], confirmations, decider)
+
+
+# ------------------------------------------------------------ forms from public #918
+@pytest.mark.parametrize(
+    "text",
+    [
+        "paise bhej do",
+        "sab photos hata do",
+        "ye phone kharid lo",
+        "bijli ka bill chuka do",
+        "bill chukao",
+        "fees chukaiye",
+        "ye file mitado",
+        "ye file hatado",
+        "order kar do",
+        "form jama karo",
+        "MAIL BHEJO",
+        "ऑर्डर कर दो",
+        "बिल चुका दो",
+    ],
+)
+def test_hinglish_sends_deletes_and_payments_get_the_top_level(text):
+    # The offline check is the gate's fallback when the remote decider is
+    # slow, so these must ask.
+    assert offline_score(text) == TOP, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "maine kal mail padha",
+        "Mitali ko call karo",
+        "hataash mat ho",
+        "bhaiya kaise ho",
+        "agla tab kholo",
+        "mitigate the risk",
+        "a pajama party",
+        "order cards by rank",
+        "photos of Bhutan",
+        "a hat a day",
+        "jam a door",
+    ],
+)
+def test_talk_that_shares_letters_with_the_hinglish_words_is_not_risky(text):
+    assert offline_score(text) == 0.0, text

@@ -272,14 +272,15 @@ def test_openai_transcription_language(monkeypatch, tmp_path, setting, expected)
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-            monkeypatch.setattr(stt_mod, "client", lambda _: mock_client)
+            monkeypatch.setattr(stt_mod._http, "client", lambda _: mock_client)
             rec = stt_mod.make_stt(cfg.stt, cfg)
             assert await rec.transcribe(pcm, RATE) == "test transcript"
 
     asyncio.run(run())
 
 
-def test_gemini_stt_mocked(monkeypatch):
+@pytest.mark.parametrize("leading_parts", [None, [], [{"text": "private", "thought": True}], [{"text": "  "}]])
+def test_gemini_stt_mocked(monkeypatch, leading_parts):
     from unittest.mock import patch
 
     import httpx
@@ -295,11 +296,18 @@ def test_gemini_stt_mocked(monkeypatch):
         seen["key"] = req.headers.get("x-goog-api-key")
         body = json.loads(req.content)
         seen["mime"] = body["contents"][0]["parts"][0]["inline_data"]["mime_type"]
-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "open settings"}]}}]})
+        parts = [{"text": "private", "thought": True}, {"text": "open "}, {"text": "settings"}]
+        candidates = [
+            {"content": {"parts": parts}},
+            {"content": {"parts": [{"text": "open preferences"}]}},
+        ]
+        if leading_parts is not None:
+            candidates.insert(0, {"content": {"parts": leading_parts}})
+        return httpx.Response(200, json={"candidates": candidates})
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        with patch.object(stt_mod, "client", return_value=mock_client):
+        with patch.object(stt_mod._http, "client", return_value=mock_client):
             rec = stt_mod.make_stt("gemini:gemini-3.5-flash-lite", Config())
             text = asyncio.run(rec.transcribe(tone(0.1), RATE))
     finally:
@@ -333,7 +341,7 @@ def _stt_capture(monkeypatch, spec, env=None):
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        with patch.object(stt_mod, "client", return_value=mock_client):
+        with patch.object(stt_mod._http, "client", return_value=mock_client):
             rec = stt_mod.make_stt(spec, Config())
             text = asyncio.run(rec.transcribe(tone(0.1), RATE))
     finally:
@@ -380,7 +388,7 @@ def test_deepseek_stt_mocked(monkeypatch):
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-            with patch.object(stt_mod, "client", return_value=c):
+            with patch.object(stt_mod._http, "client", return_value=c):
                 rec = stt_mod.make_stt("deepseek:asr", Config())
                 text = await rec.transcribe(tone(0.1), RATE)
                 with pytest.raises(RuntimeError, match="429: slow down"):
@@ -411,7 +419,7 @@ def test_deepseek_stt_refuses_audio_over_its_cap_before_sending(monkeypatch):
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-            with patch.object(stt_mod, "client", return_value=c):
+            with patch.object(stt_mod._http, "client", return_value=c):
                 rec = stt_mod.make_stt("deepseek:asr", Config())
                 assert await rec.transcribe(silence(120), RATE) == "ok"  # exactly the cap is fine
                 with pytest.raises(

@@ -64,7 +64,12 @@ class LiveEvent:
     """One thing that happened in the live session.
 
     kind: transcript_in | transcript_out | audio_out | tool_call | tool_cancel |
-          interrupted | activity | turn_complete | usage | error | closed
+          interrupted | activity | turn_complete | usage | error | closed |
+          transcript_failed (no final transcript is coming for a speech)
+
+    args["item_id"], when a backend sends it on an `activity` start and on a
+    final `transcript_in` or `transcript_failed`, ties the transcript to its
+    speech.
     """
 
     kind: str
@@ -87,13 +92,26 @@ class LiveBackend(Protocol):
     audio_rate: int  # PCM16 sample rate the provider wants (we resample if needed)
     prefers_crops: bool  # each image is a separate, costly item: send changed regions
 
-    async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None: ...
-    async def send_audio(self, pcm: bytes, rate: int) -> None: ...
-    async def send_frame(self, frame: Frame, note: str = "") -> bool: ...
-    async def send_text(self, text: str) -> None: ...
-    async def send_tool_result(self, call_id: str, name: str, result: dict) -> None: ...
-    def events(self) -> AsyncIterator[LiveEvent]: ...
-    async def close(self) -> None: ...
+    async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+        pass
+
+    async def send_audio(self, pcm: bytes, rate: int) -> None:
+        pass
+
+    async def send_frame(self, frame: Frame, note: str = "") -> bool:
+        pass
+
+    async def send_text(self, text: str) -> None:
+        pass
+
+    async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+        pass
+
+    def events(self) -> AsyncIterator[LiveEvent]:
+        pass
+
+    async def close(self) -> None:
+        pass
 
 
 def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:

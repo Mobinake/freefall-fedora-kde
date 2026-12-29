@@ -189,3 +189,129 @@ def test_a_dialog_that_opens_is_still_asked_about_with_its_frame():
     asked = [c for c in decider.calls if "needs_replan" in c["questions"]]
     assert asked and all(c["images"] == 1 for c in asked)
     assert brain.replans_skipped == 0
+
+
+def test_consecutive_needs_replan_does_not_livelock_without_changed_rect():
+    """On full-screen clients that do not report changed_rect (or element tables),
+    a playing video keeps marking frames changed. After one needs_replan interrupt
+    forces a re-plan, the next turn with unchanged window count and frame size
+    must skip another needs_replan interrupt so it can finish."""
+    decider = FakeDecider({"risk": 0, "needs_replan": 0.85})
+    brain, _ = _brain(decider)
+    brain.table = None
+    brain.elements = None
+
+    async def go():
+        brain.ring.push(_frame(1, brain.clock.now(), rect=None), seq=1)
+        brain._last_dispatch_t = None
+        # First turn sees changed frame with no changed_rect and interrupts once.
+        w1 = asyncio.create_task(brain._replan_watch(brain.clock.now()))
+        await asyncio.sleep(0.12)
+        brain.ring.push(_frame(2, brain.clock.now(), rect=None), seq=2)
+        await asyncio.sleep(0.25)
+        w1.cancel()
+        await asyncio.gather(w1, return_exceptions=True)
+        first_interrupted = brain.interrupted.is_set()
+        brain.interrupted.clear()
+        brain._interrupt_reasons.clear()
+        # Next turn immediately after needs_replan sees more changed frames with same windows/size.
+        w2 = asyncio.create_task(brain._replan_watch(brain.clock.now()))
+        await asyncio.sleep(0.12)
+        brain.ring.push(_frame(3, brain.clock.now(), rect=None), seq=3)
+        await asyncio.sleep(0.25)
+        w2.cancel()
+        await asyncio.gather(w2, return_exceptions=True)
+        return first_interrupted, brain.interrupted.is_set(), brain.replans_skipped, len(_asked(decider))
+
+    first, second, skipped, asked = asyncio.run(go())
+    assert first is True
+    assert second is False
+    assert skipped >= 1
+    assert asked == 1
+
+
+def test_needs_replan_does_not_oscillate_across_clean_turns_on_same_window_geometry():
+    decider = FakeDecider({"risk": 0, "needs_replan": 0.9})
+    brain, _ = _brain(decider)
+    brain.table = None
+    brain.elements = None
+
+    async def go():
+        brain.ring.push(_frame(1, brain.clock.now(), rect=None), seq=1)
+        brain._last_dispatch_t = None
+        # First turn interrupts on changed frame with no changed_rect.
+        w1 = asyncio.create_task(brain._replan_watch(brain.clock.now()))
+        await asyncio.sleep(0.12)
+        brain.ring.push(_frame(2, brain.clock.now(), rect=None), seq=2)
+        await asyncio.sleep(0.25)
+        w1.cancel()
+        await asyncio.gather(w1, return_exceptions=True)
+        assert brain.interrupted.is_set() is True
+        # Simulate clean turn finishing on the exact same (windows, width, height).
+        brain.interrupted.clear()
+        brain._interrupt_reasons.clear()
+        brain._turn_replanned = False
+        brain._reset_replan_if_window_changed(brain.ring.newest())
+        # Next turn on the same window geometry must still skip needs_replan.
+        w2 = asyncio.create_task(brain._replan_watch(brain.clock.now()))
+        await asyncio.sleep(0.12)
+        brain.ring.push(_frame(3, brain.clock.now(), rect=None), seq=3)
+        await asyncio.sleep(0.25)
+        w2.cancel()
+        await asyncio.gather(w2, return_exceptions=True)
+        second_interrupted = brain.interrupted.is_set()
+        # A genuine window change resets the streak so needs_replan fires again.
+        new_win = _frame(4, brain.clock.now(), rect=None)
+        new_win.meta["windows"] = ["OtherApp"]
+        brain.ring.push(new_win, seq=4)
+        brain._reset_replan_if_window_changed(new_win)
+        w3 = asyncio.create_task(brain._replan_watch(brain.clock.now()))
+        await asyncio.sleep(0.12)
+        next_new = _frame(5, brain.clock.now(), rect=None)
+        next_new.meta["windows"] = ["OtherApp"]
+        brain.ring.push(next_new, seq=5)
+        await asyncio.sleep(0.25)
+        w3.cancel()
+        await asyncio.gather(w3, return_exceptions=True)
+        return second_interrupted, brain.interrupted.is_set(), brain.replans_skipped, len(_asked(decider))
+
+    second, third, skipped, asked = asyncio.run(go())
+    assert second is False
+    assert third is True
+    assert skipped >= 1
+    assert asked == 2
+
+
+def test_new_changed_rect_after_needs_replan_is_still_asked_about():
+    """Calling _already_changing(f) twice on the same frame would register a
+    brand-new rect on the first call and treat it as already changing on the
+    second call, blinding needs_replan to new in-window dialogs."""
+    decider = FakeDecider({"risk": 0, "needs_replan": 0.9})
+    brain, _ = _brain(decider)
+    brain.table = None
+    brain.elements = None
+
+    async def go():
+        brain.ring.push(_frame(1, brain.clock.now(), rect=None), seq=1)
+        brain._last_dispatch_t = None
+        w1 = asyncio.create_task(brain._replan_watch(brain.clock.now()))
+        await asyncio.sleep(0.12)
+        brain.ring.push(_frame(2, brain.clock.now(), rect=BANNER), seq=2)
+        await asyncio.sleep(0.25)
+        w1.cancel()
+        await asyncio.gather(w1, return_exceptions=True)
+        assert brain.interrupted.is_set() is True
+        brain.interrupted.clear()
+        brain._interrupt_reasons.clear()
+        # Same windows/size, brand-new changed_rect far from BANNER.
+        w2 = asyncio.create_task(brain._replan_watch(brain.clock.now()))
+        await asyncio.sleep(0.12)
+        brain.ring.push(_frame(3, brain.clock.now(), rect=[0, 100, W, 200]), seq=3)
+        await asyncio.sleep(0.25)
+        w2.cancel()
+        await asyncio.gather(w2, return_exceptions=True)
+        return brain.interrupted.is_set(), len(_asked(decider))
+
+    second_interrupted, asked = asyncio.run(go())
+    assert second_interrupted is True
+    assert asked == 2

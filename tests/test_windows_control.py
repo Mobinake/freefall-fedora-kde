@@ -15,7 +15,7 @@ import pytest
 
 from freefall import server
 from freefall.config import Config
-from freefall.mcp import Bridge
+import freefall.mcp as mcp
 
 
 async def ask(port, payload):
@@ -53,13 +53,13 @@ def test_bridge_reads_the_endpoint_or_falls_back(tmp_path):
         port = listener.sockets[0].getsockname()[1]
         good = tmp_path / "good.json"
         good.write_text(json.dumps({"port": port, "token": "tok-123"}), encoding="utf-8")
-        reader, writer, token = await Bridge._open_windows(good)
+        reader, writer, token = await mcp.Bridge._open_windows(good)
         assert token == "tok-123"
         writer.close()
         for bad in ({"port": port}, {"port": "x", "token": "t"}, {"port": port, "token": 5}, []):
             (tmp_path / "bad.json").write_text(json.dumps(bad), encoding="utf-8")
-            assert await Bridge._open_windows(tmp_path / "bad.json") is None, bad
-        assert await Bridge._open_windows(tmp_path / "missing.json") is None
+            assert await mcp.Bridge._open_windows(tmp_path / "bad.json") is None, bad
+        assert await mcp.Bridge._open_windows(tmp_path / "missing.json") is None
         listener.close()
         await asyncio.wait_for(listener.wait_closed(), 5)
 
@@ -68,8 +68,6 @@ def test_bridge_reads_the_endpoint_or_falls_back(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only end to end")
 def test_windows_serve_and_bridge_end_to_end(monkeypatch, tmp_path):
-    import freefall.mcp as mcp
-
     async def run():
         ready = asyncio.get_running_loop().create_future()
 
@@ -92,7 +90,7 @@ def test_windows_serve_and_bridge_end_to_end(monkeypatch, tmp_path):
                 if control.exists():
                     break
                 await asyncio.sleep(0.01)
-            bridge = Bridge()
+            bridge = mcp.Bridge()
             # No app connected: the brain answers offline and the bridge uses
             # its local dry-run session.
             assert isinstance(await bridge.call("tasks"), list)

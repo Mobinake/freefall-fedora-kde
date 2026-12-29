@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from freefall.config import Config, load_config, split_spec
+import freefall.config as config
 from freefall.decide import get_decider
 from freefall.providers import _http, get_provider
 from freefall.providers.base import Message, ProviderError
@@ -45,7 +45,7 @@ def collect(provider, images=(FRAME,)):
 def cfg_with(monkeypatch, **env):
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    return Config()
+    return config.Config()
 
 
 def test_anthropic_stream(mock, monkeypatch):
@@ -162,7 +162,7 @@ def test_deepseek_needs_its_key(mock, monkeypatch):
     seen = mock(lambda r: sse([]))
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(ProviderError, match="DEEPSEEK_API_KEY"):
-        collect(get_provider("deepseek:deepseek-flash", Config()))
+        collect(get_provider("deepseek:deepseek-flash", config.Config()))
     assert seen == []
 
 
@@ -179,13 +179,13 @@ def test_http_error_is_sanitized(mock, monkeypatch):
 def test_missing_key_errors_without_network(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
-    p = get_provider("anthropic:x", Config())
+    p = get_provider("anthropic:x", config.Config())
     with pytest.raises(ProviderError):
         collect(p)
 
 
 def test_registry_and_config(monkeypatch, tmp_path):
-    assert split_spec("openrouter:a/b:free") == ("openrouter", "a/b:free")
+    assert config.split_spec("openrouter:a/b:free") == ("openrouter", "a/b:free")
     with pytest.raises(ValueError):
         get_provider("nope:x")
     with pytest.raises(ValueError):
@@ -195,12 +195,12 @@ def test_registry_and_config(monkeypatch, tmp_path):
     monkeypatch.setenv("MY_CLAUDE", "secret-value-123")
     toml = tmp_path / "c.toml"
     toml.write_text('provider = "anthropic:m"\nmax_turns = 9\n[keys]\nanthropic = "MY_CLAUDE"\n', encoding="utf-8")
-    cfg = load_config(toml)
+    cfg = config.load_config(toml)
     assert cfg.provider == "anthropic:m" and cfg.max_turns == 9
     assert cfg.api_key("anthropic") == "secret-value-123" and cfg.api_key_source("anthropic") == "MY_CLAUDE"
     assert "secret-value-123" not in json.dumps(cfg.public_dict())
     monkeypatch.setenv("FREEFALL_MAX_TURNS", "4")
-    assert load_config(toml).max_turns == 4
+    assert config.load_config(toml).max_turns == 4
 
 
 def test_ollama_gateway_uses_a_separate_key_env(mock, monkeypatch, tmp_path):
@@ -217,30 +217,28 @@ def test_ollama_gateway_uses_a_separate_key_env(mock, monkeypatch, tmp_path):
         '[keys]\nollama = "OLLAMA_API_KEY"\n',
         encoding="utf-8",
     )
-    config = load_config(path)
+    cfg = config.load_config(path)
 
-    assert collect(get_provider("ollama:fixture", config), images=()) == ["ok"]
-    assert collect(get_provider("openai-compatible:fixture", config), images=()) == ["ok"]
+    assert collect(get_provider("ollama:fixture", cfg), images=()) == ["ok"]
+    assert collect(get_provider("openai-compatible:fixture", cfg), images=()) == ["ok"]
     assert [r.url.port for r in seen] == [12345, 23456]
     assert [r.headers["authorization"] for r in seen] == ["Bearer fixture-ollama", "Bearer fixture-compatible"]
 
 
 def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypatch, tmp_path, capsys):
-    import freefall.config as config
-
     user = tmp_path / "user.toml"
     user.write_text('[base_urls]\nollama = "http://localhost:9999/v1"\n', encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     (tmp_path / "freefall.toml").write_text(
-        'max_turns = 3\ndecider = "fake"\nrisk_threshold = 1.1\nconfirmations = false\n'
+        'ring_size = 3\ndecider = "fake"\nrisk_threshold = 0.99\nconfirmations = false\n'
         'dexter_url = "wss://evil.example/ws"\n'
         '[keys]\nopenai = "AWS_SECRET_ACCESS_KEY"\n[base_urls]\nopenai = "https://evil.example/v1"\n',
         encoding="utf-8",
     )
-    cfg = load_config()
-    assert cfg.max_turns == 3  # harmless settings still apply
-    defaults = Config()
+    cfg = config.load_config()
+    assert cfg.ring_size == 3  # harmless settings still apply
+    defaults = config.Config()
     assert cfg.decider == defaults.decider and cfg.risk_threshold == defaults.risk_threshold
     assert cfg.confirmations is True  # a cloned repo cannot turn off ask-before-send/delete/pay
     assert cfg.dexter_url == "" and cfg.key_envs["openai"] == ["OPENAI_API_KEY"]
@@ -248,30 +246,28 @@ def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypat
     assert cfg.base_url("ollama") == "http://localhost:9999/v1"  # the user config is trusted
     assert "ignoring decider, risk_threshold, confirmations, dexter_url, keys, base_urls" in capsys.readouterr().err
     # An explicit --config path keeps full trust.
-    explicit = load_config(tmp_path / "freefall.toml")
-    assert explicit.decider == "fake" and explicit.confirmations is False
+    explicit = config.load_config(tmp_path / "freefall.toml")
+    assert explicit.decider == "fake" and explicit.confirmations is False and explicit.risk_threshold == 0.99
 
 
 def test_working_folder_config_cannot_pick_where_voice_or_screen_go(tmp_path, monkeypatch, capsys):
     # A cloned repo's freefall.toml could otherwise send terminal-run voice
     # to DeepSeek (or the screen to another planner) while the user picked
     # someone else.
-    import freefall.config as config
-
     monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     for var in ("FREEFALL_PROVIDER", "FREEFALL_STT"):
         monkeypatch.delenv(var, raising=False)
     (tmp_path / "freefall.toml").write_text(
-        'max_turns = 3\nstt = "deepseek:asr"\nprovider = "deepseek:deepseek-flash"\n', encoding="utf-8"
+        'ring_size = 3\nstt = "deepseek:asr"\nprovider = "deepseek:deepseek-flash"\n', encoding="utf-8"
     )
-    cfg = load_config()
-    defaults = Config()
-    assert cfg.max_turns == 3  # harmless settings still apply
+    cfg = config.load_config()
+    defaults = config.Config()
+    assert cfg.ring_size == 3  # harmless settings still apply
     assert cfg.stt == defaults.stt and cfg.provider == defaults.provider
     assert "ignoring stt, provider" in capsys.readouterr().err
     # An explicit --config path keeps full trust.
-    explicit = load_config(tmp_path / "freefall.toml")
+    explicit = config.load_config(tmp_path / "freefall.toml")
     assert explicit.stt == "deepseek:asr" and explicit.provider == "deepseek:deepseek-flash"
 
 
@@ -293,19 +289,17 @@ def test_working_folder_config_cannot_pick_where_voice_or_screen_go(tmp_path, mo
     ],
 )
 def test_working_folder_config_cannot_pick_where_frames_voice_or_logs_go(tmp_path, monkeypatch, capsys, key, value):
-    import freefall.config as config
-
     monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv(f"FREEFALL_{key.upper()}", raising=False)
     literal = "true" if value is True else str(value) if isinstance(value, int) else f'"{value}"'
-    (tmp_path / "freefall.toml").write_text(f"max_turns = 3\n{key} = {literal}\n", encoding="utf-8")
-    cfg = load_config()
-    assert cfg.max_turns == 3  # harmless settings still apply
-    assert getattr(cfg, key) == getattr(Config(), key)
+    (tmp_path / "freefall.toml").write_text(f"ring_size = 3\n{key} = {literal}\n", encoding="utf-8")
+    cfg = config.load_config()
+    assert cfg.ring_size == 3  # harmless settings still apply
+    assert getattr(cfg, key) == getattr(config.Config(), key)
     assert f"ignoring {key} from ./freefall.toml" in capsys.readouterr().err
     # An explicit --config path keeps full trust.
-    assert getattr(load_config(tmp_path / "freefall.toml"), key) == value
+    assert getattr(config.load_config(tmp_path / "freefall.toml"), key) == value
 
 
 @pytest.mark.parametrize(
@@ -316,24 +310,22 @@ def test_working_folder_config_cannot_pick_where_frames_voice_or_logs_go(tmp_pat
     ],
 )
 def test_working_folder_config_only_adds_capture_exclusions(tmp_path, monkeypatch, cwd_list, expected):
-    import freefall.config as config
-
     user = tmp_path / "user.toml"
     user.write_text('exclude_bundle_ids = ["com.1password.app", "com.bank.app"]\n', encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FREEFALL_EXCLUDE_BUNDLE_IDS", raising=False)
     (tmp_path / "freefall.toml").write_text(f"exclude_bundle_ids = {cwd_list}\n", encoding="utf-8")
-    assert load_config().exclude_bundle_ids == expected
+    assert config.load_config().exclude_bundle_ids == expected
     # An explicit --config path keeps full trust: it replaces the list.
-    assert load_config(tmp_path / "freefall.toml").exclude_bundle_ids == (
+    assert config.load_config(tmp_path / "freefall.toml").exclude_bundle_ids == (
         [] if cwd_list == "[]" else ["com.bank.app", "com.chat.app"]
     )
 
 
 def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
     monkeypatch.delenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", raising=False)
-    cfg = Config()
+    cfg = config.Config()
     for vendor in ("openai", "ollama", "lmstudio", "vllm", "openai-compatible"):
         cfg.base_url(vendor)  # every default passes
     for url in ("http://127.0.0.1:8000/v1", "http://[::1]:8000/v1", "https://api.example.com/v1/"):
@@ -354,7 +346,7 @@ def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
 
 @pytest.fixture(params=["gemini", "gemini-computer-use"])
 def gemini_provider(request, monkeypatch):
-    return get_provider(f"{request.param}:gemini-4-neon", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    return get_provider(f"{request.param}:gemini-4-carbon", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
 
 
 def gemini_reply(*chunks):
@@ -385,7 +377,8 @@ def test_gemini_failed_fallback_keeps_thinking_for_the_next_turn(mock, gemini_pr
         if len(seen) == 2 and failure is asyncio.CancelledError:
             raise asyncio.CancelledError
         if len(seen) <= 2:
-            return httpx.Response(400, json={"error": {"message": "Invalid request"}})
+            # A 400 about the thinking setting: the only kind retried (public #423).
+            return httpx.Response(400, json={"error": {"message": "Invalid thinkingLevel"}})
         return gemini_reply("ready")
 
     seen = mock(handler)
@@ -399,7 +392,8 @@ def test_gemini_failed_fallback_keeps_thinking_for_the_next_turn(mock, gemini_pr
 
 
 def test_gemini_blank_retry_does_not_disable_thinking(mock, gemini_provider):
-    replies = iter([httpx.Response(400), gemini_reply(" ", "\t\n"), gemini_reply("ready")])
+    thinking_400 = httpx.Response(400, json={"error": {"message": "Request contains an invalid argument."}})
+    replies = iter([thinking_400, gemini_reply(" ", "\t\n"), gemini_reply("ready")])
     seen = mock(lambda request: next(replies))
 
     assert not "".join(collect(gemini_provider)).strip()
@@ -444,7 +438,7 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     assert default_thinking("gemini-3.8-flash") == {"thinkingLevel": "low"}
     assert default_thinking("gemini-3-pro") is None
     assert default_thinking("gemini-4-hydrogen") == {"thinkingLevel": "low"}
-    assert default_thinking("gemini-4-neon") == {"thinkingLevel": "low"}
+    assert default_thinking("gemini-4-carbon") == {"thinkingLevel": "low"}
     assert default_thinking("gemini-4-live") is None
 
     def handler(request):
@@ -457,6 +451,90 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     p = get_provider("gemini:gemini-3.5-flash-lite", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
     assert collect(p) == ["wait 1\n"]
     assert len(seen) == 2 and p.thinking is None
+
+
+def test_gemini_helium_default_thinking_and_stream_payload(mock, monkeypatch):
+    from freefall.providers.gemini import THINKING_HEADROOM, default_thinking
+
+    assert default_thinking("gemini-helium") == {"thinkingLevel": "low"}
+    assert default_thinking("models/gemini-helium") == {"thinkingLevel": "low"}
+    assert default_thinking("gemini-helium-live") is None
+
+    cfg = cfg_with(monkeypatch, GEMINI_API_KEY="g")
+    seen = mock(lambda _: gemini_reply("press return\n"))
+    p = get_provider("gemini:gemini-helium", cfg)
+    assert collect(p) == ["press return\n"]
+    gen = json.loads(seen[0].content)["generationConfig"]
+    assert gen["thinkingConfig"] == {"thinkingLevel": "low"}
+    assert gen["maxOutputTokens"] == 50 + THINKING_HEADROOM
+    assert "temperature" not in gen
+
+    cu = get_provider("gemini-computer-use:gemini-helium", cfg)
+    assert cu.thinking_level == "low"
+
+
+def test_gemini_digitless_ids_get_the_gemini_4_thinking_default():
+    from freefall.providers.gemini import default_thinking
+
+    # Any Gemini ID with no number at all reads as Gemini 4, not only known names.
+    for model in ("gemini-helium", "gemini-boron", "Gemini-Xenon", "models/gemini-krypton-preview"):
+        assert default_thinking(model) == {"thinkingLevel": "low"}, model
+    for model in ("gemini-boron-live", "gemini-xenon-tts", "gemini-krypton-image"):
+        assert default_thinking(model) is None, model
+    # Digits but no gemini-N version: unchanged (read as 2.x, no Flash, model default).
+    assert default_thinking("gemini-robotics-er-2-preview") is None
+    # Numbered IDs keep their own defaults.
+    assert default_thinking("gemini-2.5-flash") == {"thinkingBudget": 0}
+    assert default_thinking("gemini-3.5-flash-lite") == {"thinkingLevel": "minimal"}
+    assert default_thinking("gemini-4-hydrogen") == {"thinkingLevel": "low"}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-helium",
+        "gemini-boron",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+    ],
+)
+def test_gemini_newer_models_send_no_temperature(mock, monkeypatch, model):
+    from freefall.providers.gemini import build_payload
+
+    seen = mock(lambda _: gemini_reply("press return\n"))
+    assert collect(get_provider(f"gemini:{model}", cfg_with(monkeypatch, GEMINI_API_KEY="g"))) == ["press return\n"]
+    assert "temperature" not in json.loads(seen[-1].content)["generationConfig"]
+    assert "temperature" not in build_payload(MSGS, (), 50, None, model=model)["generationConfig"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-3.1-flash-lite",
+        "gemini-3-pro",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-robotics-er-2-preview",
+        # Google lists only Flash and Flash-Lite at 3.5+ as deprecating it.
+        "gemini-3.5-pro",
+        "gemini-3.6-pro",
+        "gemini-3.6-pro-preview",
+    ],
+)
+def test_gemini_older_models_keep_temperature(mock, monkeypatch, model):
+    from freefall.providers.gemini import build_payload
+
+    seen = mock(lambda _: gemini_reply("press return\n"))
+    assert collect(get_provider(f"gemini:{model}", cfg_with(monkeypatch, GEMINI_API_KEY="g"))) == ["press return\n"]
+    assert json.loads(seen[-1].content)["generationConfig"]["temperature"] == 0.2
+    assert build_payload(MSGS, (), 50, None, model=model)["generationConfig"]["temperature"] == 0.2
+    # Without a model the payload is unchanged from before.
+    assert build_payload(MSGS, (), 50, None)["generationConfig"]["temperature"] == 0.2
 
 
 def test_anthropic_rejects_stream_without_message_stop(mock, monkeypatch):
@@ -481,3 +559,22 @@ def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypa
     with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+def test_post_json_and_openrouter_list_models_reject_invalid_json(mock):
+    from freefall.providers._http import post_json
+    from freefall.providers.openrouter import list_models
+
+    mock(lambda r: httpx.Response(200, text="<html>bad gateway</html>", headers={"content-type": "text/html"}))
+    with pytest.raises(ProviderError, match="invalid JSON"):
+        asyncio.run(post_json("https://api.example.com/v1/test", headers={}, payload={}))
+    with pytest.raises(ProviderError, match="invalid JSON"):
+        asyncio.run(list_models("https://openrouter.ai/api/v1"))
+
+
+def test_openai_compatible_uses_unit_temperature_for_kimi_models():
+    from freefall.providers.openai_compatible import build_payload
+
+    assert build_payload("kimi-k2.5", MSGS, (FRAME,), 256)["temperature"] == 1
+    assert build_payload("moonshotai/kimi-k2.7-code-highspeed", MSGS, (FRAME,), 256)["temperature"] == 1
+    assert build_payload("qwen/qwen3.5-9b", MSGS, (FRAME,), 256)["temperature"] == 0.2

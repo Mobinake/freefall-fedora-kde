@@ -4,10 +4,13 @@
 #
 #   clients/linux/packaging/build-appimage.sh [--no-pipewire]
 #
-# Linux x86_64 only. Needs: cargo (pinned toolchain), libpipewire-0.3-dev and
-# clang (unless --no-pipewire), curl, sha256sum, tar, file. Every download is
-# pinned and checked against its SHA-256 before use; the brain's Python
-# dependencies are the exact pins in pyproject.toml, wheels only.
+# Linux x86_64 only. Needs: cargo (pinned toolchain), libpipewire-0.3-dev,
+# pkg-config and clang (unless --no-pipewire; dpkg-deb too for PipeWire
+# headers older than 1.0), curl, sha256sum, tar, file, objdump (binutils).
+# Optional: librsvg2-bin (rsvg-convert) or imagemagick (magick) to embed raster
+# PNG icons. Every download is pinned and checked against its SHA-256 before
+# use; the brain's Python dependencies are the exact pins in pyproject.toml,
+# wheels only.
 #
 # Output: .scratch/appimage/Freefall-x86_64.AppImage
 set -euo pipefail
@@ -17,7 +20,18 @@ OUT="$ROOT/.scratch/appimage"
 CACHE="$OUT/cache"
 APPDIR="$OUT/Freefall.AppDir"
 FEATURES="--features pipewire"
-[ "${1:-}" = "--no-pipewire" ] && FEATURES=""
+usage() { printf '%s\n' "Usage: $0 [--no-pipewire]"; }
+
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+case "${1:-}" in
+  "") ;;
+  --no-pipewire) FEATURES="" ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
 
 if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
   echo "build-appimage.sh runs on Linux x86_64 only" >&2
@@ -45,24 +59,87 @@ fetch() { # spec -> prints the verified local path
   echo "$CACHE/$name"
 }
 
+# The release builds on Ubuntu 22.04 for its glibc 2.35. Its PipeWire
+# 0.3.48 headers lack spa_video_info_raw.flags, which libspa-rs 0.9 needs:
+# build against pinned PipeWire 1.0 headers, still linking this system's
+# libpipewire (pipewire-headers.sh prints nothing when they are new enough).
+if [ -n "$FEATURES" ]; then
+  PC=$("$ROOT/clients/linux/packaging/pipewire-headers.sh" "$CACHE/pipewire-1.0-headers")
+  if [ -n "$PC" ]; then
+    export PKG_CONFIG_PATH="$PC${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    # Those headers say PipeWire 1.0.5, so a crate feature gated on a newer
+    # PipeWire (pipewire's and libspa's v0_3_* features) would build here and
+    # then fail against the users' older library. None may be on.
+    # shellcheck disable=SC2086
+    TREE=$(cargo tree --locked --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux $FEATURES -e features --prefix none)
+    if grep -E '^(pipewire|pipewire-sys|libspa|libspa-sys) feature "v[0-9]' <<<"$TREE"; then
+      echo "a PipeWire version feature is on: the 1.0.5 headers would let it build against an older library" >&2
+      exit 1
+    fi
+  fi
+fi
+
 echo "1/6 client (release$( [ -n "$FEATURES" ] && echo ', pipewire'))"
 # No build machine paths in the binary (panic locations, debug strings):
 # the repo, the cargo home and the home directory are remapped. Whichever
 # mapping wins for a path under both, neither real prefix stays.
 CARGO_HOME_DIR=${CARGO_HOME:-$HOME/.cargo}
-export RUSTFLAGS="--remap-path-prefix=$HOME=/build-home --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$ROOT=/freefall"
+printf -v CARGO_ENCODED_RUSTFLAGS '%s\037%s\037%s' \
+  "--remap-path-prefix=$HOME=/build-home" \
+  "--remap-path-prefix=$CARGO_HOME_DIR=/cargo" \
+  "--remap-path-prefix=$ROOT=/freefall"
+export CARGO_ENCODED_RUSTFLAGS
 # Its own target dir: other RUSTFLAGS would rebuild the normal one.
 export CARGO_TARGET_DIR="$OUT/target"
 # shellcheck disable=SC2086
 cargo build --locked --release --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux $FEATURES
+"$ROOT/clients/linux/packaging/check-glibc.sh" "$CARGO_TARGET_DIR/release/freefall-linux" 2.35
 
 echo "2/6 AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 install -m 0755 "$CARGO_TARGET_DIR/release/freefall-linux" "$APPDIR/usr/bin/freefall-linux"
 install -m 0755 "$ROOT/clients/linux/packaging/AppRun" "$APPDIR/AppRun"
-install -m 0644 "$ROOT/clients/linux/packaging/freefall.desktop" "$APPDIR/freefall.desktop"
+install -m 0644 "$ROOT/clients/linux/packaging/freefall.desktop" "$APPDIR/ai.freefall.app.desktop"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/freefall.svg"
+install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/.DirIcon"
+mkdir -p "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/freefall.svg"
+ICON_SVG="$ROOT/clients/linux/packaging/freefall.svg"
+ICON_RENDERER=""
+if command -v rsvg-convert >/dev/null 2>&1; then
+  ICON_RENDERER="rsvg-convert"
+elif command -v magick >/dev/null 2>&1; then
+  ICON_RENDERER="magick"
+fi
+if [ -n "$ICON_RENDERER" ]; then
+  for sz in 32 48 64 128 256 512; do
+    ICON_DIR="$APPDIR/usr/share/icons/hicolor/${sz}x${sz}/apps"
+    ICON_PNG="$ICON_DIR/freefall.png"
+    mkdir -p "$ICON_DIR"
+    if [ "$ICON_RENDERER" = "rsvg-convert" ]; then
+      rsvg-convert -w "$sz" -h "$sz" -o "$ICON_PNG" "$ICON_SVG"
+    else
+      magick -background none "$ICON_SVG" -resize "${sz}x${sz}" "$ICON_PNG"
+    fi
+    chmod 0644 "$ICON_PNG"
+    if [ ! -s "$ICON_PNG" ]; then
+      echo "failed to render non-empty icon: $ICON_PNG" >&2
+      exit 1
+    fi
+  done
+  echo "rendered raster PNG icons (32..512) with $ICON_RENDERER"
+else
+  echo "warning: neither rsvg-convert nor magick found; skipping raster PNG icons" >&2
+fi
+mkdir -p "$APPDIR/usr/share/freefall/gui"
+for f in "$ROOT/clients/linux/gui/"*.py; do
+  [ -e "$f" ] || continue
+  case "$(basename "$f")" in
+    test_*.py) continue ;;
+  esac
+  install -m 0644 "$f" "$APPDIR/usr/share/freefall/gui/$(basename "$f")"
+done
 if [ -n "$FEATURES" ]; then
   # AppRun checks for the host's libpipewire before it starts the client
   # and prints the install command when it is missing.
@@ -75,7 +152,7 @@ tar -xzf "$(fetch "$PYTHON")" -C "$APPDIR"   # extracts python/
 
 echo "4/6 brain and its pinned dependencies (wheels only)"
 "$APPDIR/python/bin/python3" -I -m pip install --disable-pip-version-check --no-cache-dir --no-compile \
-  --only-binary ':all:' --no-binary freefall "$ROOT"
+  --only-binary ':all:' --no-binary freefall "$ROOT[pii-redact]"
 # No microphone package, no tests, no caches in the image.
 find "$APPDIR/python" -name '__pycache__' -type d -prune -exec rm -rf {} +
 # pip records where a local project came from (direct_url.json holds the
@@ -89,7 +166,7 @@ done
 
 echo "5/6 no build machine paths in what we ship"
 SITE=$(echo "$APPDIR"/python/lib/python3*/site-packages)
-OURS=("$APPDIR/usr" "$APPDIR/AppRun" "$APPDIR/freefall.desktop" "$SITE/freefall" "$SITE"/freefall-*.dist-info)
+OURS=("$APPDIR/usr" "$APPDIR/AppRun" "$APPDIR/ai.freefall.app.desktop" "$SITE/freefall" "$SITE"/freefall-*.dist-info)
 LEAKS=$(grep -rlF --binary-files=text -e "$HOME" -e "$ROOT" "${OURS[@]}" || true)
 if [ -n "$LEAKS" ]; then
   echo "build machine paths found in:" >&2

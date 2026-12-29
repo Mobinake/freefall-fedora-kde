@@ -63,7 +63,7 @@ def test_a_failed_decide_still_goes_back_to_listening():
             try:
                 await s.call("decide", questions=[{"name": "q"}])  # malformed: no kind
             except TypeError:
-                pass
+                pass  # why: the malformed payload is expected to be rejected — the test asserts the state
             assert s.status == "Listening"
         finally:
             await s.close()

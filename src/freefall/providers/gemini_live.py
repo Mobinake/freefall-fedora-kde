@@ -319,7 +319,7 @@ class GeminiLiveSession:
             try:
                 await cm.__aexit__(None, None, None)
             except Exception:
-                pass
+                pass  # why: the session is already being discarded — a failed close must not stop the caller
 
     async def reconnect(self, timing: StreamTiming | None = None) -> bool:
         """Reconnect using the latest valid session resumption handle."""
@@ -385,7 +385,7 @@ class GeminiLiveSession:
             try:
                 await cm.__aexit__(None, None, None)
             except Exception:
-                pass
+                pass  # why: the session is already being discarded — a failed close must not stop the caller
         self.state.reconnect_count += 1
         self.state.go_away_received = False
         try:
@@ -490,7 +490,7 @@ class GeminiLiveSession:
                     # interrupts any in-flight model generation.
                     await self._send_json({"clientContent": {"turns": [], "turnComplete": False}})
             except Exception:
-                pass
+                pass  # why: the socket may be closing — the cancel signal is best effort
 
     def reset_cancel(self) -> None:
         self._cancel_event.clear()
@@ -540,8 +540,8 @@ class GeminiLiveSession:
                     task.cancel()
                     try:
                         await task
-                    except BaseException:
-                        pass
+                    except (Exception, asyncio.CancelledError):
+                        pass  # why: the task was cancelled on purpose above — only its outcome is awaited
                 if not done:
                     raise ProviderError("Gemini Live receive timed out")
                 if cancel_task in done and self._cancel_event.is_set():
@@ -770,8 +770,8 @@ class GeminiLiveProvider:
                 frame_task.cancel()
                 try:
                     await frame_task
-                except BaseException:
-                    pass
+                except (Exception, asyncio.CancelledError):
+                    pass  # why: the frame task was cancelled on purpose above — only its outcome is awaited
             self._active_session = None
             await session.close()
 

@@ -22,9 +22,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import freefall.server as server
 from freefall.brain import RunResult
 from freefall.config import Config
-from freefall.server import Hub
 from freefall.server.session import Session
 from freefall.tasks import TaskStore
 
@@ -145,9 +145,7 @@ def test_activating_a_second_task_queues_the_first_in_one_step():
 
 
 def test_a_zero_random_block_still_starts_ids_at_one(monkeypatch):
-    import freefall.server as server
-
     monkeypatch.setattr(server, "_PROCESS_TASK_BASE", 0)
     monkeypatch.setattr(server, "_HUB_TASK_BLOCKS", iter([0]))
-    hub = Hub(Config())
+    hub = server.Hub(Config())
     assert hub.task_ids() == 1

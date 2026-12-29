@@ -67,6 +67,9 @@ pub struct CapturePlan {
     /// before the grab: blacked out of the frame in both scopes, before
     /// encoding. Empty when the user turned it off.
     pub hide: Vec<[f64; 4]>,
+    /// Private mode: the bound target's pid. Its vaults are covered only by
+    /// its own windows, since only those are in the frame. None in full screen.
+    pub target_pid: Option<u32>,
     /// Hiding is on: the backend reads the windows again right after it
     /// grabs the pixels and blacks out both sets (one that opened during
     /// the grab is covered too).
@@ -177,24 +180,42 @@ pub fn visible_parts(rect: [f64; 4], above: &[[f64; 4]]) -> Vec<[f64; 4]> {
 /// Password manager windows in a list ordered front to back, each as the
 /// parts no window in front of it covers. `is_vault` names a password
 /// manager window, `covers` a window whose pixels hide what is behind it
-/// (on screen, opaque, captured); `rect` gives a window's rect.
+/// (on screen, opaque, captured); `rect` gives a window's rect. When
+/// `scoped_to_target`, a target window (`is_target`) covers and is covered
+/// only by the target's own windows: Private mode captures only its pixels.
+pub fn visible_vaults_for<W>(
+    front_to_back: &[W],
+    is_vault: impl Fn(&W) -> bool,
+    covers: impl Fn(&W) -> bool,
+    is_target: impl Fn(&W) -> bool,
+    scoped_to_target: bool,
+    rect: impl Fn(&W) -> [f64; 4],
+) -> Vec<[f64; 4]> {
+    let mut out = Vec::new();
+    let mut above: Vec<[f64; 4]> = Vec::new();
+    let mut above_target: Vec<[f64; 4]> = Vec::new();
+    for w in front_to_back {
+        let target = scoped_to_target && is_target(w);
+        if is_vault(w) {
+            out.extend(visible_parts(rect(w), if target { &above_target } else { &above }));
+        }
+        if covers(w) {
+            above.push(rect(w));
+            if target {
+                above_target.push(rect(w));
+            }
+        }
+    }
+    out
+}
+
 pub fn visible_vaults<W>(
     front_to_back: &[W],
     is_vault: impl Fn(&W) -> bool,
     covers: impl Fn(&W) -> bool,
     rect: impl Fn(&W) -> [f64; 4],
 ) -> Vec<[f64; 4]> {
-    let mut out = Vec::new();
-    let mut above: Vec<[f64; 4]> = Vec::new();
-    for w in front_to_back {
-        if is_vault(w) {
-            out.extend(visible_parts(rect(w), &above));
-        }
-        if covers(w) {
-            above.push(rect(w));
-        }
-    }
-    out
+    visible_vaults_for(front_to_back, is_vault, covers, |_| false, false, rect)
 }
 
 /// Black out `hide` (global points) in a frame of `width` x `height` pixels
@@ -276,6 +297,7 @@ pub fn plan_capture(
                 keep: None,
                 windows: None,
                 hide: Vec::new(),
+                target_pid: None,
                 hide_password_managers: false,
             });
         }
@@ -304,6 +326,7 @@ pub fn plan_capture(
         windows: Some(mine.len() as u32),
         keep: Some(mine),
         hide: Vec::new(),
+        target_pid: Some(binding.pid),
         hide_password_managers: false,
     })
 }
@@ -379,6 +402,15 @@ pub struct AxNode {
     /// `dialog` of every element under it, as on macOS: the gate reads an OK
     /// button under "Delete Report 12? This cannot be undone." as a delete.
     pub dialog: bool,
+    /// Out of view (UI Automation: scrolled or collapsed away), kept only so
+    /// the brain's gate still reads its names (`gate_table`): never a row of
+    /// the element table, though what is under it may be.
+    pub offscreen: bool,
+    /// Among what the read would have kept before out-of-view elements were
+    /// left out (Windows: the first elements it looks at). `gate_table` lists
+    /// these as before, so the gate never reads fewer names than it did.
+    /// Backends that keep everything they read leave it false.
+    pub first_read: bool,
     pub children: Vec<AxNode>,
 }
 
@@ -445,23 +477,67 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// Build the numbered element table of the bound target: enabled controls,
 /// then disabled ones, then text and images, each in reading order; at most
 /// 150 (`truncated` when more). Nodes of other processes and their subtrees,
-/// everything under a password field, and nodes whose centre is outside the
-/// frame are dropped. A password field itself is listed by role
+/// everything under a password field, nodes whose centre is outside the
+/// frame, and nodes out of view (`AxNode::offscreen`, though not what is in
+/// view under them) are dropped. A password field itself is listed by role
 /// (`SECURE_ROLE`) and frame only, so the brain's gate can tell that a click
-/// or typing lands in one; its name and value never leave.
+/// or typing lands in one; its name and value never leave. A node needs
+/// positive dimensions to be listed, but its children can qualify
+/// independently.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
+    let found = rows(roots, binding, frame, &|n| !n.offscreen);
+    let truncated = found.len() > MAX_ELEMENTS;
+    (number(found), truncated)
+}
+
+/// The rows for the brain's safety gate only (`ax.elements` `offscreen`):
+/// the table the read gave before out-of-view nodes were dropped (its
+/// `first_read` nodes, out of view or not, by the same rules and limit),
+/// less the rows `table` already holds. The gate reads their names: a weak
+/// field name ("Expiry date") asks when "Card number" is on the page, also
+/// scrolled out of view. Unnumbered, so no element line can name one.
+pub fn gate_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2], table: &[AxElement]) -> Vec<AxElement> {
+    let before = number(rows(roots, binding, frame, &|n| n.first_read));
+    let same = |a: &AxElement, b: &AxElement| {
+        (&a.role, &a.title, &a.label, &a.placeholder, &a.id, a.x, a.y, a.w, a.h)
+            == (&b.role, &b.title, &b.label, &b.placeholder, &b.id, b.x, b.y, b.w, b.h)
+    };
+    before
+        .into_iter()
+        .filter(|e| !table.iter().any(|t| same(t, e)))
+        .map(|e| AxElement { n: None, ..e })
+        .collect()
+}
+
+type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
+
+/// The nodes of the bound target that make a row (`listed`: which may),
+/// sorted as the table lists them.
+fn rows<'a>(
+    roots: &'a [AxNode],
+    binding: TargetBinding,
+    frame: [u32; 2],
+    listed: &dyn Fn(&AxNode) -> bool,
+) -> Found<'a> {
     let mut found: Found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
-    fn walk<'a>(n: &'a AxNode, binding: TargetBinding, frame: [u32; 2], dialog: Option<&str>, out: &mut Found<'a>) {
+    fn walk<'a>(
+        n: &'a AxNode,
+        binding: TargetBinding,
+        frame: [u32; 2],
+        listed: &dyn Fn(&AxNode) -> bool,
+        dialog: Option<&str>,
+        out: &mut Found<'a>,
+    ) {
         if n.owner != Some(binding) {
             return; // the whole subtree
         }
-        let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
-        let inside = cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
+        let [x, y, w, h] = n.rect;
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        let inside = w > 0 && h > 0 && cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64 && listed(n);
         if n.secure {
-            if inside && n.rect[2] > 1 && n.rect[3] > 1 {
+            if inside && w > 1 && h > 1 {
                 out.push((if n.enabled { 0 } else { 1 }, n, None));
             }
             return; // nothing under it
@@ -479,15 +555,19 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
         let inner = own.as_deref().or(dialog);
         for c in &n.children {
-            walk(c, binding, frame, inner, out);
+            walk(c, binding, frame, listed, inner, out);
         }
     }
     for r in roots {
-        walk(r, binding, frame, None, &mut found);
+        walk(r, binding, frame, listed, None, &mut found);
     }
     found.sort_by_key(|(g, n, _)| (*g, n.rect[1], n.rect[0]));
-    let truncated = found.len() > MAX_ELEMENTS;
-    let table = found
+    found
+}
+
+/// The first MAX_ELEMENTS rows, numbered from 1.
+fn number(found: Found) -> Vec<AxElement> {
+    found
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
@@ -521,8 +601,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
                 }
             }
         })
-        .collect();
-    (table, truncated)
+        .collect()
 }
 
 /// Whether typing would land in a password field of the bound target: one
@@ -541,6 +620,46 @@ pub fn types_into_secure(roots: &[AxNode], binding: TargetBinding, clicked: Opti
         n.children.iter().any(|c| walk(c, binding, clicked))
     }
     roots.iter().any(|r| walk(r, binding, clicked))
+}
+
+/// Longest name `focused_element` reports, in characters.
+pub const FOCUS_NAME_LIMIT: usize = 120;
+
+/// The bound target's focused element for `client.state` `ax_focus`: its role
+/// and its name (title, label or placeholder, else the nearest named
+/// ancestor's), never its value. The innermost focused node counts. A
+/// password field is reported by role only (`SECURE_ROLE`, no name), also
+/// when something under it has focus. Nodes of other processes and their
+/// subtrees are skipped. None when nothing of the target has focus.
+pub fn focused_element(roots: &[AxNode], binding: TargetBinding) -> Option<(String, String)> {
+    fn own_name(n: &AxNode) -> Option<String> {
+        [&n.title, &n.label, &n.placeholder]
+            .into_iter()
+            .flatten()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .find(|s| !s.is_empty())
+    }
+    fn any_focused(n: &AxNode) -> bool {
+        n.focused || n.children.iter().any(any_focused)
+    }
+    fn walk(n: &AxNode, binding: TargetBinding, named: Option<&str>) -> Option<(String, String)> {
+        if n.owner != Some(binding) {
+            return None;
+        }
+        if n.secure {
+            return any_focused(n).then(|| (SECURE_ROLE.to_string(), String::new()));
+        }
+        let own = own_name(n);
+        let named = own.as_deref().or(named);
+        if let Some(inner) = n.children.iter().find_map(|c| walk(c, binding, named)) {
+            return Some(inner);
+        }
+        n.focused.then(|| {
+            let name = named.unwrap_or_default().chars().take(FOCUS_NAME_LIMIT).collect();
+            (n.role.clone(), name)
+        })
+    }
+    roots.iter().find_map(|r| walk(r, binding, None))
 }
 
 /// `client.state.frontmost_app`: the target's name when it is frontmost, else
@@ -596,6 +715,7 @@ mod tests {
                 keep: None,
                 windows: None,
                 hide: Vec::new(),
+                target_pid: None,
                 hide_password_managers: false,
             }
         );
@@ -640,6 +760,7 @@ mod tests {
         let plan = plan_capture(&private(), [0.0, 0.0, 1920.0, 1080.0], &windows).unwrap();
         assert_eq!(plan.region, [92.0, 92.0, 616.0, 316.0]);
         assert_eq!(plan.windows, Some(2));
+        assert_eq!(plan.target_pid, Some(APP.pid));
         assert_eq!(plan.keep.unwrap().len(), 2);
         // Only other apps' windows, or the target minimized: nothing at all.
         assert_eq!(
@@ -727,8 +848,15 @@ mod tests {
             }
         );
         let wire = serde_json::to_string(&table).unwrap();
-        for secret in ["hunter2", "Your password", "\"pw\"", "inner", "Other password"] {
-            assert!(!wire.contains(secret), "{secret} leaked: {wire}");
+        for (i, secret) in ["hunter2", "Your password", "\"pw\"", "inner", "Other password"]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                !wire.contains(secret),
+                "secret #{i} leaked in element wire ({} bytes)",
+                wire.len()
+            );
         }
         assert!(!truncated);
         let many: Vec<AxNode> = (0..200).map(|i| node("button", "b", APP, [i, 0, 1, 1])).collect();
@@ -818,6 +946,77 @@ mod tests {
     }
 
     #[test]
+    fn empty_controls_do_not_count_toward_the_element_limit() {
+        let mut roots = vec![node("button", "Empty", APP, [0; 4]); MAX_ELEMENTS];
+        roots.push(node("button", "Save", APP, [20, 20, 80, 30]));
+
+        let (table, truncated) = element_table(&roots, APP, [400, 300]);
+        assert!(!truncated);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].n, Some(1));
+        assert_eq!(table[0].title.as_deref(), Some("Save"));
+    }
+
+    #[test]
+    fn non_positive_bounds_skip_the_node_but_keep_visible_children() {
+        for (w, h) in [(0, 10), (10, 0), (-1, 10), (10, -1)] {
+            let mut parent = node("row", "Empty", APP, [10, 10, w, h]);
+            parent.children.push(node("button", "Child", APP, [20, 20, 1, 1]));
+
+            let (table, _) = element_table(&[parent], APP, [400, 300]);
+            assert_eq!(table.len(), 1);
+            assert_eq!(table[0].title.as_deref(), Some("Child"));
+        }
+    }
+
+    #[test]
+    fn the_focused_element_is_named_by_role_and_name_never_by_value() {
+        // public #3003, #1966: the gate asked before every spaced `type`
+        // because a Windows or Linux client never said what had focus.
+        let mut window = node("window", "Untitled - Notepad", APP, [0, 0, 400, 300]);
+        let mut editor = node("document", "", APP, [0, 20, 400, 280]);
+        editor.value = Some("secret draft".into());
+        editor.focused = true;
+        let mut foreign = node("button", "Send", OTHER, [0, 0, 10, 10]);
+        foreign.focused = true;
+        window.children = vec![foreign, editor];
+        let roots = [window];
+        // No name of its own: the nearest named ancestor's. Never the value.
+        assert_eq!(
+            focused_element(&roots, APP),
+            Some(("document".to_string(), "Untitled - Notepad".to_string()))
+        );
+        // Its own name first, whitespace folded and the length capped.
+        let mut named = roots.clone();
+        named[0].children[1].label = Some(format!("Text  editor {}", "x".repeat(300)));
+        let (_, name) = focused_element(&named, APP).unwrap();
+        assert!(name.starts_with("Text editor x"), "{name}");
+        assert_eq!(name.chars().count(), FOCUS_NAME_LIMIT);
+        // The innermost focused node counts (UIA can mark a pane and its edit).
+        let mut nested = roots.clone();
+        nested[0].focused = true;
+        assert_eq!(focused_element(&nested, APP).unwrap().0, "document");
+        // A password field: its role only, whatever has focus under it.
+        let mut password = node("field", "Password", APP, [10, 50, 200, 20]);
+        password.secure = true;
+        let mut inner = node("text", "hunter2", APP, [10, 50, 200, 20]);
+        inner.focused = true;
+        password.children = vec![inner];
+        assert_eq!(
+            focused_element(&[password], APP),
+            Some((SECURE_ROLE.to_string(), String::new()))
+        );
+        // Another app's focus is never read; no focus at all is None.
+        let mut other = node("window", "Mail", OTHER, [0, 0, 400, 300]);
+        other.focused = true;
+        assert_eq!(focused_element(&[other], APP), None);
+        assert_eq!(
+            focused_element(&[node("window", "Notepad", APP, [0, 0, 9, 9])], APP),
+            None
+        );
+    }
+
+    #[test]
     fn other_apps_names_never_reach_the_wire() {
         assert_eq!(frontmost_for_wire(Some(APP), &private()), Some("FixtureApp".into()));
         assert_eq!(frontmost_for_wire(Some(OTHER), &private()), None);
@@ -896,6 +1095,66 @@ mod tests {
     }
 
     #[test]
+    fn private_mode_target_vaults_are_covered_only_by_the_targets_own_windows() {
+        struct W(u32, &'static str, [f64; 4], bool);
+        let vault = |pid, rect| W(pid, "1Password", rect, true);
+        let app = |pid, rect| W(pid, "FixtureApp", rect, true);
+        let covers = |w: &W| w.3;
+        let rect = |w: &W| w.2;
+        let is_vault = |w: &W| w.1 == "1Password";
+
+        // Private mode targets 1Password (pid 11): an opaque FixtureApp
+        // window (pid 10) in front of it is not captured and covers nothing.
+        let list = [
+            W(10, "FixtureApp", [200.0, 0.0, 600.0, 400.0], true),
+            vault(11, [0.0, 0.0, 400.0, 300.0]),
+        ];
+        let target11 = |w: &W| w.0 == 11;
+        assert_eq!(
+            visible_vaults_for(&list, is_vault, covers, target11, true, rect),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+        let list = [
+            W(10, "FixtureApp", [-10.0, -10.0, 420.0, 320.0], true),
+            vault(11, [0.0, 0.0, 400.0, 300.0]),
+        ];
+        assert_eq!(
+            visible_vaults_for(&list, is_vault, covers, target11, true, rect),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+
+        // Private mode targets System Settings (pid 50): its own "Wi-Fi"
+        // window in front of "Passwords" covers half; Safari (pid 10) in
+        // front of both covers nothing.
+        let list = [
+            W(10, "Safari", [0.0, 0.0, 800.0, 600.0], true),
+            W(50, "System Settings Wi-Fi", [0.0, 0.0, 200.0, 300.0], true),
+            W(50, "System Settings Passwords", [0.0, 0.0, 400.0, 300.0], true),
+        ];
+        let target50 = |w: &W| w.0 == 50;
+        let passwords = |w: &W| w.1 == "System Settings Passwords";
+        assert_eq!(
+            visible_vaults_for(&list, passwords, covers, target50, true, rect),
+            vec![[200.0, 0.0, 200.0, 300.0]]
+        );
+
+        // Private mode targets FixtureApp (pid 10) in front of a background
+        // 1Password (pid 11): the target window is in the frame, so it still
+        // covers the vault (no false blackout of the target).
+        let list = [app(10, [200.0, 0.0, 600.0, 400.0]), vault(11, [0.0, 0.0, 400.0, 300.0])];
+        let target10 = |w: &W| w.0 == 10;
+        assert_eq!(
+            visible_vaults_for(&list, is_vault, covers, target10, true, rect),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+        let list = [
+            app(10, [-10.0, -10.0, 420.0, 320.0]),
+            vault(11, [0.0, 0.0, 400.0, 300.0]),
+        ];
+        assert!(visible_vaults_for(&list, is_vault, covers, target10, true, rect).is_empty());
+    }
+
+    #[test]
     fn black_out_clears_every_pixel_of_a_hidden_window() {
         // A 4x2 RGB frame showing region (100, 50) 8x4 points: 2 points a pixel.
         let mut px = vec![200u8; 4 * 2 * 3];
@@ -915,5 +1174,58 @@ mod tests {
             ),
             vec![[0.0, 0.0, 10.0, 5.0]]
         );
+    }
+
+    #[test]
+    fn the_gate_rows_hold_what_the_read_listed_before_out_of_view_was_left_out() {
+        let mut card = node("field", "Card number", APP, [10, 20, 200, 20]);
+        card.offscreen = true;
+        card.first_read = true;
+        let mut expiry = node("field", "Expiry date", APP, [10, 60, 200, 20]);
+        expiry.first_read = true;
+        // In view, but past what the read used to keep (a long list's end).
+        let late = node("button", "Late", APP, [10, 100, 80, 20]);
+        let mut late_away = node("button", "Late and away", APP, [10, 140, 80, 20]);
+        late_away.offscreen = true;
+        let mut win = node("window", "Checkout", APP, [0, 0, 400, 300]);
+        win.first_read = true;
+        win.children = vec![card, expiry, late, late_away];
+        let (table, _) = element_table(std::slice::from_ref(&win), APP, [400, 300]);
+        let titles = |t: &[AxElement]| t.iter().map(|e| e.title.clone().unwrap()).collect::<Vec<_>>();
+        assert_eq!(titles(&table), ["Expiry date", "Late"]);
+        let gate = gate_table(std::slice::from_ref(&win), APP, [400, 300], &table);
+        // Card number, out of view: unnumbered. Expiry date is a row already;
+        // what the read did not keep before stays out.
+        assert_eq!(titles(&gate), ["Card number"]);
+        assert!(gate.iter().all(|e| e.n.is_none()));
+        // A backend that marks nothing (Linux) sends no gate rows.
+        let mut plain = win.clone();
+        plain.first_read = false;
+        plain.children.iter_mut().for_each(|c| {
+            c.offscreen = false;
+            c.first_read = false;
+        });
+        let (table, _) = element_table(std::slice::from_ref(&plain), APP, [400, 300]);
+        assert_eq!(table.len(), 4);
+        assert!(gate_table(std::slice::from_ref(&plain), APP, [400, 300], &table).is_empty());
+    }
+
+    #[test]
+    fn the_gate_rows_never_name_a_password_field_or_another_app() {
+        let mut pw = node("field", "Password", APP, [10, 20, 200, 20]);
+        pw.secure = true;
+        pw.offscreen = true;
+        pw.first_read = true;
+        pw.children.push(node("text", "inner", APP, [12, 22, 10, 10]));
+        let mut foreign = node("field", "Card number", OTHER, [10, 60, 200, 20]);
+        foreign.offscreen = true;
+        foreign.first_read = true;
+        let mut win = node("window", "Sign in", APP, [0, 0, 400, 300]);
+        win.first_read = true;
+        win.children = vec![pw, foreign];
+        let (table, _) = element_table(std::slice::from_ref(&win), APP, [400, 300]);
+        let gate = gate_table(std::slice::from_ref(&win), APP, [400, 300], &table);
+        assert_eq!(gate.len(), 1);
+        assert_eq!((gate[0].role.as_str(), gate[0].title.as_ref()), (SECURE_ROLE, None));
     }
 }

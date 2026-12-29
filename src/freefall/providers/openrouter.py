@@ -13,10 +13,13 @@ provider remembers it for later turns.
 
 from __future__ import annotations
 
+import logging
 from typing import AsyncIterator, Sequence
 
 from .base import Frame, Message, ProviderError, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
+
+log = logging.getLogger(__name__)
 
 # Reasoning tokens a mandatory-reasoning model may spend at effort "low" on
 # top of the turn's own max_tokens. Billed only when used.
@@ -70,17 +73,27 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             if self.reasoning_required or not reasoning_mandatory(exc):
                 raise
         self.reasoning_required = True
+        log.warning("openrouter: %s refused reasoning off; asking once more with low reasoning effort", self.model)
         async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
             yield text
 
 
 async def list_models(base_url: str = "https://openrouter.ai/api/v1") -> list[dict]:
     """Public model list (no key needed)."""
-    from ._http import client
+    from ._http import _safe_error_text, client
 
-    resp = await client(base_url).get(f"{base_url}/models")
-    resp.raise_for_status()
-    return resp.json().get("data", [])
+    url = f"{base_url}/models"
+    resp = await client(base_url).get(url)
+    if resp.status_code >= 400:
+        raise ProviderError(f"HTTP {resp.status_code} from openrouter: {_safe_error_text(resp.content)}")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise ProviderError("invalid JSON from openrouter") from None
+    if not isinstance(data, dict):
+        raise ProviderError("unexpected response from openrouter")
+    models = data.get("data", [])
+    return models if isinstance(models, list) else []
 
 
 def create(model: str, config) -> OpenRouterProvider:

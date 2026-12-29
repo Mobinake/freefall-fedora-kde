@@ -45,4 +45,50 @@ import Testing
         capture.emit(try SecureFieldMaskTests.white(), width: 160, height: 120, changed: [], area: Self.area)
         #expect(MaskTests.luma(try #require(frames.first).jpeg).px[20 * 160 + 60] < 10)
     }
+
+    /// One CGWindowListCopyWindowInfo row.
+    func window(_ pid: Int32, _ owner: String, _ title: String, _ r: CGRect, front: Bool = false) -> [String: Any] {
+        var w: [String: Any] = [
+            kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowOwnerName as String: owner,
+            kCGWindowName as String: title, kCGWindowIsOnscreen as String: true,
+            kCGWindowBounds as String: r.dictionaryRepresentation as NSDictionary,
+        ]
+        if front {
+            w[kCGWindowLayer as String] = NSNumber(value: 0)
+            w[kCGWindowAlpha as String] = NSNumber(value: 1)
+            w[kCGWindowSharingState as String] = NSNumber(value: 1)
+        }
+        return w
+    }
+
+    @Test func privateModeBlacksOutTheTargetVaultUnderAnotherAppsWindow() throws {
+        // Private mode captures only the bound app's pixels: Safari (pid 10)
+        // over the target vault (our pid, named 1Password) is not in the
+        // frame, so the whole vault is blacked out, not carved by Safari.
+        var frames = [CapturedFrame]()
+        var options = CaptureOptions()
+        options.mode = .app
+        options.targetApp = "1Password"
+        let capture = ScreenCapturer(options: options, clock: SessionClock()) { frames.append($0) }
+        let id = try #require(ProcessIdentity.of(getpid()))
+        capture.bound = id
+        capture.display = Self.area
+        capture.fullDisplay = Self.area
+        capture.secureFields = { _ in .mask([]) }
+        capture.appWindows = { _ in
+            let r = Self.area
+            return [(Double(r.x), Double(r.y), Double(r.widthPt), Double(r.heightPt))]
+        }
+        capture.windowList = {
+            let screen = CGRect(x: -240, y: 40, width: 80, height: 60)
+            return [
+                self.window(10, "Safari", "Safari", screen, front: true),
+                self.window(id.pid, "1Password", "Vault", Self.vault),
+            ]
+        }
+        capture.emit(try SecureFieldMaskTests.white(), width: 160, height: 120, changed: [], area: Self.area)
+        let px = MaskTests.luma(try #require(frames.first).jpeg).px
+        #expect(px[20 * 160 + 60] < 10)  // the vault, black
+        #expect(px[96 * 160 + 60] > 240)  // the rest of the target window is untouched
+    }
 }

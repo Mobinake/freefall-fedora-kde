@@ -220,7 +220,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
     #expect(state.overlay.model.labelText != AppState.noAudioWarning)
 }
 
-// MARK: - A stall that goes on (review round 2)
+// MARK: - A stall that goes on
 
 /// The overlay's own 4 s error reset, run through its real code path.
 @MainActor
@@ -346,4 +346,30 @@ private func runOverlayErrorReset(_ state: AppState) {
     mic.emit(Data(repeating: 0, count: 1920))  // nor does the recovery
     #expect(state.overlay.model.state == .waiting && state.overlay.model.confirm != nil)
     state.endLive(notify: false)
+}
+
+@MainActor @Test func overlayReturnsToIdleAfterPushToTalkAndLive() throws {
+    for live in [false, true] {
+        let mic = FakeMic()
+        let state = watchState(mic)
+        if live { state.setLive(true) } else { state.startListening() }
+        try #require(mic.starts == 1)
+        let model = state.overlay.model
+        model.setMicLevel(0.7)
+        let start = BuddyModel.now
+        model.advance(pointer: .zero, now: start)
+        #expect(model.micLevel > 0 && model.wantsFastSteps)
+
+        if live {
+            state.endLive(notify: false)
+        } else {
+            state.stopListening()
+            model.set(state: .idle)  // the reply has finished
+        }
+        for tick in 1...120 {
+            model.advance(pointer: .zero, now: start + Double(tick) / 60)
+        }
+        #expect(model.micLevel == 0, "Live = \(live)")
+        #expect(!model.wantsFastSteps, "Live = \(live)")
+    }
 }

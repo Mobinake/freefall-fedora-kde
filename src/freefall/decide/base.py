@@ -29,7 +29,10 @@ __all__ = [
     "step_done",
     "risk",
     "needs_replan",
+    "steer_replaces",
+    "close_more",
     "MalformedDecision",
+    "http_refusal",
 ]
 
 
@@ -38,7 +41,52 @@ class MalformedDecision(ValueError):
     JSON, an empty or incomplete answer set, a wrong type or an out-of-range
     value. Unlike a backend that cannot be reached, this fails closed: the
     safety gate asks instead of falling back to the offline check. The
-    message never carries the reply body or the URL."""
+    message never carries the reply body or the URL. `status` is the HTTP
+    status when the backend refused the request (401, 402, 403, ...), so
+    the cause can still be named."""
+
+    def __init__(self, *args: object, status: int | None = None) -> None:
+        super().__init__(*args)
+        self.status = status
+
+
+# Error codes in a refused reply that mean the account has no credit left
+# (OpenAI answers 429 or 403 with code insufficient_quota).
+_NO_CREDIT_CODES = frozenset({"insufficient_quota", "billing_hard_limit_reached", "billing_not_active"})
+
+
+def _no_credit(response) -> bool:
+    if response.status_code == 402:
+        return True
+    try:
+        error = response.json().get("error")
+    except (ValueError, RecursionError, AttributeError):
+        return False
+    if not isinstance(error, dict):
+        return False
+    # Strings only: a list or object there must not raise (TypeError would
+    # make the gate treat a refusal as an unreachable decider).
+    return any(isinstance(v, str) and v in _NO_CREDIT_CODES for v in (error.get("code"), error.get("type")))
+
+
+def http_refusal(label: str, response) -> Exception:
+    """The error for an HTTP reply of 400 or more from a decider backend.
+
+    408, 429 and 5xx are a busy or failed backend: a ProviderError, retried
+    and honouring Retry-After, and the gate uses its offline check. Any
+    other 4xx is a refusal: MalformedDecision, so the gate asks. So is a
+    429 that says the account has no credit left (OpenAI's
+    insufficient_quota): waiting does not bring credit back. Neither carries
+    the URL or the reply body; a no-credit reply only adds a fixed
+    "(no credit left)"."""
+    from ..providers.base import ProviderError, parse_retry_after
+
+    code = response.status_code
+    no_credit = _no_credit(response)
+    text = f"{label} answered HTTP {code}" + (" (no credit left)" if no_credit else "")
+    if code == 408 or (code == 429 and not no_credit) or code >= 500:
+        return ProviderError(text, status=code, retry_after=parse_retry_after(response.headers.get("retry-after")))
+    return MalformedDecision(text, status=code)
 
 
 @dataclass
@@ -74,7 +122,8 @@ class Decider(Protocol):
         text: str = "",
         images: Sequence[Frame] = (),
         state: dict | None = None,
-    ) -> list[Answer]: ...
+    ) -> list[Answer]:
+        pass
 
 
 # The five standard questions. Builders keep wording in one place
@@ -129,6 +178,44 @@ def risk(levels: int = 5) -> Question:
     )
 
 
+# Act or wait (brain/settle.py): three judgments about the newest frame. Code
+# decides from them whether the next step may act; each asks one thing.
+def page_loading() -> Question:
+    return Question(
+        name="page_loading",
+        kind="predicate",
+        instructions=(
+            "Is a page or app in the screenshot still loading? Yes: a spinner, a progress bar, a "
+            "blank or half-drawn page, or grey placeholder blocks where content will appear. No: "
+            "the page or window is fully drawn, even if it shows an error."
+        ),
+    )
+
+
+def sheet_opening() -> Question:
+    return Question(
+        name="sheet_opening",
+        kind="predicate",
+        instructions=(
+            "Is a dialog, sheet, menu or popover in the screenshot caught partway through opening or "
+            "closing? Yes: it is faded, cut off at an edge or drawn mid-slide. No: it is fully drawn, "
+            "or none is on screen."
+        ),
+    )
+
+
+def agent_acting() -> Question:
+    return Question(
+        name="agent_acting",
+        kind="predicate",
+        instructions=(
+            "Is an assistant or agent in the screenshot still writing its reply or still working? "
+            "Yes: a typing indicator, a stop or cancel button next to a reply in progress, or a "
+            "'thinking' or 'working' label. No: its reply is finished, or no assistant is on screen."
+        ),
+    )
+
+
 def needs_replan() -> Question:
     return Question(
         name="needs_replan",
@@ -137,5 +224,31 @@ def needs_replan() -> Question:
             "Given the latest screenshot and the plan in the text, is the plan stale "
             "(the screen changed in a way that makes the remaining steps wrong, e.g. a "
             "dialog, error, login wall or a different app appeared)?"
+        ),
+    )
+
+
+def steer_replaces() -> Question:
+    return Question(
+        name="steer_replaces",
+        kind="predicate",
+        instructions=(
+            "Given the original task and the new user message in the text, is the user "
+            "cancelling or replacing the entire goal with a completely new task (True), "
+            "rather than refining, correcting, adding a constraint, or steering the "
+            "ongoing task (False)?"
+        ),
+    )
+
+
+def close_more() -> Question:
+    return Question(
+        name="close_more",
+        kind="predicate",
+        instructions=(
+            "Given the task text, the number of closes already executed in this request, "
+            "the candidate close command, and the latest screenshot, did the user explicitly "
+            "ask to close another window, tab, or application (True), rather than stopping "
+            "after the close already done (False)?"
         ),
     )

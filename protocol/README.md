@@ -81,7 +81,10 @@ The user can type or say `run <name>` in the same target app. An explicit Run
 button sets `input.text.append.routine_only` to reject a missing routine
 instead of treating the stale name as a new request. A unique,
 enabled target in the current table goes through normal safety checks,
-confirmation and client acknowledgment. An unresolved step passes the
-original request and progress to the configured planner. A denial, a stop
-or an uncertain acknowledgment ends the run. Guide never acts. Clients
-without this capability keep the ordinary task flow.
+confirmation and client acknowledgment. Each following step waits for a
+screen captured after the previous action, even if the pixels look the same.
+For clients without capture timestamps, a frame received after acknowledgment
+can serve as the fresh observation. If no fresh screen arrives, replay stops. An
+unresolved step on a fresh screen passes the original request and progress to
+the configured planner. A denial, a stop or an uncertain acknowledgment ends
+the run. Guide never acts. Clients without this capability keep the ordinary task flow.

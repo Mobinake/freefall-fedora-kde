@@ -8,11 +8,67 @@
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::lines::Button;
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 
 use crate::keysyms;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MouseSpeed {
+    #[default]
+    Fast,
+    Balanced,
+    Deliberate,
+}
+
+impl MouseSpeed {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::Fast),
+            "balanced" => Some(Self::Balanced),
+            "deliberate" => Some(Self::Deliberate),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Deliberate => "deliberate",
+        }
+    }
+}
+
+/// Interpolate absolute pointer motion between `from` and `to` with an
+/// ease-out curve, returning `(x, y, sleep_ms)` steps.
+///
+/// - `Fast` jumps directly in 1 step (`delay = 0`).
+/// - `Balanced` uses 8 ease-out steps (~10 ms each).
+/// - `Deliberate` uses 16 ease-out steps (~12 ms each).
+pub fn interpolate_motion(from: (f64, f64), to: (f64, f64), speed: MouseSpeed) -> Vec<(f64, f64, u64)> {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let (steps, delay_ms) = match speed {
+        MouseSpeed::Fast => return vec![(to.0, to.1, 0)],
+        MouseSpeed::Balanced => (8usize, 10u64),
+        MouseSpeed::Deliberate => (16usize, 12u64),
+    };
+    if dx.hypot(dy) < 0.5 {
+        return vec![(to.0, to.1, 0)];
+    }
+    let mut out = Vec::with_capacity(steps);
+    for step in 1..=steps {
+        let t = step as f64 / steps as f64;
+        let eased = 1.0 - (1.0 - t).powi(2);
+        let x = if step == steps { to.0 } else { from.0 + dx * eased };
+        let y = if step == steps { to.1 } else { from.1 + dy * eased };
+        let ms = if step == steps { 0 } else { delay_ms };
+        out.push((x, y, ms));
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
@@ -76,6 +132,62 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
         }
     }
     Ok(out)
+}
+
+/// Post drive-mode events one at a time and track what the agent holds.
+/// An event counts as held only once it went out. If one fails part way
+/// through, everything already held is let go (`Held::let_go_events`)
+/// before the error is returned, as the `Input` contract asks.
+pub fn drive_post(
+    held: &mut Held,
+    events: &[PlannedEvent],
+    mut send: impl FnMut(&PlannedEvent) -> Result<(), String>,
+) -> Result<&'static str, String> {
+    for event in events {
+        if let Err(err) = send(event) {
+            let _ = release_with(held, Held::let_go_events, &mut send);
+            return Err(err);
+        }
+        held.apply(event);
+    }
+    Ok("hid-events")
+}
+
+/// Let go of everything in `held` with `events_for` (`Held::release_events`
+/// or `Held::let_go_events`) and return the names released. `held` is
+/// cleared either way: retrying a release the system refused would only
+/// repeat. Every release is tried even after one fails.
+pub fn release_with(
+    held: &mut Held,
+    events_for: fn(&Held) -> Vec<PlannedEvent>,
+    mut send: impl FnMut(&PlannedEvent) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = held.names();
+    let events = events_for(held);
+    held.clear();
+    let mut first_err = None;
+    for event in &events {
+        if let Err(err) = send(event)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(names),
+    }
+}
+
+/// Modifier keysyms the "user holds a modifier" check looks at: all of them
+/// except the ones the agent holds itself, so the agent's own held Shift
+/// does not refuse its next batch.
+pub fn user_modifiers(held: &Held) -> Vec<u32> {
+    let mine: Vec<u32> = held.keys().iter().filter_map(|k| keysyms::keysym(k).ok()).collect();
+    keysyms::MODIFIERS.into_iter().filter(|m| !mine.contains(m)).collect()
 }
 
 pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts on elements only (press #N, type #N, focus #N); pointer and keys need drive mode";
@@ -185,11 +297,210 @@ mod tests {
         assert!(ops(&[PlannedEvent::Unicode { text: "\u{7}".into() }]).is_err());
     }
 
+    /// A `press` line the brain accepted and sent on as the model wrote it is
+    /// posted as the key the brain read: no name is refused after the safety
+    /// gate has passed it, and a Mac key symbol is never typed as a character.
+    #[test]
+    fn key_names_the_brain_accepts_are_pressed_as_that_key() {
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 100.0, 100.0],
+            frame: [100, 100],
+        };
+        for (name, keysym) in [
+            ("pgup", 0xff55),
+            ("page_up", 0xff55),
+            ("pgdn", 0xff56),
+            ("page_down", 0xff56),
+            ("del", 0xffff),
+            ("bksp", 0xff08),
+            ("ret", 0xff0d),
+            ("spacebar", 0x20),
+            ("arrowleft", 0xff51),
+            ("arrowup", 0xff52),
+            ("arrowright", 0xff53),
+            ("arrowdown", 0xff54),
+            ("enter", 0xff0d),
+            ("esc", 0xff1b),
+            ("command", 0xffeb),
+            ("meta", 0xffeb),
+            ("super", 0xffeb),
+            ("win", 0xffeb),
+            ("alt", 0xffe9),
+            ("opt", 0xffe9),
+            ("ctrl", 0xffe3),
+            ("ctl", 0xffe3),
+            ("rightctrl", 0xffe4),
+            ("rightalt", 0xffea),
+            ("rightwin", 0xffec),
+            ("minus", 0x2d),
+            ("plus", 0x2b),
+            ("equal", 0x3d),
+            ("equals", 0x3d),
+            ("comma", 0x2c),
+            ("period", 0x2e),
+            ("slash", 0x2f),
+            ("backslash", 0x5c),
+            ("semicolon", 0x3b),
+            ("quote", 0x27),
+            ("backtick", 0x60),
+            ("grave", 0x60),
+            ("⌘", 0xffeb),
+            ("⌥", 0xffe9),
+            ("⌃", 0xffe3),
+            ("⇧", 0xffe1),
+            ("↩", 0xff0d),
+        ] {
+            let events = plan(&parse(&format!("press {name}")).unwrap(), &map).unwrap();
+            assert_eq!(
+                ops(&events),
+                Ok(vec![Op::Key { keysym, press: true }, Op::Key { keysym, press: false }]),
+                "press {name}"
+            );
+        }
+        // A name the brain does not accept is still refused, never typed.
+        for line in [
+            "press nope",
+            "press fn",
+            "press ctrl+nope",
+            "press pgdown",
+            "hold hyper",
+        ] {
+            let events = plan(&parse(line).unwrap(), &map).unwrap();
+            assert!(ops(&events).unwrap_err().contains("unsupported Linux key"), "{line}");
+        }
+    }
+
     #[test]
     fn background_never_posts_coordinates() {
         let mut i = ElementsOnly;
         let r = i.post(&[PlannedEvent::MouseMove { x: 1.0, y: 1.0 }], Mode::Background, None);
         assert_eq!(r, Err(BACKGROUND_REFUSAL.into()));
         assert!(i.post(&[], Mode::Guide, None).is_err());
+    }
+
+    #[test]
+    fn drive_post_tracks_what_is_held_and_lets_go_of_it() {
+        let mut held = Held::default();
+        let events = vec![
+            PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 50.0, y: 60.0 },
+            PlannedEvent::KeyDown { key: "shift".into() },
+        ];
+        let mut sent = Vec::new();
+        let via = drive_post(&mut held, &events, |e| {
+            sent.push(e.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(via, "hid-events");
+        assert_eq!(sent, events);
+        assert_eq!(held.names(), vec!["shift", "mouse_left"]);
+
+        // A stop moves the held button back to where it went down first.
+        let mut released = Vec::new();
+        let names = release_with(&mut held, Held::let_go_events, |e| {
+            released.push(e.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, vec!["shift", "mouse_left"]);
+        assert!(held.is_empty());
+        assert_eq!(
+            released,
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+                PlannedEvent::MouseUp { button: Button::Left },
+                PlannedEvent::KeyUp { key: "shift".into() },
+            ]
+        );
+        // Nothing held: nothing sent.
+        assert_eq!(
+            release_with(&mut held, Held::release_events, |_| panic!("sent")),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn a_failed_event_lets_go_of_what_already_went_down() {
+        let mut held = Held::default();
+        let events = vec![
+            PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 50.0, y: 60.0 },
+            PlannedEvent::KeyDown { key: "shift".into() },
+        ];
+        let mut sent = Vec::new();
+        let err = drive_post(&mut held, &events, |e| {
+            if matches!(e, PlannedEvent::KeyDown { .. }) {
+                return Err("boom".into());
+            }
+            sent.push(e.clone());
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err, "boom");
+        assert!(held.is_empty());
+        assert_eq!(
+            &sent[3..],
+            &[
+                PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_that_fails_still_tries_the_rest_and_forgets_them() {
+        let mut held = Held::default();
+        held.apply(&PlannedEvent::KeyDown { key: "ctrl".into() });
+        held.apply(&PlannedEvent::KeyDown { key: "shift".into() });
+        let mut tried = 0;
+        let r = release_with(&mut held, Held::release_events, |_| {
+            tried += 1;
+            Err("refused".into())
+        });
+        assert_eq!(r, Err("refused".into()));
+        assert_eq!(tried, 2);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_modifier_check_skips_only_what_the_agent_holds() {
+        let mut held = Held::default();
+        assert_eq!(user_modifiers(&held), keysyms::MODIFIERS.to_vec());
+        held.apply(&PlannedEvent::KeyDown { key: "shift".into() });
+        let shift = keysyms::keysym("shift").unwrap();
+        let left = user_modifiers(&held);
+        assert!(!left.contains(&shift));
+        assert_eq!(left.len(), keysyms::MODIFIERS.len() - 1);
+        assert!(left.contains(&keysyms::keysym("ctrl").unwrap()));
+    }
+
+    #[test]
+    fn mouse_speed_parse_and_ease_out_interpolation() {
+        assert_eq!(MouseSpeed::parse("fast"), Some(MouseSpeed::Fast));
+        assert_eq!(MouseSpeed::parse("Balanced"), Some(MouseSpeed::Balanced));
+        assert_eq!(MouseSpeed::parse("DELIBERATE"), Some(MouseSpeed::Deliberate));
+        assert_eq!(MouseSpeed::parse("turbo"), None);
+
+        let fast = interpolate_motion((0.0, 0.0), (200.0, 100.0), MouseSpeed::Fast);
+        assert_eq!(fast, vec![(200.0, 100.0, 0)]);
+
+        let balanced = interpolate_motion((0.0, 0.0), (200.0, 100.0), MouseSpeed::Balanced);
+        assert!((6..=10).contains(&balanced.len()));
+        assert_eq!(balanced.last().copied(), Some((200.0, 100.0, 0)));
+        assert!(balanced[0].0 > 20.0 && balanced[0].2 == 10);
+
+        let deliberate = interpolate_motion((0.0, 0.0), (400.0, 0.0), MouseSpeed::Deliberate);
+        assert!((14..=20).contains(&deliberate.len()));
+        assert_eq!(deliberate.last().copied(), Some((400.0, 0.0, 0)));
+        // Ease-out makes early steps larger than late steps.
+        let first_dx = deliberate[0].0;
+        let last_dx = deliberate[deliberate.len() - 1].0 - deliberate[deliberate.len() - 2].0;
+        assert!(first_dx > last_dx);
     }
 }

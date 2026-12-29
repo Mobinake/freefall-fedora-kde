@@ -63,6 +63,10 @@ struct PopoverView: View {
         .frame(maxHeight: maximumHeight)
         .fixedSize(horizontal: false, vertical: true)
         .background(P.surface.opacity(Theme.Accessibility.reduceTransparency ? 1 : 0))
+        // Typing goes to the ask field when the box opens, not to a button
+        // (a space pressed the gear); CommandBoxFocus does it in AppKit too.
+        .defaultFocus($askFocused, true)
+        .onAppear { askFocused = true }
     }
 
     private var activity: some View {
@@ -136,7 +140,12 @@ struct PopoverView: View {
     var sending: some View {
         HStack(spacing: 6) {
             Circle().fill(P.canopy).frame(width: 6, height: 6)
-            Text(state.sendingText).font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(state.sendingText).font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
+                if let remote = state.connectedRemoteNote {
+                    Text(remote).font(T.callout).foregroundStyle(P.ink).lineLimit(2)
+                }
+            }
             Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
@@ -236,8 +245,14 @@ struct PopoverView: View {
             Circle().fill(state.live ? P.canopy : P.ink3).frame(width: 6, height: 6)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Live").font(T.label).foregroundStyle(P.ink)
-                Text(state.live ? (state.liveDetail ?? "Listening and watching") : "Talk while it watches and acts")
-                    .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                if !state.live, let error = state.liveError {
+                    // Why Live did not start or stopped (a missing key, a dead proxy, a closed session), kept after it switched off.
+                    Text(error).font(T.caption).foregroundStyle(P.cutaway)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                } else {
+                    Text(state.live ? (state.liveDetail ?? "Listening and watching") : "Talk while it watches and acts")
+                        .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                }
             }
             Spacer()
             Toggle("", isOn: Binding(get: { state.live }, set: { state.setLive($0) }))
@@ -249,7 +264,7 @@ struct PopoverView: View {
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
-            ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
+            ModeSegments(mode: state.modePick, driveAllowed: state.driveConsent)
             Text(BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide
                  ? "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."
                  : state.mode.note).font(T.callout).foregroundStyle(P.ink2)
@@ -345,7 +360,7 @@ struct PopoverView: View {
             }
             ForEach(state.recent) { t in
                 HStack(spacing: 8) {
-                    StepGlyph(status: t.landed ? .done : .failed)
+                    StepGlyph(status: t.historyStatus.glyph)
                     Text(t.title).font(T.body).foregroundStyle(P.ink).lineLimit(1).truncationMode(.middle)
                     Spacer()
                     Text(formatDuration(t.duration)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink3)
@@ -353,6 +368,7 @@ struct PopoverView: View {
                 }
                 .frame(height: 26)
                 .accessibilityElement(children: .combine)
+                .accessibilityValue(t.historyStatus.label)
             }
         }
     }

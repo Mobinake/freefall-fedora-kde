@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from io import BytesIO
+from unittest.mock import AsyncMock
 
 from PIL import Image
 
@@ -11,12 +12,14 @@ import pytest
 
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
+import freefall.server as server
 from freefall.cli import (
     app_selection,
     build_parser,
     doctor_fixes,
     doctor_notes,
     exit_with_app,
+    interpreter_line,
     main,
     selected_key_report,
     serve_notes,
@@ -25,7 +28,6 @@ from freefall.commands import Command, parse_all, parse_line
 from freefall.config import Config
 from freefall.providers import get_provider
 from freefall.providers.fake import DEMO_SCRIPT
-from freefall.server import Hub
 from freefall.server.dispatch import DryRunOnly, WireSink
 from freefall.server.session import HEADER, Session
 
@@ -122,6 +124,26 @@ def test_openai_responses_key(monkeypatch, env):
     else:
         assert cfg.decider == "local"
         assert "NOT set" in report and "needs OPENAI_API_KEY" in notes
+
+
+def test_serve_dictates_with_gemini_when_it_is_the_only_key(monkeypatch):
+    """Onboarding with only a Gemini key used to leave push to talk on the
+    OpenAI default, so every press ended in "Voice needs an API key for OpenAI"."""
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    cfg = Config(provider="gemini:gemini-3.1-flash-lite", decider="local")
+    assert any("using gemini:gemini-3.5-flash-lite" in n for n in serve_notes(cfg))
+    assert cfg.stt == "gemini:gemini-3.5-flash-lite"
+    other = Config(provider="fake:demo", decider="local")  # a Gemini key alone never picks Google for voice
+    serve_notes(other)
+    assert other.stt == "off"  # main: a speech-to-text without its key is off
+    chosen = Config(provider="gemini:gemini-3.1-flash-lite", decider="local", stt="whisper-local")
+    serve_notes(chosen)  # a speech-to-text set on purpose is kept
+    assert chosen.stt == "whisper-local"
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    cfg = Config(provider="gemini:gemini-3.1-flash-lite", decider="local")
+    serve_notes(cfg)
+    assert cfg.stt == Config().stt
 
 
 def test_serve_dictates_with_deepseek_only_when_it_is_the_planner(monkeypatch):
@@ -237,8 +259,9 @@ def test_serve_parser_accepts_provider_flags():
 
 
 def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
-    async def fake_serve(*args, **kwargs):
-        return None
+    async def fake_serve(*args, on_listening=None, **kwargs):
+        if on_listening is not None:
+            on_listening()
 
     monkeypatch.setattr("freefall.server.serve", fake_serve)
     for value in ("off", "none"):
@@ -246,6 +269,48 @@ def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
         assert args.func(args) in (None, 0)
     captured = capsys.readouterr()
     assert "unknown pointer" not in captured.err and captured.out.count("brain listening on") == 2
+
+
+def test_serve_refuses_non_loopback_host_by_default(monkeypatch, capsys):
+    called = []
+
+    async def fake_serve(*args, **kwargs):
+        called.append(args)
+
+    monkeypatch.delenv("FREEFALL_ALLOW_REMOTE_WS", raising=False)
+    monkeypatch.setattr("freefall.server.serve", fake_serve)
+    for host in ("0.0.0.0", "203.0.113.10", "example.com"):
+        args = build_parser().parse_args(["serve", "--host", host, "--provider", "fake:demo", "--decider", "local"])
+        assert args.func(args) == 2
+    captured = capsys.readouterr()
+    assert not called
+    assert "brain listening on" not in captured.out
+    assert "FREEFALL_ALLOW_REMOTE_WS=1" in captured.err
+
+
+def test_serve_allows_loopback_and_explicit_remote_opt_in(monkeypatch, capsys):
+    seen = []
+
+    async def fake_serve(host, port, cfg, **kwargs):
+        seen.append(host)
+
+    monkeypatch.delenv("FREEFALL_ALLOW_REMOTE_WS", raising=False)
+    monkeypatch.setattr("freefall.server.serve", fake_serve)
+    for host in ("127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"):
+        args = build_parser().parse_args(["serve", "--host", host, "--provider", "fake:demo", "--decider", "local"])
+        assert args.func(args) in (None, 0)
+
+    monkeypatch.setenv("FREEFALL_ALLOW_REMOTE_WS", "1")
+    monkeypatch.setenv("FREEFALL_MCP_TOKEN", "t0k3n-" + "Qx9Lm4Tz7Wq2Zr8Vb5Nc1Kd6" + "Ae3Hf")  # remote needs it
+    args = build_parser().parse_args(["serve", "--host", "0.0.0.0", "--provider", "fake:demo", "--decider", "local"])
+    assert args.func(args) in (None, 0)
+    assert seen == ["127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1", "0.0.0.0"]
+
+
+def test_server_serve_enforces_loopback_directly(monkeypatch):
+    monkeypatch.delenv("FREEFALL_ALLOW_REMOTE_WS", raising=False)
+    with pytest.raises(ValueError, match="FREEFALL_ALLOW_REMOTE_WS=1"):
+        asyncio.run(server.serve("0.0.0.0", 0, Config()))
 
 
 def test_demo_script_is_valid_and_harmless():
@@ -269,7 +334,7 @@ def test_demo_runs_end_to_end_in_dry_run():
     """What the app's "Try a dry run" button does, with no key and no network."""
 
     async def run():
-        hub = Hub(Config(provider="fake:demo", decider="local"))
+        hub = server.Hub(Config(provider="fake:demo", decider="local"))
         with socket_dir() as tmp:
             async with ws_connection(hub.websocket, tmp + "/ws") as ws:
                 await _send(ws, "session.create", mode="dry-run", modes=["dry-run"])
@@ -301,8 +366,8 @@ def test_demo_runs_end_to_end_in_dry_run():
 
 
 @asynccontextmanager
-async def _session(cfg, mode):
-    hub = Hub(cfg, owner_token=APP_OWNER_TOKEN)  # the app that started the brain
+async def _session(cfg, mode, *, target_app=None):
+    hub = server.Hub(cfg, owner_token=APP_OWNER_TOKEN)  # the app that started the brain
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await _send(
@@ -311,6 +376,7 @@ async def _session(cfg, mode):
                 mode=mode,
                 modes=["dry-run", "background", "drive"],
                 drive_consent=True,
+                target_app=target_app,
                 **owner_fields(),
             )
             await ws.send(_frame())
@@ -321,11 +387,14 @@ async def _session(cfg, mode):
 
 
 @pytest.mark.parametrize("mode", ["background", "drive"])
-def test_scripted_model_never_acts_outside_dry_run(mode):
-    """Demo picked, Drive allowed: the scripted click and typing must not reach a real app."""
+@pytest.mark.parametrize("target_app", [None, "Notepad"])
+def test_scripted_model_never_acts_outside_dry_run(mode, target_app):
+    """Demo picked, Drive allowed: the scripted click and typing must not reach a real app.
+    A client that shares one app (the Windows client's --private, public #3124) is no exception."""
 
     async def run():
-        async with _session(Config(provider="fake:demo", decider="local"), mode) as (ws, s):
+        cfg = Config(provider="fake:demo", decider="local")
+        async with _session(cfg, mode, target_app=target_app) as (ws, s):
             await _send(ws, "input.text.append", text="hi")
             async with asyncio.timeout(5):
                 while True:
@@ -343,12 +412,33 @@ def test_scripted_model_never_acts_outside_dry_run(mode):
     asyncio.run(run())
 
 
-def test_per_task_scripted_provider_refused_outside_dry_run():
+@pytest.mark.parametrize("target_app", [None, "Notepad"])
+@pytest.mark.parametrize("spec", ["fake:demo", "FAKE: demo", "fake:Demo"])
+def test_per_task_scripted_provider_refused_outside_dry_run(target_app, spec):
     async def run():
-        async with _session(Config(provider="openrouter:some/model", decider="local"), "background") as (_, s):
+        cfg = Config(provider="openrouter:some/model", decider="local")
+        async with _session(cfg, "background", target_app=target_app) as (_, s):
             with pytest.raises(DryRunOnly):
-                await s.call("run_task", text="hi", provider="fake:demo")
+                await s.call("run_task", text="hi", provider=spec)
             assert s.job is None
+
+    asyncio.run(run())
+
+
+def test_demo_override_cannot_send_a_click_after_switching_to_private_background():
+    """The per-line check follows the task's own provider, not the session's."""
+
+    async def run():
+        cfg = Config(provider="fake:fixture", decider="local")
+        async with _session(cfg, "dry-run", target_app="Notepad") as (_, s):
+            sink = s.brain(provider="fake:demo", planning=True).executor
+            await s.call("set_mode", mode="background")
+            s.cmd_id = "c_000000000001"
+            s.request = AsyncMock(return_value={"ok": True})
+            assert await s.ring.wait_first()
+            result = await sink.execute(parse_line("click 640 360"), s.ring.newest())
+            assert result.error == "dry_run_only"
+            s.request.assert_not_awaited()
 
     asyncio.run(run())
 
@@ -365,14 +455,42 @@ def test_scripted_sink_refuses_each_line_outside_dry_run():
 def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
     import errno
 
-    import freefall.server as server
-
     async def busy(*args, **kwargs):
         raise OSError(errno.EADDRINUSE, "address already in use")
 
     monkeypatch.setattr(server, "serve", busy)
     assert main(["serve", "--port", "8799", "--provider", "fake:demo"]) == 2
-    assert "port 8799 is already in use" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "port 8799 is in use by another program" in err and "--port 8800" in err
+
+
+def test_a_port_held_by_another_program_says_so_and_never_listening(monkeypatch, tmp_path, capsys):
+    """#1048: Docker Desktop held 8765, and the brain printed "listening" before it failed."""
+    import socket
+
+    monkeypatch.setattr(server, "socket_path", lambda port: tmp_path / "control.sock")
+    held = socket.socket()
+    held.bind(("127.0.0.1", 0))
+    held.listen(1)
+    port = held.getsockname()[1]
+    try:
+        assert main(["serve", "--port", str(port), "--provider", "fake:demo", "--decider", "local"]) == 2
+    finally:
+        held.close()
+    out, err = capsys.readouterr()
+    assert "listening" not in out and "listening" not in err
+    assert f"port {port} is in use by another program" in err and f"--port {port + 1}" in err
+
+
+def test_bundled_brain_python_needs_no_manifest(tmp_path):
+    # The Windows MSI ships brain/python without the macOS manifest (#1048).
+    prefix = tmp_path / "brain" / "python"
+    line = interpreter_line(str(prefix / "python.exe"), str(prefix), str(prefix))
+    assert "bundled" in line and "not bundled" not in line
+    (tmp_path / "brain").mkdir()
+    (tmp_path / "brain" / "manifest.json").write_text("{}")
+    line = interpreter_line(str(prefix / "python.exe"), str(prefix), str(prefix))
+    assert "bundled in Freefall.app" in line
 
 
 def test_cli_refuses_live_with_scripted_model(capsys):
@@ -389,6 +507,7 @@ def test_cli_live_without_a_terminal_aborts_cleanly(monkeypatch, capsys):
     def fail_run(*args, **kwargs):
         raise AssertionError("_run_async should not be reached without a terminal")
 
+    monkeypatch.setattr("freefall.cli.sys.platform", "darwin")
     monkeypatch.setattr("builtins.input", no_tty)
     monkeypatch.setattr("freefall.cli._run_async", fail_run)
     assert main(["run", "--live", "--provider", "openai:gpt-test", "--text", "hi"]) == 2

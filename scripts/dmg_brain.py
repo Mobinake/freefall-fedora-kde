@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,30 +101,35 @@ def fetch(cache: Path) -> Path:
     dest = cache / RUNTIME["asset"]
     if not dest.exists():
         log(f"downloading {RUNTIME['asset']}")
-        tmp = dest.with_suffix(".part")
-        # macOS curl uses the system trust store (a python.org or pyenv Python
-        # may have no CA bundle); https only, redirects to GitHub's CDN allowed.
-        subprocess.run(
-            [
-                "curl",
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--retry",
-                "2",
-                "-o",
-                str(tmp),
-                RUNTIME_URL,
-            ],
-            check=True,
-        )
-        tmp.rename(dest)
-    got = sha256(dest)
-    if got != RUNTIME["sha256"]:
-        dest.unlink()
-        raise SystemExit(f"error: {RUNTIME['asset']} has SHA-256 {got}, expected {RUNTIME['sha256']}; deleted it")
+        with tempfile.TemporaryDirectory(prefix="runtime-", dir=cache) as scratch:
+            tmp = Path(scratch) / dest.name
+            # macOS curl uses the system trust store (a python.org or pyenv Python
+            # may have no CA bundle); https only, redirects to GitHub's CDN allowed.
+            subprocess.run(
+                [
+                    "curl",
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--retry",
+                    "2",
+                    "-o",
+                    str(tmp),
+                    RUNTIME_URL,
+                ],
+                check=True,
+            )
+            got = sha256(tmp)
+            if got != RUNTIME["sha256"]:
+                raise SystemExit(f"error: {RUNTIME['asset']} has SHA-256 {got}, expected {RUNTIME['sha256']}")
+            tmp.replace(dest)
+    else:
+        got = sha256(dest)
+        if got != RUNTIME["sha256"]:
+            dest.unlink()
+            raise SystemExit(f"error: {RUNTIME['asset']} has SHA-256 {got}, expected {RUNTIME['sha256']}; deleted it")
     log(f"runtime CPython {RUNTIME['python']} ({RUNTIME['release']}) sha256 ok")
     return dest
 
@@ -202,19 +208,54 @@ def pinned(
     return out
 
 
-def parse_lock(text: str) -> dict[str, tuple[str, list[str]]]:
-    """A pip hash lock (`name==version \\` then `--hash=sha256:...` lines):
-    name -> (version, sha256 hashes)."""
+def pin_markers(
+    pyproject: Path,
+    platform: str = "darwin",
+    extras: tuple[str, ...] = BRAIN_EXTRAS,
+    py_minor: str = PY_MINOR,
+) -> dict[str, str]:
+    """name -> pyproject.toml's environment marker, for each pin of the
+    target (runtime, `extras` and build backend) that has one. The lock
+    carries the same markers, so a hashed install on another platform or
+    Python (Linux, 3.14) skips the pins pyproject.toml skips there."""
+    import tomllib
+
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    optional = data["project"].get("optional-dependencies", {})
+    deps = data["build-system"]["requires"] + data["project"]["dependencies"]
+    deps += [d for name in extras for d in optional[name]]
+    marked: dict[str, str] = {}
+    bare = set()
+    for d in deps:
+        if not _for_platform(d, platform, py_minor):
+            continue
+        name = _norm(re.match(r"[A-Za-z0-9_.\-]+", d).group(0))
+        if ";" in d:
+            marked.setdefault(name, " ".join(d.split(";", 1)[1].split()))
+        else:
+            bare.add(name)
+    return {n: m for n, m in marked.items() if n not in bare}
+
+
+_LOCK_REQ = re.compile(r"([A-Za-z0-9_.\-]+)==([A-Za-z0-9_.+\-]+)(?:\s*;\s*(.+?))?")
+
+
+def parse_lock(text: str, markers: dict[str, str] | None = None) -> dict[str, tuple[str, list[str]]]:
+    """A pip hash lock (`name==version[ ; marker] \\` then `--hash=sha256:...`
+    lines): name -> (version, sha256 hashes). Each entry's marker goes into
+    `markers` when given."""
     out: dict[str, tuple[str, list[str]]] = {}
     current = None
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip().rstrip("\\").strip()
         if not line:
             continue
-        m = re.fullmatch(r"([A-Za-z0-9_.\-]+)==([A-Za-z0-9_.+\-]+)", line)
+        m = _LOCK_REQ.fullmatch(line)
         if m:
             current = _norm(m.group(1))
             out[current] = (m.group(2), [])
+            if markers is not None and m.group(3):
+                markers[current] = " ".join(m.group(3).split())
             continue
         h = re.fullmatch(r"--hash=sha256:([0-9a-f]{64})", line)
         if h and current:
@@ -224,8 +265,30 @@ def parse_lock(text: str) -> dict[str, tuple[str, list[str]]]:
     return out
 
 
-def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str], name: str = LOCK.name) -> None:
-    """The lock holds exactly the pins (same versions), each with a hash."""
+def add_markers(text: str, markers: dict[str, str]) -> str:
+    """The lock with each requirement line carrying its pin's marker (and
+    no marker where pyproject.toml has none). Versions and hashes as they were."""
+    lines = []
+    for raw in text.splitlines(keepends=True):
+        m = _LOCK_REQ.fullmatch(raw.split("#", 1)[0].strip().rstrip("\\").strip())
+        if m and not raw.startswith((" ", "\t")):
+            marker = markers.get(_norm(m.group(1)))
+            cont = " \\" if raw.rstrip().endswith("\\") else ""
+            end = raw[len(raw.rstrip("\r\n")) :]
+            raw = f"{m.group(1)}=={m.group(2)}" + (f" ; {marker}" if marker else "") + cont + end
+        lines.append(raw)
+    return "".join(lines)
+
+
+def check_lock(
+    lock: dict[str, tuple[str, list[str]]],
+    pins: dict[str, str],
+    name: str = LOCK.name,
+    markers: dict[str, str] | None = None,
+    want_markers: dict[str, str] | None = None,
+) -> None:
+    """The lock holds exactly the pins (same versions), each with a hash,
+    and with want_markers given, each with pyproject.toml's marker."""
     problems = [
         f"{n}: lock {lock[n][0] if n in lock else 'missing'}, pinned {v}"
         for n, v in pins.items()
@@ -233,6 +296,13 @@ def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str], nam
     ]
     problems += [f"{n}: in the lock but not pinned" for n in lock if n not in pins]
     problems += [f"{n}: no sha256 hash" for n, (_, hashes) in lock.items() if not hashes]
+    if want_markers is not None:
+        have = markers or {}
+        problems += [
+            f"{n}: lock marker {have.get(n) or 'none'}, pyproject.toml {want_markers.get(n) or 'none'}"
+            for n in lock
+            if have.get(n) != want_markers.get(n)
+        ]
     if problems:
         raise SystemExit(
             f"error: {name} does not match pyproject.toml (run: python3 scripts/dmg_brain.py lock): "
@@ -257,11 +327,19 @@ def target_pins(target: str, root: Path = ROOT) -> dict[str, str]:
     )
 
 
+def target_markers(target: str, root: Path = ROOT) -> dict[str, str]:
+    """pyproject.toml's marker for each marked pin of one TARGETS entry."""
+    _, _, platform, extras, minor = TARGETS[target]
+    return pin_markers(root / "pyproject.toml", platform=platform, extras=extras, py_minor=minor)
+
+
 def check_target_lock(target: str, root: Path = ROOT) -> dict[str, str]:
-    """The target's lock file matches its pins; returns the pins."""
+    """The target's lock file matches its pins and their markers; returns the pins."""
     lock_file = root / TARGETS[target][0].relative_to(ROOT)
     pins = target_pins(target, root)
-    check_lock(parse_lock(lock_file.read_text(encoding="utf-8")), pins, lock_file.name)
+    markers: dict[str, str] = {}
+    lock = parse_lock(lock_file.read_text(encoding="utf-8"), markers)
+    check_lock(lock, pins, lock_file.name, markers, target_markers(target, root))
     return pins
 
 
@@ -300,7 +378,11 @@ def write_lock(root: Path = ROOT, target: str = "macos") -> None:
         check=True,
         env=env,
     )
-    check_lock(parse_lock(lock_file.read_text(encoding="utf-8")), pins, lock_file.name)
+    # uv writes the pins for the one target; the markers from pyproject.toml
+    # let the same lock install on Linux or another Python (local-stt < 3.14).
+    marked = add_markers(lock_file.read_text(encoding="utf-8"), target_markers(target, root))
+    lock_file.write_text(marked, encoding="utf-8")
+    check_target_lock(target, root)
     log(f"wrote {lock_file.relative_to(root)} ({len(pins)} packages with hashes)")
 
 
@@ -409,7 +491,14 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
     # setuptools the lock just installed (--no-build-isolation).
     runtime_pins = pinned(root / "pyproject.toml")
     pins = runtime_pins | pinned(root / "pyproject.toml", build=True)
-    check_lock(parse_lock(LOCK.read_text(encoding="utf-8")), pins)
+    lock_marks: dict[str, str] = {}
+    check_lock(
+        parse_lock(LOCK.read_text(encoding="utf-8"), lock_marks),
+        pins,
+        LOCK.name,
+        lock_marks,
+        target_markers("macos", root),
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "PYTHON"))}
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INPUT="1", TMPDIR=str(work))  # scratch stays in the build folder
     common = [

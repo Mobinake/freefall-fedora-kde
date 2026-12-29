@@ -9,13 +9,14 @@ import asyncio
 import json
 import socket
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
+from loopback_http import LoopbackHTTPServer
 
 from freefall import catalog
 from freefall.cli import main
-from freefall.config import Config, load_config
+import freefall.config as config
 from freefall.providers import get_provider
 from freefall.providers.base import Frame, Message, ProviderError, ToolSpec
 from freefall.providers.openai_compatible import is_ollama
@@ -94,7 +95,7 @@ class FakeServer:
             def log_message(self, *a):
                 pass
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
@@ -155,10 +156,10 @@ def tool_call_events(name="click", args='{"x": 120, "y": 340}'):
     )
 
 
-def vercel_cfg(monkeypatch, server) -> Config:
+def vercel_cfg(monkeypatch, server) -> config.Config:
     monkeypatch.setenv("AI_GATEWAY_API_KEY", KEY)
     monkeypatch.setenv("FREEFALL_VERCEL_BASE_URL", server.url + "/v1")
-    return Config()
+    return config.Config()
 
 
 def test_vercel_chat_with_image_and_tool_call_round_trip(offline, server, monkeypatch):
@@ -182,8 +183,8 @@ def test_vercel_chat_with_image_and_tool_call_round_trip(offline, server, monkey
 def test_vercel_needs_a_named_model_and_a_key(monkeypatch):
     monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
     with pytest.raises(ValueError, match="needs a model"):
-        get_provider("vercel:", Config())
-    p = get_provider("vercel:openai/gpt-6-luna", Config())
+        get_provider("vercel:", config.Config())
+    p = get_provider("vercel:openai/gpt-6-luna", config.Config())
     assert p.base_url == "https://ai-gateway.vercel.sh/v1"
     with pytest.raises(ProviderError, match="AI_GATEWAY_API_KEY"):
         collect(p)
@@ -247,6 +248,9 @@ def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monke
     assert code == 0, out
     assert "dry-run" in out and "cmd 1.1  click 40 50" in out and "would post: mouse_move(40.5,50.5)" in out
     assert "result: done after 2 turn(s)" in out and "clicked Apply" in out
+    # The task store and the run log are the temporary ones (public #3181).
+    assert (tmp_path / "tasks.sqlite").is_file()
+    assert list((tmp_path / "runs").glob("*.jsonl"))
     assert len(server.requests) == 2 and KEY not in out
     assert offline == []
 
@@ -307,12 +311,12 @@ VERCEL_BODY = {
 }
 
 
-def catalog_cfg(monkeypatch, server, tmp_path) -> Config:
+def catalog_cfg(monkeypatch, server, tmp_path) -> config.Config:
     monkeypatch.setenv("FREEFALL_OPENROUTER_BASE_URL", server.url + "/api/v1")
     monkeypatch.setenv("FREEFALL_VERCEL_BASE_URL", server.url + "/v1")
     server.routes[("GET", "/api/v1/models")] = lambda _: (200, "application/json", json.dumps(OR_BODY).encode())
     server.routes[("GET", "/v1/models")] = lambda _: (200, "application/json", json.dumps(VERCEL_BODY).encode())
-    return Config(data_dir=str(tmp_path))
+    return config.Config(data_dir=str(tmp_path))
 
 
 def test_catalogs_filter_to_models_that_take_images_and_call_tools(offline, server, monkeypatch, tmp_path):
@@ -365,7 +369,7 @@ def test_catalog_cache_fresh_stale_and_offline_fallback(offline, server, monkeyp
 def test_catalog_with_no_network_and_no_cache_is_a_plain_error(offline, monkeypatch, tmp_path):
     monkeypatch.setenv("FREEFALL_OPENROUTER_BASE_URL", "http://127.0.0.1:9/api/v1")  # discard port: refused
     with pytest.raises(catalog.CatalogError, match="no cached copy"):
-        catalog.load("openrouter", Config(data_dir=str(tmp_path)))
+        catalog.load("openrouter", config.Config(data_dir=str(tmp_path)))
 
 
 def test_models_command_lists_only_qualifying_models(offline, server, monkeypatch, tmp_path, capsys):
@@ -382,6 +386,8 @@ def test_models_command_lists_only_qualifying_models(offline, server, monkeypatc
     data = json.loads(capsys.readouterr().out)
     assert data["vendor"] == "vercel" and [m["id"] for m in data["models"]] == ["openai/gpt-6-luna", "xai/grok-vision"]
     assert all(m["vision"] and m["tools"] for m in data["models"]) and data["source"] == "network"
+    # Both lists came from the loopback server, not a cache from an earlier run.
+    assert [r["path"] for r in server.requests] == ["/api/v1/models", "/v1/models"]
 
 
 def test_committed_tested_list_is_valid():
@@ -391,13 +397,13 @@ def test_committed_tested_list_is_valid():
 
 
 # ------------------------------------------------------------------ Ollama
-def ollama_cfg(server, tmp_path, think_toml: str = "") -> Config:
+def ollama_cfg(server, tmp_path, think_toml: str = "") -> config.Config:
     conf = tmp_path / "c.toml"
     conf.write_text(f'[base_urls]\nollama = "{server.url}/v1"\n' + think_toml)
     server.routes[("POST", "/v1/chat/completions")] = lambda body: sse(
         {"choices": [{"delta": {"content": "click 1 2\n"}}]}
     )
-    return load_config(conf)
+    return config.load_config(conf)
 
 
 def test_ollama_turns_thinking_off_by_default(offline, server, tmp_path):
@@ -424,10 +430,10 @@ def test_ollama_think_config_is_validated(tmp_path):
     conf = tmp_path / "c.toml"
     conf.write_text('[ollama]\nthink = "yes"\n')
     with pytest.raises(ValueError, match="ollama.think"):
-        load_config(conf)
+        config.load_config(conf)
     conf.write_text("[ollama]\nthinking = true\n")
     with pytest.raises(ValueError, match="unknown keys"):
-        load_config(conf)
+        config.load_config(conf)
 
 
 def test_ollama_is_detected_by_spec_or_its_loopback_port():
@@ -438,7 +444,7 @@ def test_ollama_is_detected_by_spec_or_its_loopback_port():
     assert not is_ollama("lmstudio", "http://localhost:1234/v1")
     assert not is_ollama("openai-compatible", "https://example.com:11434/v1")
     # Other compatible servers get no Ollama fields.
-    p = get_provider("lmstudio:qwen", Config())
+    p = get_provider("lmstudio:qwen", config.Config())
     body = p.payload([Message("user", "hi")], [], 10)
     assert "think" not in body and "reasoning_effort" not in body
 
@@ -459,7 +465,7 @@ def test_doctor_lists_the_vercel_key_by_name_only(monkeypatch, capsys):
     monkeypatch.setattr(cli, "voice_check", lambda cfg: ("fake", None))
     monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("none", None))
     monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])  # no real CLI runs
-    monkeypatch.setattr(cli, "load_config", lambda *a, **k: Config(provider="vercel:openai/gpt-6-luna"))
+    monkeypatch.setattr(cli, "load_config", lambda *a, **k: config.Config(provider="vercel:openai/gpt-6-luna"))
     assert main(["doctor"]) == 0
     out = capsys.readouterr().out
     assert "vercel" in out and "found in $AI_GATEWAY_API_KEY" in out and KEY not in out
@@ -483,19 +489,19 @@ def test_cache_dates_are_utc():
 
 def test_reasoning_effort_is_off_unless_configured():
     for spec in ("openai-compatible:m", "lmstudio:m", "vllm:m"):
-        body = get_provider(spec, Config()).payload([Message("user", "hi")], [], 10)
+        body = get_provider(spec, config.Config()).payload([Message("user", "hi")], [], 10)
         assert "reasoning_effort" not in body, spec
 
 
 def test_reasoning_effort_reaches_openai_compatible_servers():
-    cfg = Config(reasoning_effort=" none ")
+    cfg = config.Config(reasoning_effort=" none ")
     for spec in ("openai-compatible:Qwen3.8-Flash-Next-MLX-4bit", "lmstudio:m", "vllm:m"):
         body = get_provider(spec, cfg).payload([Message("user", "hi")], [], 10)
         assert body["reasoning_effort"] == "none" and "think" not in body, spec
 
 
 def test_reasoning_effort_is_never_sent_to_hosted_routers():
-    cfg = Config(reasoning_effort="high")
+    cfg = config.Config(reasoning_effort="high")
     for spec in ("openrouter:qwen/qwen3-vl-8b", "deepseek:deepseek-flash", "vercel:openai/gpt-5"):
         p = get_provider(spec, cfg)
         body = (
@@ -507,27 +513,85 @@ def test_reasoning_effort_is_never_sent_to_hosted_routers():
 
 
 def test_ollama_thinking_off_wins_over_reasoning_effort():
-    body = get_provider("ollama:qwen3-vl:8b", Config(reasoning_effort="high")).payload([Message("user", "hi")], [], 10)
+    body = get_provider("ollama:qwen3-vl:8b", config.Config(reasoning_effort="high")).payload(
+        [Message("user", "hi")], [], 10
+    )
     assert body["reasoning_effort"] == "none" and body["think"] is False
     # With thinking kept on, the configured effort goes out.
-    cfg = Config(reasoning_effort="low", ollama={"think": True})
+    cfg = config.Config(reasoning_effort="low", ollama={"think": True})
     body = get_provider("ollama:qwen3-vl:8b", cfg).payload([Message("user", "hi")], [], 10)
     assert body["reasoning_effort"] == "low" and "think" not in body
 
 
 def test_a_cloned_repo_config_cannot_set_reasoning_effort(tmp_path, monkeypatch, capsys):
-    import freefall.config as config
-
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "none.toml", config.CWD_CONFIG])
     monkeypatch.chdir(repo)
     monkeypatch.delenv("FREEFALL_REASONING_EFFORT", raising=False)
-    (repo / "freefall.toml").write_text('reasoning_effort = "high"\nmax_turns = 7\n', encoding="utf-8")
+    (repo / "freefall.toml").write_text('reasoning_effort = "high"\nring_size = 7\n', encoding="utf-8")
     cfg = config.load_config()
-    assert cfg.reasoning_effort == "" and cfg.max_turns == 7
+    assert cfg.reasoning_effort == "" and cfg.ring_size == 7
     assert "reasoning_effort" in capsys.readouterr().err
     # The user's own config (or --config) and the real environment still set it.
     assert config.load_config(repo / "freefall.toml").reasoning_effort == "high"
     monkeypatch.setenv("FREEFALL_REASONING_EFFORT", "none")
     assert config.load_config().reasoning_effort == "none"
+
+
+@pytest.mark.parametrize("value", ["none", "minimal", "low", "medium", "high", "xhigh", " High ", ""])
+def test_reasoning_effort_accepts_the_known_values(tmp_path, monkeypatch, value):
+    monkeypatch.delenv("FREEFALL_REASONING_EFFORT", raising=False)
+    p = tmp_path / "config.toml"
+    p.write_text(f'reasoning_effort = "{value}"\n', encoding="utf-8")
+    assert config.load_config(p).reasoning_effort == value.strip().lower()
+
+
+OPENAI_PROVIDERS = [
+    'provider = "openai:gpt-6-luna"\n',
+    'provider = "openai-compatible:gpt-6-luna"\n[base_urls]\n"openai-compatible" = "https://api.openai.com/v1"\n',
+]
+
+
+@pytest.mark.parametrize("provider", OPENAI_PROVIDERS, ids=["openai", "compatible-at-openai"])
+@pytest.mark.parametrize("value", ["hihg", "max", "off", "false", "0", "very high"])
+def test_reasoning_effort_rejects_unknown_values_for_openai_at_load(tmp_path, monkeypatch, value, provider):
+    monkeypatch.delenv("FREEFALL_REASONING_EFFORT", raising=False)
+    p = tmp_path / "config.toml"
+    p.write_text(f'reasoning_effort = "{value}"\n{provider}', encoding="utf-8")
+    with pytest.raises(config.ConfigError, match="is not one of OpenAI's values"):
+        config.load_config(p)
+    # The environment is checked the same way.
+    p.write_text(provider, encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [p])
+    monkeypatch.setenv("FREEFALL_REASONING_EFFORT", value)
+    with pytest.raises(config.ConfigError, match="FREEFALL_REASONING_EFFORT"):
+        config.load_config()
+
+
+def test_reasoning_effort_override_is_checked_too(monkeypatch, tmp_path):
+    monkeypatch.delenv("FREEFALL_REASONING_EFFORT", raising=False)
+    p = tmp_path / "config.toml"
+    p.write_text(OPENAI_PROVIDERS[0], encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [p])
+    with pytest.raises(config.ConfigError):
+        config.load_config(overrides={"reasoning_effort": "turbo"})
+    assert config.load_config(overrides={"reasoning_effort": "LOW"}).reasoning_effort == "low"
+
+
+def test_another_servers_own_reasoning_effort_is_sent_with_a_warning(tmp_path, monkeypatch, capsys):
+    # Groq documents reasoning_effort "default" for Qwen 3: not one of
+    # OpenAI's values, but that server takes it. Warn, never refuse.
+    monkeypatch.delenv("FREEFALL_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", raising=False)
+    p = tmp_path / "config.toml"
+    p.write_text(
+        'reasoning_effort = "default"\nprovider = "openai-compatible:qwen/qwen3-32b"\n'
+        '[base_urls]\n"openai-compatible" = "https://api.groq.com/openai/v1"\n',
+        encoding="utf-8",
+    )
+    cfg = config.load_config(p)
+    assert cfg.reasoning_effort == "default"
+    assert "not one of OpenAI's values" in capsys.readouterr().err
+    body = get_provider(cfg.provider, cfg).payload([Message("user", "hi")], [], 10)
+    assert body["reasoning_effort"] == "default"

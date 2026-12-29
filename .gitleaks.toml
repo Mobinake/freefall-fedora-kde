@@ -1,0 +1,16 @@
+[extend]
+useDefault = true
+
+# Synthetic keys used only as fixtures in tests/clients/linux/gui tests.
+[allowlist]
+description = "Fake API keys hardcoded in test fixtures"
+regexes = [
+  '''AIza(?:Test|Sy(?:AliasEnvKey|DirectEnv|GoAwaySecretKey|FileKey|VerifyMeKey))[A-Za-z0-9]*''',
+  '''sk-proj-1234567890''',
+  '''sk-other-1234''',
+  '''sk-or-leak-straddle-1234567890''',
+  '''1234567890abcdef''',
+  '''abcDEF123456''',
+  '''ref987654321''',
+  '''xyz987654321''',
+]

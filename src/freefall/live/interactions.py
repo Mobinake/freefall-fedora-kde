@@ -221,7 +221,7 @@ class GeminiInteractionsBackend:
             try:
                 await old.__aexit__(None, None, None)
             except Exception:
-                pass
+                pass  # why: the old stream is being replaced — its close error must not block the reconnect
         try:
             await self._open()
             await self._send({"event_type": "interaction.connect", "id": self.interaction_id})
@@ -272,7 +272,7 @@ class GeminiInteractionsBackend:
                 try:
                     await self._send({"event_type": "input.audio.append", "data": silence})
                 except Exception:
-                    pass
+                    pass  # why: a failed keep-alive must not end the session — the audio stream reports the loss
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         if not pcm:
@@ -428,13 +428,13 @@ class GeminiInteractionsBackend:
                 async with asyncio.timeout(2):
                     await self._ws.send(json.dumps({"event_type": "interaction.complete"}))
             except Exception:
-                pass
+                pass  # why: the stream may already be closed — teardown continues
         cm, self._cm, self._ws = self._cm, None, None
         if cm is not None:
             try:
                 await cm.__aexit__(None, None, None)
             except Exception:
-                pass
+                pass  # why: teardown must release the remaining state if closing the stream fails
 
 
 def create(model: str, config, **kw) -> GeminiInteractionsBackend:

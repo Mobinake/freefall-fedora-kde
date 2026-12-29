@@ -67,7 +67,7 @@ def test_frame_guard_drops_new_sizes_until_it_learns_their_rects():
 
 
 def test_frames_held_over_two_seconds_trip_the_guard(monkeypatch):
-    import freefall.privacy as privacy
+    from freefall import privacy
 
     now = [100.0]
     monkeypatch.setattr(privacy.time, "monotonic", lambda: now[0])
@@ -80,7 +80,7 @@ def test_frames_held_over_two_seconds_trip_the_guard(monkeypatch):
 
 
 def test_a_passing_frame_resets_the_held_streak(monkeypatch):
-    import freefall.privacy as privacy
+    from freefall import privacy
 
     now = [100.0]
     monkeypatch.setattr(privacy.time, "monotonic", lambda: now[0])
@@ -119,3 +119,29 @@ def test_lit_outside_share_uses_only_pixels_outside_the_box():
     Image.new("RGB", (2, 2), "white").save(b, "JPEG", quality=100)
     # One pixel is inside the (inclusive) box; the other three are all lit.
     assert lit_outside(b.getvalue(), (0, 0, 0, 0)) == pytest.approx(1.0, abs=0.05)
+
+
+def test_learning_no_windows_clears_the_rects_kept_for_that_size():
+    # AX can answer with an empty window list (the app closed or moved away).
+    # That size must be held for fresh rects again, not checked against the
+    # rects learned when the window still existed.
+    g = FrameGuard([[250, 150, 130, 130]], size=(400, 300))
+    assert g(jpeg(app_only))
+    g.learn([400, 300], [])
+    assert not g(jpeg(app_only))
+    assert g.unknown == (400, 300) and not g.tripped
+
+
+def test_learned_empty_rects_override_rects_valid_for_every_size():
+    g = FrameGuard([[250, 150, 130, 130]])  # any_size, as tests build it
+    g.learn([400, 300], [])
+    assert not g(jpeg(app_only)) and g.unknown == (400, 300)
+
+
+def test_fresh_rects_after_an_empty_answer_pass_frames_again():
+    g = FrameGuard([[250, 150, 130, 130]], size=(400, 300))
+    g.learn([400, 300], [])
+    assert not g(jpeg(app_only))
+    g.learn([400, 300], [[250, 150, 130, 130]])
+    assert g.unknown is None
+    assert g(jpeg(app_only)) and not g.tripped

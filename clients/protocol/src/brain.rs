@@ -88,6 +88,18 @@ pub struct InputTextAppend {
     /// not transcribe: handled as speech.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken: Option<bool>,
+    /// True: steer the active task mid-flight without cancelling it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<bool>,
+}
+
+/// Mid-flight live course correction for the active task without cancelling it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InputSteer {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoken: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -141,6 +153,13 @@ pub struct ConfirmReply {
     pub approved: bool,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DriveReply {
+    pub request_id: String,
+    pub approved: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
@@ -158,6 +177,10 @@ pub struct AxFocus {
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_cmd: Option<String>,
+    /// The bundle id of the app the focus was read in (clients with the
+    /// `focus.bundle` capability, the Mac app).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -170,6 +193,10 @@ pub struct ClientState {
     /// The bundle id of the app `frontmost_app` names (macOS), same rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmost_bundle: Option<String>,
+    /// The bundle id of the app a key line would go to now (clients with the
+    /// `focus.bundle` capability, the Mac app).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_bundle: Option<String>,
     pub pointer: Point,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
@@ -259,12 +286,24 @@ pub struct AxElements {
     pub table: String,
     pub frame_seq: u64,
     pub frame: [u32; 2],
+    /// The app the table lists, when the whole screen is shared; left out
+    /// by a client bound to one target app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Whole-screen tables: the `n` of the task target app's elements under
+    /// another app's window (never a click's target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<AxElement>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unchanged: Option<bool>,
+    /// Elements out of view, unnumbered: for the brain's safety gate only
+    /// (`privacy::gate_table`), never a target. Sent with `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offscreen: Option<Vec<AxElement>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -276,6 +315,10 @@ pub struct AxResult {
     pub elements: Vec<AxElement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<[i64; 4]>>,
+    /// Every window that can put something in front of the app (its windows
+    /// on every layer, alerts, system prompts); the replan check reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers: Option<Vec<[i64; 4]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
 }
@@ -368,6 +411,7 @@ pub struct DrawEvent {
 pub enum ClientEvent {
     SessionCreate(SessionCreate),
     InputTextAppend(InputTextAppend),
+    InputSteer(InputSteer),
     InputAudioEnd,
     CommandResults(CommandResults),
     InputNack(InputNack),
@@ -375,6 +419,7 @@ pub enum ClientEvent {
     TaskDismiss(TaskAction),
     TaskFinish(TaskAction),
     ConfirmReply(ConfirmReply),
+    DriveReply(DriveReply),
     ClientState(ClientState),
     FrameMeta(FrameMeta),
     LiveStart(LiveStart),
@@ -406,6 +451,7 @@ impl ClientEvent {
         Ok(match kind {
             ev::SESSION_CREATE => ClientEvent::SessionCreate(d(kind, data)?),
             ev::INPUT_TEXT_APPEND => ClientEvent::InputTextAppend(d(kind, data)?),
+            ev::INPUT_STEER => ClientEvent::InputSteer(d(kind, data)?),
             ev::INPUT_AUDIO_END => d::<Empty>(kind, data).map(|_| ClientEvent::InputAudioEnd)?,
             ev::COMMAND_RESULTS => ClientEvent::CommandResults(d(kind, data)?),
             ev::INPUT_NACK => ClientEvent::InputNack(d(kind, data)?),
@@ -413,6 +459,7 @@ impl ClientEvent {
             ev::TASK_DISMISS => ClientEvent::TaskDismiss(d(kind, data)?),
             ev::TASK_FINISH => ClientEvent::TaskFinish(d(kind, data)?),
             ev::CONFIRM_REPLY => ClientEvent::ConfirmReply(d(kind, data)?),
+            ev::DRIVE_REPLY => ClientEvent::DriveReply(d(kind, data)?),
             ev::CLIENT_STATE => ClientEvent::ClientState(d(kind, data)?),
             ev::FRAME_META => ClientEvent::FrameMeta(d(kind, data)?),
             ev::LIVE_START => ClientEvent::LiveStart(d(kind, data)?),
@@ -433,6 +480,7 @@ impl ClientEvent {
         match self {
             ClientEvent::SessionCreate(_) => ev::SESSION_CREATE,
             ClientEvent::InputTextAppend(_) => ev::INPUT_TEXT_APPEND,
+            ClientEvent::InputSteer(_) => ev::INPUT_STEER,
             ClientEvent::InputAudioEnd => ev::INPUT_AUDIO_END,
             ClientEvent::CommandResults(_) => ev::COMMAND_RESULTS,
             ClientEvent::InputNack(_) => ev::INPUT_NACK,
@@ -440,6 +488,7 @@ impl ClientEvent {
             ClientEvent::TaskDismiss(_) => ev::TASK_DISMISS,
             ClientEvent::TaskFinish(_) => ev::TASK_FINISH,
             ClientEvent::ConfirmReply(_) => ev::CONFIRM_REPLY,
+            ClientEvent::DriveReply(_) => ev::DRIVE_REPLY,
             ClientEvent::ClientState(_) => ev::CLIENT_STATE,
             ClientEvent::FrameMeta(_) => ev::FRAME_META,
             ClientEvent::LiveStart(_) => ev::LIVE_START,

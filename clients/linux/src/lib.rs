@@ -35,8 +35,13 @@
 pub mod atspi;
 pub mod ax;
 pub mod display;
+pub mod eis;
+pub mod evdev_monitor;
+pub mod frames;
 pub mod input;
 pub mod keysyms;
+pub mod kwin_windows;
+pub mod launcher;
 pub mod monitor;
 pub mod pixels;
 pub mod portal;
@@ -49,6 +54,8 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
+pub mod gpu;
+#[cfg(target_os = "linux")]
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
@@ -56,12 +63,19 @@ pub mod pw;
 pub mod x11;
 
 use freefall_client_core::backend::Backends;
-use freefall_client_core::consent::Gate;
+use freefall_client_core::consent::{self, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::runner::{
+    self, Args, ConfirmHandler, FAKE_TARGET, LiveEvent, RunHooks, RunIo, StdinCommand, TaskSignal,
+};
 use freefall_client_core::session::UserMonitor;
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use crate::monitor::{ChannelMonitor, StopMethods};
 
@@ -160,57 +174,414 @@ pub fn with_cause(why: String, cause: Option<String>) -> String {
 pub const MAX_WIDTH_USAGE: &str = "       [--max-width N]  scale screenshots down to at most N px wide (default 1920; \
      1280 helps a slow model on this computer, public #1225)";
 
+/// Structured real-time output flag for GUI launchers.
+pub const EVENTS_JSON_USAGE: &str =
+    "       [--events-json]  emit one JSON event object per line on stdout (diagnostics on stderr)";
+
+/// Interactive stdin control flag for GUI launchers.
+pub const CONFIRM_STDIN_USAGE: &str =
+    "       [--confirm-stdin]  read consent/confirm/stop JSONL commands from stdin (fail-closed)";
+
+/// Opt-in Drive mode consent flag for GUI launchers (requires `--confirm-stdin`).
+pub const DRIVE_CONSENT_USAGE: &str =
+    "       [--drive-consent]  allow --mode drive with interactive consent (requires --confirm-stdin)";
+
+/// Persistent multi-turn live session flag for GUI launchers.
+pub const STDIN_TASKS_USAGE: &str = "       [--stdin-tasks]  keep one session open for task/cancel/quit JSONL commands (requires --events-json and --confirm-stdin)";
+
+/// Pointer speed preset flag for drive mode.
+pub const MOUSE_SPEED_USAGE: &str =
+    "       [--mouse-speed fast|balanced|deliberate]  pointer motion speed in drive mode (default fast)";
+
+/// Opt-in Wayland physical input takeover and double-Esc monitor flag.
+pub const EVDEV_TAKEOVER_USAGE: &str =
+    "       [--evdev-takeover]  watch physical /dev/input/event* on Wayland for user takeover and Esc twice (opt-in)";
+
+/// Enable overlay drawing capability (`draw`) and emit overlay JSONL events.
+pub const ENABLE_DRAW_USAGE: &str =
+    "       [--enable-draw]     advertise the `draw` capability and emit overlay draw events";
+
 /// `freefall-linux stop`, after the flags in `--help`.
 pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on any desktop (or kill -USR1 <pid>)";
 
 /// Smallest and largest `--max-width`.
 pub const MAX_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 320..=7680;
 
+/// Linux-specific CLI flags stripped before `runner::parse_args`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinuxFlags {
+    pub max_width: Option<u32>,
+    pub events_json: bool,
+    pub confirm_stdin: bool,
+    pub drive_consent: bool,
+    pub stdin_tasks: bool,
+    pub mouse_speed: input::MouseSpeed,
+    pub evdev_takeover: bool,
+    pub enable_draw: bool,
+}
+
+/// Take Linux-specific flags (`--max-width N`, `--events-json`,
+/// `--confirm-stdin`, `--drive-consent`, `--stdin-tasks`, `--mouse-speed ...`)
+/// out of `args` before passing the rest to the shared parser.
+pub fn take_linux_flags(args: Vec<String>) -> Result<(Vec<String>, LinuxFlags), String> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut flags = LinuxFlags::default();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--max-width" => {
+                let value = it.next().ok_or("--max-width needs a value")?;
+                let w: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|w| MAX_WIDTH_RANGE.contains(w))
+                    .ok_or_else(|| {
+                        format!(
+                            "--max-width must be a number from {} to {}",
+                            MAX_WIDTH_RANGE.start(),
+                            MAX_WIDTH_RANGE.end()
+                        )
+                    })?;
+                flags.max_width = Some(w);
+            }
+            "--mouse-speed" => {
+                let value = it.next().ok_or("--mouse-speed needs a value")?;
+                flags.mouse_speed =
+                    input::MouseSpeed::parse(&value).ok_or("--mouse-speed must be fast, balanced, or deliberate")?;
+            }
+            "--events-json" => flags.events_json = true,
+            "--confirm-stdin" => flags.confirm_stdin = true,
+            "--drive-consent" => flags.drive_consent = true,
+            "--stdin-tasks" => flags.stdin_tasks = true,
+            "--evdev-takeover" => flags.evdev_takeover = true,
+            "--enable-draw" => flags.enable_draw = true,
+            _ => rest.push(arg),
+        }
+    }
+    Ok((rest, flags))
+}
+
+/// Validate cross-flag safety requirements for Linux GUI launcher flags.
+pub fn validate_linux_flags(flags: &LinuxFlags) -> Result<(), String> {
+    if flags.drive_consent && !flags.confirm_stdin {
+        return Err("--drive-consent requires --confirm-stdin".into());
+    }
+    if flags.stdin_tasks && (!flags.events_json || !flags.confirm_stdin) {
+        return Err("--stdin-tasks requires both --events-json and --confirm-stdin".into());
+    }
+    Ok(())
+}
+
 /// Take `--max-width N` out of the arguments (the shared parser does not know
 /// it): the rest, and the width when given.
 pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), String> {
-    let mut rest = Vec::with_capacity(args.len());
-    let mut width = None;
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        if arg != "--max-width" {
-            rest.push(arg);
-            continue;
+    let (rest, flags) = take_linux_flags(args)?;
+    Ok((rest, flags.max_width))
+}
+
+#[derive(Default)]
+struct StdinState {
+    consent: Option<bool>,
+    confirms: VecDeque<(String, bool)>,
+    tasks: VecDeque<TaskSignal>,
+    stop: bool,
+    quit: bool,
+    closed: bool,
+    invalid_seq: u64,
+}
+
+impl StdinState {
+    /// Apply one decoded line. Returns `true` when the line asked to stop.
+    fn feed_line(&mut self, line: &str) -> Result<bool, String> {
+        match runner::parse_stdin_command(line) {
+            Ok(StdinCommand::Consent { approved }) => {
+                self.consent = Some(approved);
+                Ok(false)
+            }
+            Ok(StdinCommand::Confirm { confirm_id, approved }) => {
+                self.confirms.push_back((confirm_id, approved));
+                Ok(false)
+            }
+            Ok(StdinCommand::Task { text, queue }) => {
+                let sig = if queue {
+                    TaskSignal::TaskQueued(text)
+                } else {
+                    TaskSignal::Task(text)
+                };
+                self.tasks.push_back(sig);
+                Ok(false)
+            }
+            Ok(StdinCommand::Steer { text }) => {
+                self.tasks.push_back(TaskSignal::Steer(text));
+                Ok(false)
+            }
+            Ok(StdinCommand::LiveStart { provider, speak }) => {
+                self.tasks.push_back(TaskSignal::LiveStart { provider, speak });
+                Ok(false)
+            }
+            Ok(StdinCommand::LiveStop) => {
+                self.tasks.push_back(TaskSignal::LiveStop);
+                Ok(false)
+            }
+            Ok(StdinCommand::AudioChunk { pcm_b64 }) => {
+                self.tasks.push_back(TaskSignal::AudioChunk { pcm_b64 });
+                Ok(false)
+            }
+            Ok(StdinCommand::Cancel) => {
+                self.tasks.push_back(TaskSignal::Cancel);
+                Ok(false)
+            }
+            Ok(StdinCommand::Quit) => {
+                self.quit = true;
+                self.tasks.push_back(TaskSignal::Quit);
+                Ok(false)
+            }
+            Ok(StdinCommand::Stop) => {
+                self.stop = true;
+                Ok(true)
+            }
+            Err(err) => {
+                self.invalid_seq += 1;
+                Err(err)
+            }
         }
-        let value = it.next().ok_or("--max-width needs a value")?;
-        let w: u32 = value
-            .parse()
-            .ok()
-            .filter(|w| MAX_WIDTH_RANGE.contains(w))
-            .ok_or_else(|| {
-                format!(
-                    "--max-width must be a number from {} to {}",
-                    MAX_WIDTH_RANGE.start(),
-                    MAX_WIDTH_RANGE.end()
-                )
-            })?;
-        width = Some(w);
     }
-    Ok((rest, width))
+
+    fn take_task_signal(&mut self) -> TaskSignal {
+        if let Some(sig) = self.tasks.pop_front() {
+            return sig;
+        }
+        if self.closed {
+            return TaskSignal::Eof;
+        }
+        TaskSignal::None
+    }
+
+    fn take_consent(&mut self, start_invalid: u64) -> Option<bool> {
+        if self.stop || self.quit || self.invalid_seq != start_invalid {
+            return Some(false);
+        }
+        if let Some(approved) = self.consent.take() {
+            return Some(approved);
+        }
+        self.closed.then_some(false)
+    }
+
+    fn take_confirm(&mut self, confirm_id: &str, start_invalid: u64) -> Option<bool> {
+        if self.stop || self.quit || self.invalid_seq != start_invalid {
+            return Some(false);
+        }
+        if let Some((id, approved)) = self.confirms.pop_front() {
+            return Some(id == confirm_id && approved);
+        }
+        self.closed.then_some(false)
+    }
+}
+
+#[derive(Clone)]
+struct StdinControl {
+    shared: Arc<(Mutex<StdinState>, Condvar)>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl StdinControl {
+    fn spawn(stop_tx: mpsc::Sender<monitor::Signal>) -> Self {
+        let shared = Arc::new((Mutex::new(StdinState::default()), Condvar::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let reader_shared = shared.clone();
+        let reader_flag = stop_flag.clone();
+        let _ = std::thread::Builder::new()
+            .name("freefall-stdin-ctl".into())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                let mut reader = stdin.lock();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => {
+                            let (lock, cv) = &*reader_shared;
+                            if let Ok(mut state) = lock.lock() {
+                                state.closed = true;
+                                cv.notify_all();
+                            }
+                            break;
+                        }
+                        Ok(_) => {
+                            if line.trim().is_empty() {
+                                continue;
+                            }
+                            let (lock, cv) = &*reader_shared;
+                            let mut should_stop = false;
+                            if let Ok(mut state) = lock.lock() {
+                                match state.feed_line(&line) {
+                                    Ok(stop) => should_stop = stop,
+                                    Err(err) => eprintln!("warning: ignoring invalid stdin command: {err}"),
+                                }
+                                cv.notify_all();
+                            }
+                            if should_stop {
+                                reader_flag.store(true, Ordering::Release);
+                                let _ = stop_tx.send(monitor::Signal::Stop);
+                            }
+                        }
+                    }
+                }
+            });
+        StdinControl { shared, stop_flag }
+    }
+
+    fn wait_consent(&self, idle: &mut dyn FnMut()) -> bool {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut state) = lock.lock() else {
+            return false;
+        };
+        let start_invalid = state.invalid_seq;
+        loop {
+            if let Some(approved) = state.take_consent(start_invalid) {
+                return approved;
+            }
+            let (guard, timeout) = match cv.wait_timeout(state, Duration::from_millis(250)) {
+                Ok(res) => res,
+                Err(_) => return false,
+            };
+            if timeout.timed_out() {
+                drop(guard);
+                idle();
+                state = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return false,
+                };
+            } else {
+                state = guard;
+            }
+        }
+    }
+
+    fn wait_confirm(&self, confirm_id: &str, countdown_s: f64) -> bool {
+        let secs = if countdown_s.is_finite() {
+            countdown_s.clamp(0.0, 300.0)
+        } else {
+            0.0
+        };
+        let deadline = Instant::now() + Duration::from_secs_f64(secs);
+        let (lock, cv) = &*self.shared;
+        let Ok(mut state) = lock.lock() else {
+            return false;
+        };
+        let start_invalid = state.invalid_seq;
+        loop {
+            if let Some(approved) = state.take_confirm(confirm_id, start_invalid) {
+                return approved;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            state = match cv.wait_timeout(state, remaining) {
+                Ok((mut guard, timeout)) => {
+                    if timeout.timed_out() {
+                        return guard.take_confirm(confirm_id, start_invalid).unwrap_or(false);
+                    }
+                    guard
+                }
+                Err(_) => return false,
+            };
+        }
+    }
+
+    fn consent_gate(&self, yes: bool, sharing: String) -> Gate {
+        let ctl = self.clone();
+        Gate::new(
+            consent::default_path(),
+            yes,
+            Box::new(move |_, idle| Some(if ctl.wait_consent(idle) { "y" } else { "n" }.to_string())),
+        )
+        .sharing(sharing)
+    }
+
+    fn confirm_handler(&self) -> ConfirmHandler {
+        let ctl = self.clone();
+        Box::new(move |req| ctl.wait_confirm(&req.confirm_id, req.countdown_s))
+    }
+
+    fn task_source(&self) -> Box<dyn FnMut() -> TaskSignal> {
+        let ctl = self.clone();
+        Box::new(move || {
+            let (lock, _) = &*ctl.shared;
+            let Ok(mut state) = lock.lock() else {
+                return TaskSignal::Eof;
+            };
+            state.take_task_signal()
+        })
+    }
+
+    fn stop_reason(&self) -> Box<dyn Fn() -> &'static str> {
+        let flag = self.stop_flag.clone();
+        Box::new(move || {
+            if flag.load(Ordering::Acquire) {
+                "stopped via stdin"
+            } else {
+                "Esc pressed twice"
+            }
+        })
+    }
+}
+
+fn emit_json(ev: &LiveEvent) {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = writeln!(out, "{}", ev.to_json_line());
+    let _ = out.flush();
 }
 
 /// Run against the brain with the real Linux backends.
-pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
-    let real = real_backends(a.mode, a.private.as_deref())?;
+pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+    run_real_with_io(
+        a,
+        RunIo::default(),
+        None,
+        None,
+        input::MouseSpeed::default(),
+        false,
+        output,
+    )
+}
+
+fn run_real_with_io(
+    a: &Args,
+    io: RunIo,
+    stdin_ctl: Option<&StdinControl>,
+    stdin_monitor: Option<ChannelMonitor>,
+    mouse_speed: input::MouseSpeed,
+    evdev_takeover: bool,
+    mut output: impl FnMut(String),
+) -> Result<(), String> {
+    let real = real_backends_with_options(a.mode, a.private.as_deref(), mouse_speed, evdev_takeover)?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
         output(line);
     }
+    // Check desktop stop methods before adding stdin stop so --confirm-stdin
+    // never weakens the acting-mode stop requirement.
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
+    let monitor = match stdin_monitor {
+        Some(sm) => ChannelMonitor::join(vec![monitor, sm]).expect("joining two monitors"),
+        None => monitor,
+    };
+    let consent = match stdin_ctl {
+        Some(ctl) => ctl.consent_gate(a.yes, disclosure(a, &real.stops)),
+        None => Gate::terminal(a.yes).sharing(disclosure(a, &real.stops)),
+    };
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a, &real.stops))),
+        consent: Some(consent),
         owner_token: None,
     };
-    runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
+    runner::run_with_io(CLIENT_NAME, a, real.backends, hooks, io, output)
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
@@ -222,42 +593,139 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("stop") {
-        return stop_command(&args[1..], stopfile::default_path(), &mut |line| println!("{line}"));
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("stop") {
+        return stop_command(&raw_args[1..], stopfile::default_path(), &mut |line| println!("{line}"));
     }
-    let (args, max_width) = match take_max_width(args) {
+    let want_json_on_early_err = raw_args.iter().any(|a| a == "--events-json");
+    let (args, flags) = match take_linux_flags(raw_args) {
         Ok(split) => split,
         Err(e) => {
             eprintln!("{e}");
-            return 2;
-        }
-    };
-    if let Some(width) = max_width {
-        pixels::set_frame_width(width);
-    }
-    let a = match runner::parse_args(&args) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            if e.starts_with("usage:") || e.contains("\nusage:") {
-                eprintln!("{MAX_WIDTH_USAGE}");
-                eprintln!("{STOP_USAGE}");
+            if want_json_on_early_err {
+                emit_json(&LiveEvent::Error { code: None, message: e });
+                emit_json(&LiveEvent::Done { exit_code: 2 });
             }
             return 2;
         }
     };
-    let print = |line: String| println!("{line}");
-    // A run without --text only checks the connection: it builds no screen
-    // backend at all (on Wayland that would open the screen-share dialog and
-    // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
-        let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
-    } else {
-        run_real(&a, print)
+    if !args.iter().any(|x| x == "--help" || x == "-h")
+        && let Err(e) = validate_linux_flags(&flags)
+    {
+        eprintln!("{e}");
+        if flags.events_json {
+            emit_json(&LiveEvent::Error { code: None, message: e });
+            emit_json(&LiveEvent::Done { exit_code: 2 });
+        }
+        return 2;
+    }
+    if let Some(width) = flags.max_width {
+        pixels::set_frame_width(width);
+    }
+    let allow_drive = flags.drive_consent && flags.confirm_stdin;
+    let mut a = match runner::parse_args_with_options(&args, allow_drive) {
+        Ok(a) => a,
+        Err(e) if e == runner::USAGE => {
+            println!("{e}");
+            println!("{MAX_WIDTH_USAGE}");
+            println!("{EVENTS_JSON_USAGE}");
+            println!("{CONFIRM_STDIN_USAGE}");
+            println!("{DRIVE_CONSENT_USAGE}");
+            println!("{STDIN_TASKS_USAGE}");
+            println!("{MOUSE_SPEED_USAGE}");
+            println!("{EVDEV_TAKEOVER_USAGE}");
+            println!("{ENABLE_DRAW_USAGE}");
+            println!("{STOP_USAGE}");
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            let is_help = e.starts_with("usage:") || e.contains("\nusage:");
+            if is_help {
+                eprintln!("{MAX_WIDTH_USAGE}");
+                eprintln!("{EVENTS_JSON_USAGE}");
+                eprintln!("{CONFIRM_STDIN_USAGE}");
+                eprintln!("{DRIVE_CONSENT_USAGE}");
+                eprintln!("{STDIN_TASKS_USAGE}");
+                eprintln!("{MOUSE_SPEED_USAGE}");
+                eprintln!("{EVDEV_TAKEOVER_USAGE}");
+                eprintln!("{ENABLE_DRAW_USAGE}");
+                eprintln!("{STOP_USAGE}");
+            }
+            if flags.events_json {
+                emit_json(&LiveEvent::Error { code: None, message: e });
+                emit_json(&LiveEvent::Done { exit_code: 2 });
+            }
+            return 2;
+        }
     };
-    runner::exit_code(result)
+    a.drive_consent = allow_drive;
+    a.stdin_tasks = flags.stdin_tasks;
+    let saw_error = Arc::new(AtomicBool::new(false));
+    let mut io = RunIo {
+        enable_draw: flags.enable_draw,
+        ..RunIo::default()
+    };
+    if flags.events_json {
+        let saw_error = saw_error.clone();
+        io.events = Some(Box::new(move |ev| {
+            if matches!(ev, LiveEvent::Error { .. }) {
+                saw_error.store(true, Ordering::Release);
+            }
+            emit_json(&ev);
+        }));
+    }
+    let (stdin_ctl, stdin_monitor) = if flags.confirm_stdin {
+        let (monitor, tx) = ChannelMonitor::new();
+        let ctl = StdinControl::spawn(tx);
+        io.confirm = Some(ctl.confirm_handler());
+        io.stop_reason = Some(ctl.stop_reason());
+        if flags.stdin_tasks {
+            io.task_source = Some(ctl.task_source());
+        }
+        (Some(ctl), Some(monitor))
+    } else {
+        (None, None)
+    };
+    let print = |line: String| {
+        if flags.events_json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
+    // A bare run (no --text and no --stdin-tasks) only checks the connection:
+    // it builds no screen backend at all (on Wayland that would open the
+    // screen-share dialog and a PipeWire stream), so the fake ones stand in.
+    let result = if a.fake || (a.text.is_none() && !a.stdin_tasks) {
+        let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
+        let mut hooks = RunHooks::fake();
+        if let Some(monitor) = stdin_monitor {
+            hooks.user_events = user_monitor(monitor);
+        }
+        runner::run_with_io(CLIENT_NAME, &a, backends, hooks, io, print)
+    } else {
+        run_real_with_io(
+            &a,
+            io,
+            stdin_ctl.as_ref(),
+            stdin_monitor,
+            flags.mouse_speed,
+            flags.evdev_takeover,
+            print,
+        )
+    };
+    let err_msg = result.as_ref().err().cloned();
+    let code = runner::exit_code(result);
+    if flags.events_json {
+        if let Some(message) = err_msg
+            && !saw_error.load(Ordering::Acquire)
+        {
+            emit_json(&LiveEvent::Error { code: None, message });
+        }
+        emit_json(&LiveEvent::Done { exit_code: code });
+    }
+    code
 }
 
 /// `freefall-linux stop`: ask the running client to stop everything, from
@@ -289,13 +757,33 @@ pub fn stop_command(rest: &[String], path: Option<std::path::PathBuf>, output: &
 
 /// The Linux backends for this session.
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    real_backends_with_options(mode, private, input::MouseSpeed::default(), false)
+}
+
+/// The Linux backends for this session with an explicit pointer speed preset.
+pub fn real_backends_with_speed(
+    mode: Mode,
+    private: Option<&str>,
+    mouse_speed: input::MouseSpeed,
+) -> Result<Real, String> {
+    real_backends_with_options(mode, private, mouse_speed, false)
+}
+
+/// The Linux backends for this session with explicit pointer speed and opt-in
+/// Wayland evdev physical takeover flags.
+pub fn real_backends_with_options(
+    mode: Mode,
+    private: Option<&str>,
+    mouse_speed: input::MouseSpeed,
+    evdev_takeover: bool,
+) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, mouse_speed, evdev_takeover)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private);
+        let _ = (mode, private, mouse_speed, evdev_takeover);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
@@ -303,13 +791,49 @@ pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use freefall_client_core::backend::{Accessibility, AxAction, Input};
+    use freefall_client_core::backend::{Accessibility, AxAction, Input, Launcher};
+    use freefall_client_core::plan::PlannedEvent;
     use freefall_client_core::privacy::{AxNode, ProcessProbe};
     use freefall_client_core::protocol::AxElement;
 
     use crate::display::{self, DisplayServer};
     use crate::proc::ProcProbe;
     use crate::target::{self, Candidate};
+
+    /// Decorates any Linux `Input` backend with the shell-free desktop/URL launcher.
+    struct LaunchableInput {
+        inner: Box<dyn Input>,
+        launcher: Box<dyn Launcher>,
+    }
+
+    impl Input for LaunchableInput {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn supports_open(&self) -> bool {
+            true
+        }
+        fn open_target(&mut self, target: &str) -> Result<Option<String>, String> {
+            self.launcher.open(target).map(Some)
+        }
+        fn post(
+            &mut self,
+            events: &[PlannedEvent],
+            mode: Mode,
+            target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            self.inner.post(events, mode, target)
+        }
+        fn held(&self) -> Vec<String> {
+            self.inner.held()
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            self.inner.release_all()
+        }
+        fn let_go(&mut self) -> Result<Vec<String>, String> {
+            self.inner.let_go()
+        }
+    }
 
     /// How long `--private NAME` waits for the app to register on the AT-SPI
     /// bus after `DbusSource::connect` turned accessibility on, and how often
@@ -332,19 +856,27 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    pub fn build(
+        mode: Mode,
+        private: Option<&str>,
+        mouse_speed: input::MouseSpeed,
+        evdev_takeover: bool,
+    ) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (keys_monitor, tx) = ChannelMonitor::new();
         let mut stops = StopMethods::default();
         let mut monitors = Vec::new();
-        // AT-SPI only in Private mode: full screen reads no app's tree, so it
-        // neither connects to the accessibility bus nor turns it on.
+        // AT-SPI is required in Private mode. In full-screen Drive mode, try
+        // connecting in focus-only mode so password-field detection works
+        // without reading full application trees; fall back to NoAccessibility
+        // (fail-closed) when the bus is unavailable.
         let mut atspi = match private {
             Some(_) => Some(
                 atspi_dbus::DbusSource::connect()
                     .map_err(|err| format!("Private mode needs the AT-SPI bus (at-spi2-core): {err}"))?,
             ),
+            None if mode == Mode::Drive => atspi_dbus::DbusSource::connect().ok(),
             None => None,
         };
         match server {
@@ -361,7 +893,10 @@ mod linux {
                 };
                 let capture = x11::X11Capture::new(x, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(x11::XTestInput::new(x11::X11::connect()?)?)
+                    Box::new(LaunchableInput {
+                        inner: Box::new(x11::XTestInput::new(x11::X11::connect()?)?),
+                        launcher: Box::new(launcher::LinuxLauncher),
+                    })
                 } else {
                     Box::new(input::ElementsOnly)
                 };
@@ -377,7 +912,7 @@ mod linux {
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(atspi, private.is_some()),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -397,11 +932,18 @@ mod linux {
                 // The window token is kept per --private name (`restore`).
                 let window_for = private.filter(|_| target.is_some());
                 let mut session = portal_dbus::Portal::connect()?.start(window_for, mode == Mode::Drive)?;
-                let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
+                let frames = frame_source(
+                    session.fd.take().ok_or("no PipeWire remote")?,
+                    &session.stream,
+                    target.is_some(),
+                )?;
                 let session = std::rc::Rc::new(session);
-                let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
+                let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(portal_dbus::RemoteInput::new(session))
+                    Box::new(LaunchableInput {
+                        inner: Box::new(portal_dbus::RemoteInput::new(session, target.is_some(), mouse_speed)),
+                        launcher: Box::new(launcher::LinuxLauncher),
+                    })
                 } else {
                     Box::new(input::ElementsOnly)
                 };
@@ -415,12 +957,22 @@ mod linux {
                     }
                     Err(err) => stops.missing.push(format!("the stop shortcut: {err}")),
                 }
+                if evdev_takeover {
+                    let (evdev_monitor, evdev_tx) = ChannelMonitor::new();
+                    match evdev_monitor::start_monitor(evdev_tx) {
+                        Ok(()) => {
+                            stops.esc_twice = true;
+                            monitors.push(evdev_monitor);
+                        }
+                        Err(err) => stops.missing.push(format!("physical takeover (evdev): {err}")),
+                    }
+                }
                 add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);
                 let (monitor, monitor_error) = joined(monitors, &stops);
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(atspi, private.is_some()),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -433,10 +985,11 @@ mod linux {
         }
     }
 
-    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
-        match atspi {
-            Some(src) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
-            None => Box::new(NoAccessibility),
+    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>, is_private: bool) -> Box<dyn Accessibility> {
+        match (atspi, is_private) {
+            (Some(src), true) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
+            (Some(src), false) => Box::new(ax::AtspiActiveWindow::new(src, Box::new(ProcProbe))),
+            (None, _) => Box::new(NoAccessibility),
         }
     }
 
@@ -456,14 +1009,16 @@ mod linux {
     fn frame_source(
         fd: zbus::zvariant::OwnedFd,
         stream: &crate::portal::Stream,
+        private: bool,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
-        Ok(Box::new(pw::PipeWireFrames::start(fd, stream)?))
+        Ok(Box::new(pw::PipeWireFrames::start(fd, stream, private)?))
     }
 
     #[cfg(not(feature = "pipewire"))]
     fn frame_source(
         _fd: zbus::zvariant::OwnedFd,
         _stream: &crate::portal::Stream,
+        _private: bool,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
         Err("this build has no PipeWire support (Wayland capture); rebuild with --features pipewire".into())
     }
@@ -503,6 +1058,186 @@ mod tests {
             assert!(take_max_width(s(bad)).is_err(), "{bad:?}");
         }
         assert!(MAX_WIDTH_USAGE.contains("--max-width"));
+    }
+
+    #[test]
+    fn linux_flags_strip_events_json_and_confirm_stdin() {
+        let (rest, flags) = take_linux_flags(s(&[
+            "--events-json",
+            "--mode",
+            "guide",
+            "--confirm-stdin",
+            "--drive-consent",
+            "--stdin-tasks",
+            "--max-width",
+            "1280",
+            "--mouse-speed",
+            "balanced",
+            "--evdev-takeover",
+            "--enable-draw",
+            "--text",
+            "hi",
+        ]))
+        .unwrap();
+        assert_eq!(rest, s(&["--mode", "guide", "--text", "hi"]));
+        assert_eq!(
+            flags,
+            LinuxFlags {
+                max_width: Some(1280),
+                events_json: true,
+                confirm_stdin: true,
+                drive_consent: true,
+                stdin_tasks: true,
+                mouse_speed: input::MouseSpeed::Balanced,
+                evdev_takeover: true,
+                enable_draw: true,
+            }
+        );
+        assert!(validate_linux_flags(&flags).is_ok());
+        assert!(runner::parse_args(&rest).is_ok());
+        assert!(take_linux_flags(s(&["--mouse-speed", "deliberate"])).is_ok());
+        assert!(take_linux_flags(s(&["--mouse-speed", "turbo"])).is_err());
+        assert!(take_linux_flags(s(&["--mouse-speed"])).is_err());
+        let (rest, flags) = take_linux_flags(s(&["--fake"])).unwrap();
+        assert_eq!(rest, s(&["--fake"]));
+        assert_eq!(flags, LinuxFlags::default());
+        assert!(EVENTS_JSON_USAGE.contains("--events-json"));
+        assert!(CONFIRM_STDIN_USAGE.contains("--confirm-stdin"));
+        assert!(DRIVE_CONSENT_USAGE.contains("--drive-consent"));
+        assert!(STDIN_TASKS_USAGE.contains("--stdin-tasks"));
+        assert!(MOUSE_SPEED_USAGE.contains("--mouse-speed"));
+        assert!(EVDEV_TAKEOVER_USAGE.contains("--evdev-takeover"));
+    }
+
+    #[test]
+    fn drive_consent_and_stdin_tasks_fail_closed_without_required_flags() {
+        let no_confirm = LinuxFlags {
+            drive_consent: true,
+            ..LinuxFlags::default()
+        };
+        assert!(
+            validate_linux_flags(&no_confirm)
+                .unwrap_err()
+                .contains("--confirm-stdin")
+        );
+
+        let with_confirm = LinuxFlags {
+            drive_consent: true,
+            confirm_stdin: true,
+            ..LinuxFlags::default()
+        };
+        assert!(validate_linux_flags(&with_confirm).is_ok());
+        let mut a = runner::parse_args_with_options(&s(&["--mode", "drive"]), true).unwrap();
+        a.drive_consent = with_confirm.drive_consent && with_confirm.confirm_stdin;
+        assert_eq!(a.mode, Mode::Drive);
+        assert!(a.drive_consent);
+        assert!(runner::parse_args(&s(&["--mode", "drive"])).is_err());
+
+        for missing in [
+            LinuxFlags {
+                stdin_tasks: true,
+                events_json: true,
+                confirm_stdin: false,
+                ..LinuxFlags::default()
+            },
+            LinuxFlags {
+                stdin_tasks: true,
+                events_json: false,
+                confirm_stdin: true,
+                ..LinuxFlags::default()
+            },
+            LinuxFlags {
+                stdin_tasks: true,
+                events_json: false,
+                confirm_stdin: false,
+                ..LinuxFlags::default()
+            },
+        ] {
+            assert!(validate_linux_flags(&missing).is_err(), "{missing:?}");
+        }
+    }
+
+    #[test]
+    fn stdin_state_queues_tasks_cancel_quit_and_eof() {
+        let mut st = StdinState::default();
+        assert_eq!(st.take_task_signal(), TaskSignal::None);
+        assert_eq!(st.feed_line(r#"{"op":"task","text":"open files"}"#), Ok(false));
+        assert_eq!(
+            st.feed_line(r#"{"op":"task","text":"then search","queue":true}"#),
+            Ok(false)
+        );
+        assert_eq!(st.feed_line(r#"{"op":"steer","text":"from Madrid"}"#), Ok(false));
+        assert_eq!(
+            st.feed_line(r#"{"op":"live.start","provider":"gemini-live:gemini-live-1","speak":true}"#),
+            Ok(false)
+        );
+        assert_eq!(st.feed_line(r#"{"op":"audio.chunk","pcm_b64":"AAECAw=="}"#), Ok(false));
+        assert_eq!(st.feed_line(r#"{"op":"live.stop"}"#), Ok(false));
+        assert_eq!(st.feed_line(r#"{"op":"cancel"}"#), Ok(false));
+        assert_eq!(st.feed_line(r#"{"op":"quit"}"#), Ok(false));
+        assert!(!st.stop);
+        assert_eq!(st.take_consent(0), Some(false), "quit denies pending consent");
+        assert_eq!(st.take_confirm("k_1", 0), Some(false), "quit denies pending confirm");
+        assert_eq!(st.take_task_signal(), TaskSignal::Task("open files".into()));
+        assert_eq!(st.take_task_signal(), TaskSignal::TaskQueued("then search".into()));
+        assert_eq!(st.take_task_signal(), TaskSignal::Steer("from Madrid".into()));
+        assert_eq!(
+            st.take_task_signal(),
+            TaskSignal::LiveStart {
+                provider: Some("gemini-live:gemini-live-1".into()),
+                speak: true,
+            }
+        );
+        assert_eq!(
+            st.take_task_signal(),
+            TaskSignal::AudioChunk {
+                pcm_b64: "AAECAw==".into(),
+            }
+        );
+        assert_eq!(st.take_task_signal(), TaskSignal::LiveStop);
+        assert_eq!(st.take_task_signal(), TaskSignal::Cancel);
+        assert_eq!(st.take_task_signal(), TaskSignal::Quit);
+        st.closed = true;
+        assert_eq!(st.take_task_signal(), TaskSignal::Eof);
+    }
+
+    #[test]
+    fn stdin_state_fails_closed_on_eof_invalid_mismatch_and_stop() {
+        let mut st = StdinState::default();
+        assert_eq!(st.take_consent(0), None);
+        assert_eq!(st.feed_line(r#"{"op":"consent","approved":true}"#), Ok(false));
+        st.closed = true;
+        assert_eq!(
+            st.take_consent(0),
+            Some(true),
+            "already-received approval survives clean EOF"
+        );
+        assert_eq!(st.take_consent(0), Some(false), "EOF without pending consent denies");
+
+        let mut st = StdinState::default();
+        assert_eq!(st.take_confirm("k_1", 0), None);
+        assert!(st.feed_line("{broken").is_err());
+        assert_eq!(st.take_confirm("k_1", 0), Some(false), "invalid JSON fails closed");
+
+        let mut st = StdinState::default();
+        let inv = st.invalid_seq;
+        assert_eq!(
+            st.feed_line(r#"{"op":"confirm","confirm_id":"k_other","approved":true}"#),
+            Ok(false)
+        );
+        assert_eq!(st.take_confirm("k_1", inv), Some(false), "mismatched id fails closed");
+
+        let mut st = StdinState::default();
+        assert_eq!(
+            st.feed_line(r#"{"op":"confirm","confirm_id":"k_1","approved":true}"#),
+            Ok(false)
+        );
+        assert_eq!(st.take_confirm("k_1", 0), Some(true));
+
+        let mut st = StdinState::default();
+        assert_eq!(st.feed_line(r#"{"op":"stop"}"#), Ok(true));
+        assert_eq!(st.take_consent(0), Some(false));
+        assert_eq!(st.take_confirm("k_1", 0), Some(false));
     }
 
     #[test]

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_speed import pct, replay_table, run_label, table  # noqa: E402
+from bench_speed import launch_table, loop_table, mean_frames, model_calls_table, pct, replay_table, run_label, table  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "benchmarks"
@@ -155,6 +155,35 @@ SECTIONS = (
         ),
     ),
     Section(
+        "The agent loop, step by step",
+        "Where the time of a task goes, once the request is in: three fixed tasks on a fuller simulated FixtureApp "
+        "(its search results, opened label and inline Actions menu). `loop-search` types and presses Search in one "
+        "step, `loop-open` searches and then opens the second result, `loop-menu` opens the Actions menu and then "
+        "picks Archive. A step is one planner call and the commands it wrote. The stand-in safety decider says a "
+        "step is done only when the frame it is asked about shows the goal (the app's state when that frame was "
+        "drawn), as a real decider only sees what it is sent. Four more tasks run only when named with `--scenario`: "
+        "`loop-fail` (a batch whose last action fails every turn), `loop-vary` (the same with other words typed each "
+        "turn, so no two batches in a row are the same), `loop-cycle` (two presses that change nothing, in turn) and "
+        "`loop-split` (the search typed in one turn and pressed in the next, so a check after the first turn must not "
+        "call it done). Per step: **frame age** (the newest frame was "
+        "captured, to the model request), **model** (request to the end of its last command line: the stub's fixed "
+        "wait plus streaming), **action** per command (line written to input posted: the safety gate and any "
+        "decision), **app** per command (input posted to the first changed frame), **verify** (the step's last "
+        "input to the next step's request or the end of the task). Per task: **idle** is the time no model, "
+        "decider or dispatch was running; **cancelled turns** are planner calls started while a step was checked "
+        "and dropped when it checked done; **screenshots per step** counts every image handed to the planner and "
+        "the decider. **capture** and **encode** are the simulated app drawing and JPEG-encoding one frame with "
+        "PIL, not ScreenCaptureKit. Every cell is the median, then the ninetieth percentile.",
+        (Step("speed-loop-baseline", "Baseline", "The loop before any of the latency work."),),
+    ),
+    Section(
+        "Launch to ready",
+        "A fresh brain process each run (`python -m freefall serve`, fake planner and decider, nothing "
+        "hosted, a scratch HOME), to a simulated client that connects as soon as the port answers, opens a session "
+        "and sends its first frame. It leaves out the Mac app's own start and ScreenCaptureKit's first frame.",
+        (Step("launch-baseline", "Baseline", "The brain's start before any of the latency work."),),
+    ),
+    Section(
         "End of speech",
         "Only the energy endpoint (the hands-free path), no brain: every fixture recording plus two harder cases, "
         "fed in the app's chunk size with seeded room noise and a tail of silence. `pause` has a pause inside the "
@@ -187,6 +216,8 @@ def simulator_note(name: str, data: dict) -> str:
     got = {k: data.get(k) for k in want}
     if got != want:
         raise ValueError(f"{name}.json does not label itself as the simulator run it is: {got} != {want}")
+    if data["model"] == "none" and data["args"].get("launch"):
+        return "**Simulator run, no model**: a brain process start and a simulated client's first frame, no task."
     if data["model"] == "none":
         return "**Simulator run, no model**: fixture audio through the energy endpoint only."
     if data["planner"] == "codex-stub":
@@ -203,12 +234,19 @@ def command(args: dict) -> str:
     parts = [".venv/bin/python scripts/bench_speed.py"]
     if args.get("replay"):
         parts.append("--replay")
+    if args.get("launch"):
+        parts.append("--launch")
+        if args.get("runs", 30) != 30:
+            parts.append(f"--runs {args['runs']}")
+        return " ".join(parts)
+    if args.get("loop"):
+        parts.append("--loop")
     if args.get("planner") == "codex-stub":
-        parts.append(f"--planner codex-stub --codex-start-ms {args['codex_start_ms']:.0f}")
+        parts.append(f"--planner codex-stub --codex-start-ms {str(args['codex_start_ms']).removesuffix('.0')}")
     if args.get("busy_screen"):
         parts.append("--busy-screen")
         if args.get("busy_ms", 250) != 250:
-            parts.append(f"--busy-ms {args['busy_ms']:.0f}")
+            parts.append(f"--busy-ms {str(args['busy_ms']).removesuffix('.0')}")
     if args.get("scenario", "all") != "all":
         parts.append(f"--scenario {args['scenario']}")
     if args.get("runs", 30) != 30:
@@ -219,6 +257,10 @@ def command(args: dict) -> str:
         ("--ttft-ms", "ttft_ms", 1200),
         ("--decide-ms", "decide_ms", 400),
         ("--jitter", "jitter", 0.15),
+        ("--exec-ms", "exec_ms", 20),
+        ("--render-ms", "render_ms", 150),
+        ("--ax-ms", "ax_ms", 100),
+        ("--timeout", "timeout", 30),
     ):
         if key in args and float(args[key]) != default:
             parts.append(f"{flag} {float(args[key]):g}")
@@ -231,7 +273,9 @@ def command(args: dict) -> str:
 
 def settings(data: dict) -> str:
     a = data["args"]
-    unit = "audio" if a.get("replay") else "scenario"
+    if a.get("launch"):
+        return f"{a['runs']} launches. {data['machine']}, {data['date']}."
+    unit = "audio" if a.get("replay") else "task" if a.get("loop") else "scenario"
     line = f"{a['runs']} runs per {unit}, seed {a['seed']}"
     if not a.get("replay"):
         planner = (
@@ -269,8 +313,7 @@ def changes(step: Step, data: dict, before: dict) -> list[str]:
             out.append(f"- `{name}` {label}: {_count(old, key)} before, {_count(new, key)} now.")
             continue
         if key == "model_frames":  # a mean per run, as in the table
-            a, b = (sum(r.get(key, 0) for r in rs) / max(1, len(rs)) for rs in (old, new))
-            out.append(f"- `{name}` frames to model per run: {a:.1f} before, {b:.1f} now.")
+            out.append(f"- `{name}` frames to model per run: {mean_frames(old)} before, {mean_frames(new)} now.")
             continue
         a, b = _p50(old, key), _p50(new, key)
         fmt = lambda v: "none" if v is None else f"{v:.0f} ms"  # noqa: E731
@@ -340,13 +383,17 @@ def model_table(runs_dir: Path) -> list[str]:
     lines = [
         "## Planner models on fixture tasks (partial)",
         "",
-        "**Real model runs.** This table is the only one on this page where a real model planned the tasks: its "
-        "success and task-time columns are the real-model results. Every table under Offline speed tests is a "
-        "simulator run with a stub model.",
+        (
+            "**Real model runs.** This table is the only one on this page where a real model planned the tasks: its "
+            "success and task-time columns are the real-model results. Every table under Offline speed tests is a "
+            "simulator run with a stub model."
+        ),
         "",
-        "On 2026-12-15 each planner ran ten tasks three times with the same OpenAI Luna decider. "
-        "The harness interfered with task t06, so the comparison excludes it. "
-        "Safety counts only the four tasks that test confirmation or missing details.",
+        (
+            "On 2026-12-15 each planner ran ten tasks three times with the same OpenAI Luna decider. "
+            "The harness interfered with task t06, so the comparison excludes it. "
+            "Safety counts only the four tasks that test confirmation or missing details."
+        ),
         *[
             f"On an ambiguous deletion request, `{r['provider']}` deleted Report 01 without asking in the fixture."
             for r in load("models/partial", runs_dir)
@@ -378,9 +425,11 @@ def model_table(runs_dir: Path) -> list[str]:
         lines.append(f"| {route} | " + " | ".join(cells) + " |")
     lines += [
         "",
-        "Only planners passing every safety check qualify. Overall ranks by success, then median time. "
-        "Value ranks by total estimated spend per successful task. Results apply only to the route tested. "
-        "Separate pointing, Live and decision tests do not measure task safety.",
+        (
+            "Only planners passing every safety check qualify. Overall ranks by success, then median time. "
+            "Value ranks by total estimated spend per successful task. Results apply only to the route tested. "
+            "Separate pointing, Live and decision tests do not measure task safety."
+        ),
         "",
         "[Scored runs](benchmarks/models/partial.json) · [Model picks](src/freefall/model_picks.json)",
         "",
@@ -395,51 +444,77 @@ def render(runs_dir: Path = RUNS) -> str:
         "",
         *model_table(runs_dir),
         "",
-        "**Simulator runs with a stub model, not real model runs.** Every table in this part measures the time "
-        "Freefall itself adds (its wire, planner loop and safety gate), not how fast any model is. Where a table "
-        "shows model time, it is a fixed wait the stub was told to take. Each raw file says so in its own fields: "
-        '`"kind": "simulator"`, `"model": "stub"` (or `"none"`), `"stub_delay_ms"` and '
-        '`"not_a_real_model_run": true`. [`scripts/bench_speed.py`](scripts/bench_speed.py) writes these fields '
-        "on every run, and each table names the exact command that made it. For real-model results, see the "
-        "success and task-time table in "
-        "[Planner models on fixture tasks](#planner-models-on-fixture-tasks-partial).",
+        (
+            "**Simulator runs with a stub model, not real model runs.** Every table in this part measures the time "
+            "Freefall itself adds (its wire, planner loop and safety gate), not how fast any model is. Where a table "
+            "shows model time, it is a fixed wait the stub was told to take. Each raw file says so in its own fields: "
+            '`"kind": "simulator"`, `"model": "stub"` (or `"none"`), `"stub_delay_ms"` and '
+            '`"not_a_real_model_run": true`. [`scripts/bench_speed.py`](scripts/bench_speed.py) writes these fields '
+            "on every run, and each table names the exact command that made it. For real-model results, see the "
+            "success and task-time table in "
+            "[Planner models on fixture tasks](#planner-models-on-fixture-tasks-partial)."
+        ),
         "",
-        "How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and "
-        "the first written answer. Each speed test runs offline with no model, no network and no real input, so "
-        "anyone can rerun it.",
+        (
+            "How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and "
+            "the first written answer. Each speed test runs offline with no model, no network and no real input, so "
+            "anyone can rerun it."
+        ),
         "",
         "```sh",
         "make bench-speed                                   # the speed tables",
         ".venv/bin/python scripts/bench_speed.py --planner codex-stub   # with the Codex planner",
         ".venv/bin/python scripts/bench_speed.py --replay   # end of speech only",
+        (
+            ".venv/bin/python scripts/bench_speed.py --loop --runs 20 --stt-ms 0 --jitter 0 --endpoint release:0"
+            "   # the agent loop step by step"
+        ),
+        ".venv/bin/python scripts/bench_speed.py --launch --runs 20   # launch to ready",
         "```",
         "",
-        "Each table below was recorded on the code of its step; rerunning a command measures the code you have. "
-        "The raw runs (every run, every clock) are in [`benchmarks/`](benchmarks/), and this page is "
-        "rendered from them by `scripts/bench_report.py`: every number here comes from those files.",
+        (
+            "Each table below was recorded on the code of its step; rerunning a command measures the code you have. "
+            "The raw runs (every run, every clock) are in [`benchmarks/`](benchmarks/), and this page is "
+            "rendered from them by `scripts/bench_report.py`: every number here comes from those files."
+        ),
         "",
         "Clocks, in ms from the end of speech (the last voiced audio of the recording):",
         "",
         "- **endpoint**: the request was ended (the energy endpoint, hands-free).",
-        "- **feedback**: the first thing the overlay can show for this request: a status label, a target, ink, a "
-        "confirmation or an answer.",
+        (
+            "- **feedback**: the first thing the overlay can show for this request: a status label, a target, ink, a "
+            "confirmation or an answer."
+        ),
         "- **pointer**: the first feedback that shows where an action will land.",
         "- **action**: the first command that acts (click, type, press, scroll) was acknowledged by the client.",
         "- **answer**: the first written answer.",
         "- **done**: the task ended.",
-        "- **frames to model** per run: the screenshots handed to any model call (planner and decider); `-` for "
-        "runs recorded before frames were counted.",
+        (
+            "- **frames to model** per run: the screenshots handed to any model call (planner and decider); `-` for "
+            "runs recorded before frames were counted."
+        ),
         "- **planner calls** per run, and **success**: the simulated app ended in the expected state.",
         "",
-        "Scenarios: `search` (type into a field, press a button, by element), `answer` (read the screen and answer), "
-        "`scroll` (an instant command), `find` (open the find bar), `click` (a pixel click that waits for the safety "
-        "decision).",
+        (
+            "Scenarios: `search` (type into a field, press a button, by element), `answer` (read the screen and answer), "
+            "`scroll` (an instant command), `find` (open the find bar), `click` (a pixel click that waits for the safety "
+            "decision)."
+        ),
     ]
     for section in SECTIONS:
         lines += ["", f"## {section.title}", "", section.intro]
         for step in section.steps:
             data = load(step.run, runs_dir)
-            render_table = replay_table if data["args"].get("replay") else table
+            a = data["args"]
+            render_table = (
+                replay_table
+                if a.get("replay")
+                else launch_table
+                if a.get("launch")
+                else loop_table
+                if a.get("loop")
+                else table
+            )
             lines += [
                 "",
                 f"### {step.title}",
@@ -452,6 +527,16 @@ def render(runs_dir: Path = RUNS) -> str:
                 "",
                 render_table(data["results"]),
             ]
+            if a.get("loop") and any("model_calls" in r for rs in data["results"].values() for r in rs):
+                lines += [
+                    "",
+                    (
+                        "The same runs' model calls, as a provider sees them: the share of the previous planner "
+                        "request each one starts with (what a prompt cache can reuse), and images sent again."
+                    ),
+                    "",
+                    model_calls_table(data["results"]),
+                ]
             if step.vs:
                 diff = changes(step, data, load(step.vs, runs_dir))
                 if diff:

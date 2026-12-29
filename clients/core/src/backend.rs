@@ -34,6 +34,11 @@ pub trait Capture {
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         Vec::new()
     }
+    /// Private mode: password manager windows when only `target_pid`'s own
+    /// windows can cover its vaults. Default: same as `password_manager_windows`.
+    fn password_manager_windows_for(&self, _target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        self.password_manager_windows()
+    }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set,
     /// with `plan.hide` blacked out (`privacy::black_out`) before encoding.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
@@ -56,11 +61,55 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Full-screen Drive focus check: returns `Some(true)` if the focused
+    /// accessible is a password field, `Some(false)` if accessibility is
+    /// reachable and no password field is focused, or `None` if unavailable
+    /// (caller fails closed to secure).
+    fn focused_is_password(&mut self) -> Option<bool> {
+        None
+    }
+    /// Best-effort focused element metadata for full-screen Drive mode
+    /// (e.g. search/entry bars for safety gating). Password fields must
+    /// report `privacy::SECURE_ROLE` with no title or value.
+    fn focused_element(&mut self) -> Option<AxElement> {
+        None
+    }
+    /// Whether this backend can supply a bounded read-only element table for
+    /// the active foreground application in full-screen Drive mode.
+    fn supports_active_window_table(&self) -> bool {
+        false
+    }
+    /// Best-effort read-only element tree for the currently active foreground
+    /// application in full-screen Drive mode (`Ok(Some((binding, app_name, roots)))`),
+    /// or `Ok(None)` when unavailable or the tight time budget elapsed.
+    fn active_window_tree(
+        &mut self,
+        _region: [f64; 4],
+        _frame: [u32; 2],
+    ) -> Result<Option<(TargetBinding, String, Vec<AxNode>)>, String> {
+        Ok(None)
+    }
+}
+
+/// Platform launcher for opening desktop applications or validated HTTP(S) URLs.
+pub trait Launcher: Send {
+    /// Open `target` (an app name or HTTP(S) URL) and return the human-readable
+    /// name or normalized URL that was launched.
+    fn open(&self, target: &str) -> Result<String, String>;
 }
 
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
+    /// Whether this client can handle `open "App"` / `open "https://..."`.
+    fn supports_open(&self) -> bool {
+        false
+    }
+    /// Open an app or URL target. Returns `Ok(None)` when the backend has no
+    /// launcher configured, `Ok(Some(opened))` on success.
+    fn open_target(&mut self, _target: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(

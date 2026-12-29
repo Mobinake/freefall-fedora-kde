@@ -212,9 +212,15 @@ pub fn windows() -> Vec<(isize, WindowInfo)> {
 
 /// On-screen password manager windows, `[x, y, w, h]` (winlist::password_manager_rects).
 pub fn password_manager_windows() -> Vec<[f64; 4]> {
+    password_manager_windows_for(None)
+}
+
+/// On-screen password manager windows for `target_pid` (Private mode: only
+/// that process's own windows can cover its vaults; None for full screen).
+pub fn password_manager_windows_for(target_pid: Option<u32>) -> Vec<[f64; 4]> {
     let seen = std::cell::RefCell::new(std::collections::HashMap::new());
     let exe = |pid: u32| seen.borrow_mut().entry(pid).or_insert_with(|| image_path(pid)).clone();
-    winlist::password_manager_rects(&raw_windows(), &exe, &title)
+    winlist::password_manager_rects_for(&raw_windows(), target_pid, &exe, &title)
 }
 
 /// The real process probe for the frame guard.

@@ -39,6 +39,7 @@ UPGRADE_CODE = "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"
 REQUIRED_FILES = (
     "freefall.cmd",
     "freefall-brain.cmd",
+    "bin\\freefall.exe",
     "bin\\freefall-brain.cmd",
     "bin\\freefall-windows.exe",
     "brain\\python\\python.exe",
@@ -87,7 +88,7 @@ def _read_msiinfo(msi: Path) -> dict[str, Table]:
 def _read_msidll(msi: Path, dll=None) -> dict[str, Table]:
     """Read TABLES through msi.dll; a test passes a stand-in for the DLL."""
     import ctypes
-    from ctypes import wintypes
+    import ctypes.wintypes as wintypes
 
     handle = wintypes.ULONG
     no_more = 259  # ERROR_NO_MORE_ITEMS

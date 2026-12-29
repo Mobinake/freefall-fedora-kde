@@ -4,7 +4,7 @@ import CoreMedia
 import Foundation
 import FreefallCore
 import ImageIO
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 /// One encoded screen frame, ready for the wire.
@@ -19,6 +19,8 @@ public struct CapturedFrame: Sendable {
     /// `Mapping` works unchanged.
     public var display: DisplayGeometry
     public var changedRect: [Int]?
+    /// The separate areas inside `changedRect` that changed; stays on the client.
+    public var changedRects: [[Int]]? = nil
     public var cropped = false
     /// Target-app capture: how many of the app's windows the frame shows.
     public var windows: Int?
@@ -72,14 +74,38 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
     public var onError: ((String) -> Void)?
+    /// The stream stopped: the system stopped it (its display slept, was
+    /// unplugged or replaced) or the user did (`stoppedByUser`). Not called
+    /// for `stop()`.
+    public var onStop: ((Error) -> Void)?
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
-    public var onLog: ((String) -> Void)?
+    public var onLog: ((LogLine) -> Void)?
     var stream: SCStream?
     let queue = DispatchQueue(label: "freefall.capture")
     var gate = FrameGate()
+    // The sample grid advances before masking and encoding. If a changed
+    // frame never reaches history, the next send must cover that gap.
+    private var missedChange = false
     var seq: UInt32 = 0
     var lastSent: Double = -1
+    /// Everything an encoded frame is made of. Two frames with equal inputs
+    /// are the same picture.
+    struct FrameInputs {
+        let layout: FrameLayout
+        /// Hash and packed 32-bit BGRA rows, for heartbeats only. `FrameGate`
+        /// compares a coarse grid, so its "unchanged" can miss a small
+        /// change; the heartbeat is what delivers it.
+        var digest: Int
+        var pixels: Data
+    }
+
+    /// The last encoded frame and what it was made of. A heartbeat with equal
+    /// inputs sends it again, so a quiet screen costs no encode. Capture queue only.
+    var lastEncoded: (inputs: FrameInputs, jpeg: Data, windows: Int?)?
+    /// Hash of a pixel buffer's active rows, checked before the byte-for-byte
+    /// comparison. Replaceable in tests to exercise hash collisions.
+    var pixelDigest: (CVPixelBuffer) -> Int? = { ScreenCapturer.digest($0) }
     let ci = CIContext(options: [.cacheIntermediates: false])
     var display: DisplayGeometry
     public private(set) var framesSeen = 0
@@ -164,7 +190,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             if options.cropToTarget {
                 targetPID = id.pid
                 if let r = Self.appRegion(pid: id.pid, in: fullDisplay) { display = r }
-                onLog?("capture region \(Self.describe(display)); windows: \(Self.regionWindows(pid: id.pid))")
+                onLog?("capture region \(public: Self.describe(display)); windows: \(public: Self.regionWindows(pid: id.pid))")
             }
         case .display:
             // Whole display: only in screen mode, never in Private mode.
@@ -180,11 +206,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         try await s.startCapture()
         stream = s
         lastRegionCheck = clock.now()
-        queue.async { [self] in
-            snapshotFilter = filter
-            lastCallback = clock.now()
-            if !stopped { startWatchdog() }
-        }
+        beginWatchdog(filter: filter)
         if stopped { stop() }  // stop() raced the asynchronous start
     }
 
@@ -194,6 +216,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// emitted afterwards.
     private let stopLock = NSLock()
     private var _stopped = false
+    // A system stop ends this stream, but the session still needs to see
+    // stopped == false to schedule a new capturer.
+    private var streamEnded = false
+    private var canSendFrames: Bool {
+        stopLock.lock(); defer { stopLock.unlock() }
+        return !_stopped && !streamEnded
+    }
+
     var stopped: Bool {
         stopLock.lock(); defer { stopLock.unlock() }
         return _stopped
@@ -313,7 +343,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             movingTo = nil  // back on (or partly on) the capture display, or hidden: no move
             return false
         }
-        if movingTo != dest { onLog?("capture display \(fullDisplay.id) -> \(dest): the shared app moved") }
+        if movingTo != dest { onLog?("capture display \(public: fullDisplay.id) -> \(public: dest): the shared app moved") }
         movingTo = dest
         regionPending = true
         filterGeneration &+= 1
@@ -337,7 +367,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.gate.reset()
                 self.movingTo = nil
                 self.moveFailReported = nil
-                self.onLog?("capture region \(Self.describe(move.area)) on display \(move.full.id)")
+                self.onLog?("capture region \(public: Self.describe(move.area)) on display \(public: move.full.id)")
             }
         }
         return true
@@ -356,14 +386,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let wins = Self.regionWindows(pid: pid)
             if wins != lastWindowsLogged {
                 lastWindowsLogged = wins
-                onLog("capture windows: \(wins)")
+                onLog("capture windows: \(public: wins)")
             }
         }
         // No window to crop to (closed, minimised, screen locked): keep the
         // current crop instead of widening to the whole display. The mask
         // drops frames that show no window anyway.
         guard let next = Self.appRegion(pid: pid, in: fullDisplay), next != display else { return }
-        onLog?("capture region \(Self.describe(display)) -> \(Self.describe(next))")
+        onLog?("capture region \(public: Self.describe(display)) -> \(public: Self.describe(next))")
         // Until the new configuration is live, frames are dropped; afterwards
         // only frames captured after the switch (and of the new size) are
         // used, so no frame is masked or mapped with the other geometry.
@@ -449,7 +479,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 let me = ProcessInfo.processInfo.processIdentifier
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
                 try? await s.updateContentFilter(filter)
-                self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
+                self.setSnapshotFilter(filter)  // quiet-stream snapshots see the same windows
             }
         }
     }
@@ -459,10 +489,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         stopLock.lock()
         _stopped = true
         stopLock.unlock()
-        queue.async { [self] in
-            watchdog?.cancel()
-            watchdog = nil
-        }
+        stopWatchdog()
         let s = stream
         stream = nil
         Task { try? await s?.stopCapture() }
@@ -488,13 +515,29 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func wireMaskLog() {
         SecureFieldMask.shared.onLog = { [weak self] in self?.onLog?($0) }
     }
-    public static let needsAccessibility = "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is allowed in System Settings > Privacy & Security > Accessibility."
+    public static let needsAccessibility = accessibilityMessage(page: ControlPermission.page())
+
+    /// Names the page that holds the switch on this macOS: Device Control and
+    /// Data Access on 27.0 to 27.2, not Accessibility (public #1582, #1595).
+    static func accessibilityMessage(page: String) -> String {
+        "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is allowed in System Settings > Privacy & Security > \(page)."
+    }
+
+    /// On-screen windows now, as CGWindowListCopyWindowInfo reports them.
+    /// Replaceable in tests.
+    var windowList: () -> [[String: Any]] = {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
 
     /// Password manager windows on screen now (Quartz points), blacked out
-    /// with the password fields. Replaceable in tests.
-    var passwordManagerWindows: () -> [CGRect] = {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        return PasswordManagers.rects(list ?? []) { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    /// with the password fields. In Private mode only the bound app's own
+    /// windows can cover its vaults in the frame. Replaceable in tests.
+    lazy var passwordManagerWindows: () -> [CGRect] = { [weak self] in
+        guard let self else { return [] }
+        let target = self.options.guardsFrames ? self.bound?.pid : nil
+        return PasswordManagers.rects(self.windowList(), capturedPID: target) {
+            NSRunningApplication(processIdentifier: $0)?.bundleIdentifier
+        }
     }
 
     /// The list read for the previous frame: it was current before this
@@ -531,15 +574,25 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             if lastHold != why {
                 lastHold = why
-                onLog?(why.rawValue)
+                onLog?("\(public: why.rawValue)")
                 if why == .noAccess { onError?(Self.needsAccessibility) }
             }
             return nil
         }
     }
 
-    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+    public func stream(_ stream: SCStream, didStopWithError error: Error) { streamStopped(error) }
+
+    /// The system stopped the stream. The session starts a new capture; until
+    /// then the watchdog must not take the dead stream's silence for a quiet
+    /// screen and send pictures of its old display.
+    func streamStopped(_ error: Error) {
+        stopLock.lock()
+        streamEnded = true
+        stopLock.unlock()
+        stopWatchdog()
         onError?("capture stopped: \(error.localizedDescription)")
+        onStop?(error)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -579,7 +632,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// frame: same geometry check, Private-mode binding and password mask.
     /// New pixels, never an old frame with a new time. Runs on the capture queue.
     func quietTick() {
-        guard !stopped, !snapshotPending, !regionPending else { return }
+        guard canSendFrames, !snapshotPending, !regionPending else { return }
         let asked = clock.now()
         guard asked - lastCallback >= options.heartbeat, asked - lastSent >= options.heartbeat else { return }
         snapshotPending = true
@@ -590,11 +643,23 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.snapshotPending = false
                 // A stream callback since speaks for the screen itself; a
                 // filter change since (display move) makes the picture stale.
-                guard let pb, !self.stopped, self.lastCallback < asked, self.filterGeneration == generation else { return }
+                guard let pb, self.canSendFrames, self.lastCallback < asked, self.filterGeneration == generation else { return }
                 // The pixels were taken after `asked`: that is the earliest they can date from.
                 self.process(pb, status: nil, displayTime: nil, captured: asked)
             }
         }
+    }
+
+    private func beginWatchdog(filter: SCContentFilter) {
+        queue.async { [self] in
+            snapshotFilter = filter
+            lastCallback = clock.now()
+            if canSendFrames { startWatchdog() }
+        }
+    }
+
+    private func setSnapshotFilter(_ filter: SCContentFilter) {
+        queue.async { self.snapshotFilter = filter }
     }
 
     func startWatchdog() {
@@ -603,6 +668,21 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         t.setEventHandler { [weak self] in self?.quietTick() }
         t.resume()
         watchdog = t
+    }
+
+    /// The user stopped sharing (the menu bar's screen sharing menu), not the
+    /// system. ScreenCaptureKit's own code: never the localized text.
+    static func stoppedByUser(_ error: Error) -> Bool {
+        let e = error as NSError
+        return e.domain == SCStreamError.errorDomain && e.code == SCStreamError.Code.userStopped.rawValue
+    }
+
+    func stopWatchdog() {
+        queue.async { [self] in
+            watchdog?.cancel()
+            watchdog = nil
+            lastEncoded = nil
+        }
     }
 
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
@@ -628,7 +708,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let changed = gate.feed(grid, width: w, height: h)
         if changed != nil || clock.now() - lastSent >= options.heartbeat {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.
+            let before = framesSent
             emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured)
+            if changed != nil && framesSent == before { missedChange = true }
         }
     }
 
@@ -638,31 +720,126 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil) {
-        guard !stopped else { return }
-        let jpeg: Data?
-        var windows: Int?
+        guard canSendFrames else { return }
+        // A hold, encoding failure or ordinary change drops the cached
+        // picture. Only a successfully validated heartbeat can retain it.
+        let previous = lastEncoded
+        lastEncoded = nil
+        // Read fresh for every frame, a heartbeat on an unchanged picture
+        // included: a hold, an exited process or a password manager window
+        // that just opened counts even when no pixel changed.
+        let id: ProcessIdentity?
+        let fields: [CGRect]
+        let shown: [(x: Double, y: Double, w: Double, h: Double)]?
         if options.guardsFrames {
             // Private mode: only while the bound process instance is
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
-            guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
-            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields + hiddenWindows(), width: width, height: height,
-                                      area: area)
-            guard let out = Self.maskedJPEG(image, windows: appWindows(id.pid),
-                                            width: width, height: height, area: area, quality: options.jpegQuality, context: ci)
-            else { return }
-            windows = out.windows
-            jpeg = out.jpeg
-            // The process may have exited while encoding: drop the frame.
-            guard boundAlive(id) else { return }
+            guard let b = bound, boundAlive(b), let f = maskFields(.app(b.pid)) else { return }
+            id = b
+            fields = f + hiddenWindows()
+            shown = appWindows(b.pid)
         } else {
-            guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
-            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields + hiddenWindows(), width: width, height: height,
-                                      area: area)
-            jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci)
+            guard let f = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
+            id = nil
+            fields = f + hiddenWindows()
+            shown = nil
         }
-        guard let jpeg, !stopped else { return }
-        send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured)
+        let layout = FrameLayout(width: width, height: height, area: area, hidden: fields,
+                                 shown: shown?.map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) })
+        let heartbeatDigest = changed?.isEmpty == true ? pixelDigest(pb) : nil
+        let jpeg: Data
+        var windows: Int?
+        let savedPixels: Data?
+        if let digest = heartbeatDigest,
+           let last = previous,
+           last.inputs.layout.sameCoverage(as: layout),
+           last.inputs.digest == digest,
+           Self.samePixels(pb, as: last.inputs.pixels) {
+            // The same picture with the same masks and identical pixel bytes: nothing to encode.
+            jpeg = last.jpeg
+            windows = last.windows
+            savedPixels = last.inputs.pixels
+        } else {
+            savedPixels = heartbeatDigest != nil ? Self.pixelRows(pb) : nil
+            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
+            if let shown {
+                guard let out = Self.maskedJPEG(image, windows: shown, width: width, height: height, area: area,
+                                                quality: options.jpegQuality, context: ci) else { return }
+                jpeg = out.jpeg
+                windows = out.windows
+            } else {
+                guard let data = Self.jpeg(image, quality: options.jpegQuality, context: ci) else { return }
+                jpeg = data
+            }
+        }
+        // The process may have exited while encoding: drop the frame.
+        if let id, !boundAlive(id) { return }
+        guard canSendFrames else { return }
+        if let digest = heartbeatDigest, let savedPixels {
+            lastEncoded = (FrameInputs(layout: layout, digest: digest, pixels: savedPixels), jpeg, windows)
+        }
+        send(jpeg, layout: layout, changed: changed, windows: windows, captured: captured)
+    }
+
+    /// A hash of every pixel in `pb` (32-bit BGRA), or nil when it cannot be read.
+    static func digest(_ pb: CVPixelBuffer) -> Int? {
+        withBGRARows(pb) { base, stride, row, height in
+            var hasher = Hasher()
+            if stride == row {
+                hasher.combine(bytes: UnsafeRawBufferPointer(start: base, count: row * height))
+            } else {
+                for y in 0..<height {
+                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base.advanced(by: y * stride), count: row))
+                }
+            }
+            return hasher.finalize()
+        }
+    }
+
+    /// Every active pixel row in `pb` (32-bit BGRA, row padding stripped), or nil when it cannot be read.
+    static func pixelRows(_ pb: CVPixelBuffer) -> Data? {
+        withBGRARows(pb) { base, stride, row, height in
+            if stride == row {
+                return Data(bytes: base, count: row * height)
+            }
+            var copy = Data(capacity: row * height)
+            for y in 0..<height {
+                copy.append(base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self), count: row)
+            }
+            return copy
+        }
+    }
+
+    /// True when `pb` is a readable 32-bit BGRA buffer whose active pixel rows match `saved` byte for byte.
+    static func samePixels(_ pb: CVPixelBuffer, as saved: Data) -> Bool {
+        withBGRARows(pb) { base, stride, row, height in
+            guard saved.count == row * height else { return false }
+            return saved.withUnsafeBytes { raw in
+                guard let expected = raw.baseAddress else { return saved.isEmpty }
+                if stride == row {
+                    return memcmp(base, expected, saved.count) == 0
+                }
+                for y in 0..<height {
+                    if memcmp(base.advanced(by: y * stride), expected.advanced(by: y * row), row) != 0 {
+                        return false
+                    }
+                }
+                return true
+            }
+        } ?? false
+    }
+
+    private static func withBGRARows<T>(_ pb: CVPixelBuffer,
+                                        _ body: (UnsafeRawPointer, Int, Int, Int) -> T) -> T? {
+        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let width = CVPixelBufferGetWidth(pb), height = CVPixelBufferGetHeight(pb)
+        let stride = CVPixelBufferGetBytesPerRow(pb), row = width * 4
+        guard width > 0, height > 0, stride >= row else { return nil }
+        return body(UnsafeRawPointer(base), stride, row, height)
     }
 
     /// True while the bound process still runs under its pid. Once it exits
@@ -725,13 +902,44 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return out
     }
 
-    func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil) {
+    /// The grid sees unmasked pixels. Compare the geometry actually used
+    /// for each send, including on heartbeats. A vault can occur in both
+    /// window lists, so order and duplicate rectangles must not matter.
+    struct FrameLayout: Equatable {
+        let width: Int
+        let height: Int
+        let area: DisplayGeometry
+        let hidden: [CGRect]
+        let shown: [CGRect]?
+
+        func sameCoverage(as other: FrameLayout) -> Bool {
+            guard width == other.width, height == other.height, area == other.area else { return false }
+            func sameRects(_ a: [CGRect]?, _ b: [CGRect]?) -> Bool {
+                if a == b { return true }
+                guard let a, let b else { return false }
+                return a.allSatisfy(b.contains) && b.allSatisfy(a.contains)
+            }
+            return sameRects(hidden, other.hidden) && sameRects(shown, other.shown)
+        }
+    }
+    private var lastSentLayout: FrameLayout?
+
+    func send(_ jpeg: Data, layout: FrameLayout, changed: [Int]?, windows: Int?, captured: Double? = nil) {
         seq &+= 1
         let ts = clock.now()
         lastSent = ts
         framesSent += 1
-        onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
-                              cropped: area != fullDisplay, windows: windows, captured: captured))
+        let layoutChanged = lastSentLayout.map { !$0.sameCoverage(as: layout) } ?? false
+        lastSentLayout = layout
+        // Regions describe only the current raw grid. They cannot explain
+        // a dropped change, new masks or an idle callback with no new grid.
+        let full = missedChange || layoutChanged
+        missedChange = false
+        let box = full ? [0, 0, layout.width, layout.height] : changed
+        let rects = !full && changed?.isEmpty == false ? gate.changedRects : nil
+        onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: layout.width, height: layout.height, display: layout.area,
+                              changedRect: box, changedRects: rects, cropped: layout.area != fullDisplay,
+                              windows: windows, captured: captured))
     }
 
     static func jpeg(_ pb: CVPixelBuffer, quality: Double, context: CIContext) -> Data? {

@@ -138,7 +138,8 @@ def test_the_repeat_detector_still_stops_a_ten_turn_run_at_turn_three():
 
 
 def test_a_run_that_keeps_changing_the_screen_stops_at_ten_turns():
-    brain, _, backend, _ = _live("click 900 700\n", max_turns=DRIVE_MAX_TURNS)
+    turns = [f"click {100 + i * 80} 700\n" for i in range(DRIVE_MAX_TURNS)]
+    brain, _, backend, _ = _live(turns, max_turns=DRIVE_MAX_TURNS)
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("finish the setup wizard"))
     assert result.status == "max_turns" and result.turns == 10 and _clicks(backend) == 10

@@ -97,7 +97,7 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
     )
     brain.executor.live = True
     brain.gate.live = True
-    timers = []
+    key_scheduled = False
     holder = {}
 
     async def confirm(cmd, verdict):
@@ -105,29 +105,31 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
         # "y" while the prompt is still open.
         holder["monitor"].handle("key_down", 16, tagged=False)
         await asyncio.sleep(0.005)
-        # The key is pressed delay_s from now. The timer thread may run late on
-        # a slow machine, so the event carries its intended press time, as the
-        # monitor stamps a real key when the OS delivers it.
-        pressed = time.monotonic() + delay_s
-        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
-        timers.append(timer)
-        timer.start()
         return True
 
     brain.gate.confirm = confirm
     post = backend.post
 
     def paced(event):
+        nonlocal key_scheduled
         post(event)
-        if event.kind == "unicode":
+        if event.kind != "unicode":
+            return
+        if key_scheduled:
             time.sleep(pace_s)
+            return
+        key_scheduled = True
+        # Starting a thread inside confirm can take longer than delay_s on
+        # Windows. Schedule during the first chunk, after the prompt closed,
+        # and stamp the intended key time relative to that actual close.
+        pressed = brain._answered_t + delay_s
+        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
+        timer.start()
+        time.sleep(pace_s)
+        timer.join()
 
     backend.post = paced
-    try:
-        result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
-    finally:
-        for timer in timers:
-            timer.join()
+    result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
     return brain, backend, result
 
 

@@ -21,7 +21,7 @@ from freefall.live.gemini import GeminiLiveBackend, usage_from
 from freefall.live.openai import OpenAIRealtimeBackend
 from freefall.live.openai import usage_from as oa_usage
 from freefall.live.qwen import QwenOmniBackend
-from freefall.server.session import Session
+from freefall.server.session import HEADER, Session
 from freefall.types import Frame
 
 FIXTURE = [
@@ -126,6 +126,157 @@ def test_gemini_events_parsing():
     assert ("interrupted", "") in kinds
     assert ("transcript_out", "Done.") in kinds and ("turn_complete", "") in kinds
     assert kinds[-1][0] == "closed"
+
+
+def _gemini_events(msgs):
+    b = GeminiLiveBackend(api_key="k")
+    b.session = StubGeminiSession(msgs)
+
+    async def run():
+        return [e async for e in b.events()]
+
+    return asyncio.run(run())
+
+
+def _heard(msgs):
+    return [(e.text, e.final) for e in _gemini_events(msgs) if e.kind == "transcript_in"]
+
+
+def test_gemini_final_transcript_is_the_whole_utterance():
+    # Google's own transcription test (#1807): "finished" marks the last piece.
+    said = [
+        {"serverContent": {"inputTranscription": {"text": "hello", "finished": False}}},
+        {"serverContent": {"inputTranscription": {"text": " world", "finished": True}}},
+    ]
+    assert _heard(said) == [("hello", False), ("hello world", True)]
+
+
+def test_gemini_final_transcript_with_no_text_closes_the_utterance():
+    said = [
+        {"serverContent": {"inputTranscription": {"text": "open"}}},
+        {"serverContent": {"inputTranscription": {"text": " mail"}}},
+        {"serverContent": {"inputTranscription": {"finished": True}}},
+        {"serverContent": {"inputTranscription": {"finished": True}}},
+    ]
+    assert _heard(said) == [("open", False), (" mail", False), ("open mail", True)]
+
+
+def test_gemini_utterances_never_run_together():
+    said = [
+        {"serverContent": {"inputTranscription": {"text": "one", "finished": True}}},
+        {"serverContent": {"inputTranscription": {"text": "two"}}},
+        {"voiceActivity": {"type": "ACTIVITY_START"}},
+        {"serverContent": {"inputTranscription": {"text": "three", "finished": True}}},
+    ]
+    finals = [text for text, final in _heard(said) if final]
+    assert finals == ["one", "three"]
+
+
+def test_gemini_words_sent_before_turn_complete_stay_in_the_caption():
+    # Input transcription has no guaranteed ordering with the other server
+    # messages (Live API reference): talking over the model, the first words
+    # can arrive before the interrupted turn's turnComplete.
+    said = [
+        {"serverContent": {"interrupted": True}},
+        {"serverContent": {"inputTranscription": {"text": "wait,"}}},
+        {"serverContent": {"turnComplete": True}},
+        {"serverContent": {"inputTranscription": {"text": " stop", "finished": True}}},
+    ]
+    finals = [text for text, final in _heard(said) if final]
+    assert finals == ["wait, stop"]
+
+
+def _live_captions(events):
+    """(text, final) of each user caption LiveAgent sends the app for these backend events."""
+
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            for ev in events:
+                if ev.kind in ("transcript_in", "turn_complete"):
+                    await agent._on_event(ev)
+        finally:
+            await s.close()
+        return [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
+
+    return [
+        (e["data"]["text"], e["data"]["final"])
+        for e in asyncio.run(run())
+        if e["type"] == "live.transcript" and e["data"]["role"] == "user"
+    ]
+
+
+def test_live_agent_shows_the_whole_gemini_caption():
+    """The last caption the Mac overlay shows keeps the first word (#1807)."""
+    said = _gemini_events(
+        [
+            {"serverContent": {"inputTranscription": {"text": "hello", "finished": False}}},
+            {"serverContent": {"inputTranscription": {"text": " world", "finished": True}}},
+        ]
+    )
+    assert _live_captions(said) == [("hello", False), ("hello world", True)]
+
+
+def test_a_new_utterance_never_shows_the_last_ones_words():
+    """A final caption ends the utterance: the next partial starts a new caption,
+    even when no ACTIVITY_START comes in between."""
+    said = _gemini_events(
+        [
+            {"serverContent": {"inputTranscription": {"text": "上句。", "finished": True}}},
+            {"serverContent": {"turnComplete": True}},
+            {"serverContent": {"inputTranscription": {"text": "下"}}},
+            {"serverContent": {"inputTranscription": {"text": "句。", "finished": True}}},
+        ]
+    )
+    assert _live_captions(said) == [("上句。", True), ("下", False), ("下句。", True)]
+
+
+def _stops(pieces):
+    """Does a full-duplex LiveAgent stop when Gemini sends these pieces, the
+    last one marked `finished`? An empty last piece is a `finished` with no text."""
+    msgs = [{"serverContent": {"inputTranscription": {"text": p}}} for p in pieces[:-1]]
+    msgs.append({"serverContent": {"inputTranscription": {"text": pieces[-1], "finished": True}}})
+    events = _gemini_events(msgs)
+
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        agent.duplex = True
+        agent._spoken_stop = AsyncMock()
+        try:
+            for ev in events:
+                if ev.kind == "transcript_in":
+                    await agent._on_event(ev)
+        finally:
+            await s.close()
+        return agent._spoken_stop.await_count == 1
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        # The final is the whole utterance; its last piece is still a stop.
+        ["wait ", "stop"],
+        ["no, ", "stop"],
+        ["I said ", "stop"],
+        ["please ", "stop"],
+        ["stop"],
+        # A stop split in two, and a `finished` with no text after it.
+        ["st", "op"],
+        ["stop", ""],
+        ["wait ", "stop", ""],
+    ],
+)
+def test_gemini_spoken_stop_checks_the_utterance_and_its_last_piece(pieces):
+    assert _stops(pieces)
+
+
+@pytest.mark.parametrize("pieces", [["stop ", "the timer"], ["open ", "mail"], ["don't stop ", "now"]])
+def test_gemini_a_request_with_stop_in_it_is_not_a_stop(pieces):
+    assert not _stops(pieces)
 
 
 @pytest.mark.parametrize("backend", [GeminiLiveBackend, OpenAIRealtimeBackend])
@@ -592,6 +743,87 @@ def test_frame_pacing_fast_when_speaking_slow_when_idle():
     assert idle == 3.0 and talking == 1.0
 
 
+def test_live_warns_once_per_audio_backlog_and_keeps_listening():
+    async def run():
+        s, _ = local_session()
+        s.ws = AsyncMock()
+        await s.live_start()
+        agent = s.live
+        sent = []
+        entered, release, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def stalled_send(pcm, rate):
+            assert rate == 24000
+            if pcm == b"\x01\x00":
+                entered.set()
+                await release.wait()
+                release.clear()
+            sent.append(pcm)
+            if agent.audio_q.empty():
+                drained.set()
+
+        agent.backend.send_audio = stalled_send
+
+        def errors():
+            frames = (json.loads(c.args[0]) for c in s.ws.send.await_args_list)
+            return [e["data"] for e in frames if e["type"] == "error"]
+
+        seq = 0
+
+        async def send(sample):
+            nonlocal seq
+            seq += 1
+            await s.receive(HEADER.pack(2, 0.0, seq) + bytes([sample, 0]))
+
+        try:
+            for burst in range(2):
+                drained.clear()
+                entered.clear()
+                await send(1)
+                await asyncio.wait_for(entered.wait(), 2)
+                await send(1)  # stall again as soon as one queue slot opens
+                for _ in range(agent.audio_q.maxsize - 1):
+                    await send(2)
+                assert len(errors()) == burst
+                await send(3)
+                await send(3)
+                assert len(errors()) == burst + 1
+                assert errors()[-1] == {"code": "audio", "message": "Live lost audio. Check before retrying."}
+                entered.clear()
+                release.set()
+                await asyncio.wait_for(entered.wait(), 2)
+                await send(2)  # fills that one slot
+                await send(3)
+                assert len(errors()) == burst + 1
+                assert s.live is agent and not s.audio
+                release.set()
+                await asyncio.wait_for(drained.wait(), 2)
+            assert sent == ([b"\x01\x00"] * 2 + [b"\x02\x00"] * agent.audio_q.maxsize) * 2
+            assert agent.summary()["errors"] == ["Live audio queue full. Dropped 6 chunks."]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_summary_counts_lost_audio_without_a_client():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        agent = s.live
+        try:
+            for seq in range(agent.audio_q.maxsize):
+                s.media(HEADER.pack(2, 0.0, seq) + b"\x01\x00")
+            s.media(HEADER.pack(2, 0.0, 1000))  # no samples to lose
+            assert agent.summary()["errors"] == []
+            s.media(HEADER.pack(2, 0.0, 1001) + b"\x02\x00")
+            assert agent.summary()["errors"] == ["Live audio queue full. Dropped 1 chunk."]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_live_protocol_events_route_audio_and_stop():
     class WS:
         def __init__(self):
@@ -979,7 +1211,20 @@ def live_confirm_session(monkeypatch):
     from freefall.safety.gate import SafetyGate, Verdict
     from freefall.server import dispatch
 
-    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None, screen=(), blind=""):
+    async def risky(
+        self,
+        cmd,
+        frame=None,
+        context="",
+        under="",
+        targets=(),
+        held=(),
+        app=None,
+        screen=(),
+        blind="",
+        focus=(),
+        request=None,
+    ):
         return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)
 
     monkeypatch.setattr(SafetyGate, "assess", risky)
@@ -1345,6 +1590,7 @@ def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys)
             assert event.args == ("live.state",) and event.kwargs["on"] is False
             assert event.kwargs["provider"] == spec
             assert "GEMINI_API_KEY" in event.kwargs["error"]
+            assert event.kwargs["error"].startswith("Live needs a Gemini API key: add one in Settings > Models")
             await s.receive(json.dumps({"type": "live.start", "data": {}}))
             assert s.live is not None
         finally:

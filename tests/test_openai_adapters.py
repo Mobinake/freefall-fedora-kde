@@ -25,11 +25,10 @@ QUESTIONS = [
 @contextmanager
 def mock_http(handler):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    # Decisions uses the pooled client from providers._http; Jev opens its own.
+    # Every adapter here takes the pooled client from providers._http.
     with (
         patch("httpx.AsyncClient", return_value=client),
-        patch("freefall.decide.openai_decisions.client", return_value=client),
-        patch("freefall.decide.nemotron.client", return_value=client),
+        patch("freefall.providers._http.client", return_value=client),
     ):
         yield client
 
@@ -202,6 +201,10 @@ class AdapterTests(IsolatedAsyncioTestCase):
             {"name": "wrong"},
         ):
             with mock_http(lambda _, row=row: httpx.Response(200, json={"answers": [{"name": "done", **row}]})):
+                with self.assertRaises(ValueError):
+                    await OpenAIDecisions(api_key="test").decide(QUESTIONS[:1], text="test")
+        for body in ([], {"unexpected": True}):
+            with mock_http(lambda _, body=body: httpx.Response(200, json=body)):
                 with self.assertRaises(ValueError):
                     await OpenAIDecisions(api_key="test").decide(QUESTIONS[:1], text="test")
 

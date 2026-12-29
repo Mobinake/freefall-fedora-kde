@@ -225,12 +225,12 @@ public enum Disclosure {
     /// With memory on (the default) it also says what memory sends.
     public static func firstRun(recipients: [String], voiceLocal: Bool = false, memoryOn: Bool = false) -> String {
         guard !recipients.isEmpty else {
-            let base = "Freefall reads your screen, your voice and the text of the app you are using on this Mac only, while it is running."
+            let base = "Freefall reads your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, on this Mac only, while it is running."
             return memoryOn ? base + " " + memoryLocal : base
         }
         let base = voiceLocal
-            ? "Freefall sends your screen and the text of the app you are using to \(list(recipients)), while it is running. Your voice stays on this Mac."
-            : "Freefall sends your screen, your voice and the text of the app you are using to \(list(recipients)), while it is running."
+            ? "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, to \(list(recipients)), while it is running. Your voice stays on this Mac."
+            : "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, to \(list(recipients)), while it is running."
         return memoryOn ? base + " " + memorySent : base
     }
 
@@ -279,10 +279,28 @@ public enum Disclosure {
     /// they accepted (nil before the first acceptance). Turning Live on or
     /// switching the model can add a company; nothing goes to it until the
     /// user accepts a disclosure that names it.
+    /// What the disclosure's text covers, as a version. 1: the screen and the
+    /// voice. 2: also the text and controls of the app you ask Freefall to
+    /// use, even when another window covers it (whole-screen element tables).
+    /// An acceptance of an older scope is asked once more; until the new one
+    /// is accepted no covered-window text is sent.
+    public static let consentScope = 2
+
     public struct Consent: Equatable, Sendable {
         public private(set) var accepted: Set<String>?
+        /// The disclosure scope the user accepted (`consentScope` for an acceptance made now).
+        public private(set) var scope: Int
 
-        public init(accepted: Set<String>? = nil) { self.accepted = accepted }
+        public init(accepted: Set<String>? = nil, scope: Int = Disclosure.consentScope) {
+            self.accepted = accepted
+            self.scope = scope
+        }
+
+        /// Accepted, and the acceptance covers what the disclosure says now.
+        public var coversScope: Bool { accepted != nil && scope >= Disclosure.consentScope }
+
+        /// Accepted before the disclosure's scope widened: asked once more.
+        public var acceptedNarrowerScope: Bool { accepted != nil && scope < Disclosure.consentScope }
 
         /// Companies in `recipients` not accepted yet (all of them before the
         /// first acceptance), in the order given.
@@ -300,6 +318,7 @@ public enum Disclosure {
         /// "I understand": the accepted set grows to include `recipients`.
         public mutating func accept(_ recipients: [String]) {
             accepted = (accepted ?? []).union(recipients)
+            scope = Disclosure.consentScope  // the text shown now
         }
 
         /// The stored form (sorted names), nil before the first acceptance.
@@ -307,10 +326,12 @@ public enum Disclosure {
 
         /// From UserDefaults. `legacyAccepted` is the old plain flag: an
         /// install that accepted before the set existed agreed to what that
-        /// screen named, `legacyRecipients`.
-        public static func load(stored: [String]?, legacyAccepted: Bool, legacyRecipients: () -> [String]) -> Consent {
-            if let stored { return Consent(accepted: Set(stored)) }
-            return legacyAccepted ? Consent(accepted: Set(legacyRecipients())) : Consent()
+        /// screen named, `legacyRecipients`. `scope` is the stored scope; an
+        /// acceptance stored before scopes existed is scope 1.
+        public static func load(stored: [String]?, legacyAccepted: Bool, legacyRecipients: () -> [String],
+                                scope: Int? = nil) -> Consent {
+            if let stored { return Consent(accepted: Set(stored), scope: scope ?? 1) }
+            return legacyAccepted ? Consent(accepted: Set(legacyRecipients()), scope: 1) : Consent()
         }
     }
 
@@ -322,14 +343,29 @@ public enum Disclosure {
     /// The line under it, next to the Private mode link.
     public static let privateModeHint = "Private mode sends only the windows of one app you pick."
 
+    /// Only the voice leaves this Mac: the brain reported that frames and app
+    /// text do not (`session.created.screen_local`), and the one name listed is
+    /// the speech-to-text company. False whenever anything else could go out or
+    /// is not known: Live, replies read by the cloud voice, an older brain, or
+    /// another company in the settings (public #2045).
+    public static func onlyVoiceLeaves(recipients: [String], stt: String?, screenLocal: Bool?, live: Bool, cloudReplies: Bool,
+                                       baseURL: (String) -> String? = { _ in nil }) -> Bool {
+        guard screenLocal == true, !live, !cloudReplies, let speech = recipient(spec: stt, baseURL: baseURL) else { return false }
+        return recipients == [speech]
+    }
+
     /// The menu-bar line. While Freefall works on something (a task, push to
     /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google". While idle
     /// frames stay with the brain on this Mac until you ask: "Shared with
-    /// OpenAI when you ask".
-    public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true) -> String {
+    /// OpenAI when you ask". `voiceOnly` (`onlyVoiceLeaves`): "Voice → OpenAI".
+    public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
+                                    voiceOnly: Bool = false) -> String {
         let app = targetApp.flatMap { $0.isEmpty ? nil : $0 }
         if capture == .app && app == nil { return "Private: no app picked" }
         if recipients.isEmpty { return "Stays on this Mac" }
+        if voiceOnly {
+            return active ? "Voice → \(recipients.joined(separator: ", "))" : "Voice shared with \(list(recipients)) when you talk"
+        }
         guard active else { return "Shared with \(list(recipients)) when you ask" }
         return "\(capture == .screen ? "Screen" : app ?? "") → \(recipients.joined(separator: ", "))"
     }
@@ -337,11 +373,15 @@ public enum Disclosure {
     /// The indicator sentence (tooltip, popover, Settings): what is sent, and
     /// to whom; while idle, that it is shared only when you ask.
     public static func indicator(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
-                                 voiceLocal: Bool = false) -> String {
+                                 voiceLocal: Bool = false, voiceOnly: Bool = false) -> String {
         let stays = voiceLocal ? voiceStays : ""
         switch capture {
         case .screen:
             if recipients.isEmpty { return "Your screen, voice and app text stay on this Mac" }
+            if voiceOnly {
+                return active ? "Sending your voice to \(list(recipients)); your screen and app text stay on this Mac"
+                    : "Your voice is shared with \(list(recipients)) when you talk; your screen and app text stay on this Mac"
+            }
             if voiceLocal {
                 return active ? "Sending your screen and app text to \(list(recipients))\(stays)"
                     : "Shared with \(list(recipients)) when you ask: your screen and app text\(stays)"
@@ -351,6 +391,10 @@ public enum Disclosure {
         case .app:
             guard let app = targetApp, !app.isEmpty else { return "Private mode: pick an app to share in Settings" }
             if recipients.isEmpty { return "Private: only \(app), and it stays on this Mac" }
+            if voiceOnly {
+                return active ? "Private: only \(app), and it stays on this Mac; sending your voice to \(list(recipients))"
+                    : "Private: only \(app), and it stays on this Mac; your voice is shared with \(list(recipients)) when you talk"
+            }
             return active ? "Private: sending only \(app) to \(list(recipients))\(stays)"
                 : "Private: \(app) only, shared with \(list(recipients)) when you ask\(stays)"
         }

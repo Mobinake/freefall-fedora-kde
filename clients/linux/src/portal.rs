@@ -22,10 +22,30 @@ pub const SOURCE_WINDOW: u32 = 2;
 /// RemoteDesktop device types.
 pub const DEVICE_KEYBOARD: u32 = 1;
 pub const DEVICE_POINTER: u32 = 2;
+
+/// Checks the `devices` bitmask returned by `RemoteDesktop.Start`.
+/// Returns `Some(reason)` when keyboard, pointer, or both are missing.
+pub fn missing_remote_devices(devices: Option<u32>) -> Option<String> {
+    let Some(granted) = devices else {
+        return Some("portal did not report granted keyboard and pointer devices".into());
+    };
+    let missing_kbd = (granted & DEVICE_KEYBOARD) == 0;
+    let missing_ptr = (granted & DEVICE_POINTER) == 0;
+    match (missing_kbd, missing_ptr) {
+        (false, false) => None,
+        (true, false) => Some("keyboard not granted".into()),
+        (false, true) => Some("pointer not granted".into()),
+        (true, true) => Some("keyboard and pointer not granted".into()),
+    }
+}
+/// ScreenCast cursor mode: hidden (not drawn into frames).
+pub const CURSOR_HIDDEN: u32 = 1;
 /// ScreenCast cursor mode: drawn into the frames (so the model sees it).
 pub const CURSOR_EMBEDDED: u32 = 2;
 /// How long a started stream may take to deliver its first frame.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an active capture may wait for a replacement frame after a resize.
+pub const REFRESH_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn source_type(private: bool) -> u32 {
     if private { SOURCE_WINDOW } else { SOURCE_MONITOR }
@@ -42,8 +62,25 @@ pub fn request_path(unique_name: &str, token: &str) -> String {
 pub fn response(code: u32) -> Result<(), String> {
     match code {
         0 => Ok(()),
-        1 => Err("the user cancelled the portal dialog".into()),
-        _ => Err("the portal request failed".into()),
+        1 => Err("the user cancelled the portal dialog (permission denied)".into()),
+        other => Err(format!(
+            "the portal request failed (code {other}); check portal permissions and try again"
+        )),
+    }
+}
+
+/// Private mode requires a confirmed window stream. Never accept a monitor
+/// source or an unidentified source.
+pub fn validate_private_source(stream: &Stream) -> Result<(), String> {
+    match stream.source_type {
+        Some(SOURCE_WINDOW) => Ok(()),
+        Some(SOURCE_MONITOR) => Err("Private mode needs a window, and a whole screen was picked".into()),
+        Some(other) => Err(format!(
+            "Private mode needs a window, and the portal returned source type {other}"
+        )),
+        None => {
+            Err("Private mode requires a confirmed window stream, but the portal did not identify the source".into())
+        }
     }
 }
 
@@ -62,6 +99,18 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Where the stream's `[0, 0]` is in the points a session uses. A Private
+    /// window stream is its own display, so its origin is `[0, 0]` wherever
+    /// the window sits; a monitor stream starts at its `position`. Absolute
+    /// pointer motion is relative to the stream, so input subtracts this.
+    pub fn origin(&self, private: bool) -> [f64; 2] {
+        if private {
+            [0.0, 0.0]
+        } else {
+            self.position.unwrap_or([0, 0]).map(f64::from)
+        }
+    }
+
     /// `[x, y, w, h]` in logical points, from the stream properties (or the
     /// frame size when the compositor omits the size or reports an empty one).
     pub fn bounds(&self, frame: Option<[u32; 2]>) -> Option<[f64; 4]> {
@@ -131,17 +180,6 @@ pub fn link_target(stream: &Stream, remote: &[RemoteNode]) -> Result<Link, Strin
     }
 }
 
-/// Stores the newest frame; the first one also says the stream is ready.
-/// The portal starts the stream before the compositor has drawn into it,
-/// and until then there is nothing to send and (KDE window streams) no
-/// size, so readiness waits for a frame (public #801, #398).
-pub fn publish_frame<T>(latest: &Mutex<Option<T>>, frame: T, ready: &mpsc::Sender<Result<(), String>>) {
-    let Ok(mut slot) = latest.lock() else { return };
-    if slot.replace(frame).is_none() {
-        let _ = ready.send(Ok(()));
-    }
-}
-
 /// The error for a capture stream PipeWire put in its error state, sent at
 /// once so the client stops instead of waiting out `FIRST_FRAME_TIMEOUT`.
 /// "no more input formats" means the compositor and the client found no
@@ -159,22 +197,379 @@ pub fn stream_failed(error: &str) -> String {
     }
 }
 
+/// Picks the preferred ScreenCast `cursor_mode` from the portal's
+/// `AvailableCursorModes` bitmask: embedded (2) when available, else hidden
+/// (1), else omit the option.
+pub fn select_cursor_mode(available: Option<u32>) -> Option<u32> {
+    let modes = available?;
+    if modes & CURSOR_EMBEDDED != 0 {
+        Some(CURSOR_EMBEDDED)
+    } else if modes & CURSOR_HIDDEN != 0 {
+        Some(CURSOR_HIDDEN)
+    } else {
+        None
+    }
+}
+
+/// Whether a failed `SelectSources` with a `cursor_mode` should be tried
+/// again without one. Only retries for errors indicating an unsupported or
+/// invalid cursor mode / argument; user cancels, timeouts, disconnects, and
+/// unrelated portal errors are final.
+pub fn retry_without_cursor(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("cancelled")
+        || error.contains(PICKER_TIMED_OUT)
+        || lower.contains("did not answer")
+        || lower.contains("timed out")
+        || lower.contains("the portal went away")
+    {
+        return false;
+    }
+    lower.contains("cursor")
+        || lower.contains("invalid")
+        || lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("unknown property")
+        || lower.contains("unknown option")
+}
+
+/// Computes `(effective_stride, needed_bytes)` for a 32-bit RGB frame using
+/// checked arithmetic. Rejects empty dimensions, strides narrower than one
+/// pixel row, and overflowing sizes.
+pub fn frame_bytes_needed(width: u32, height: u32, stride: i32) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
+    let effective_stride = if stride > 0 {
+        usize::try_from(stride).ok()?
+    } else {
+        row_bytes
+    };
+    if effective_stride < row_bytes {
+        return None;
+    }
+    let rows_before_last = usize::try_from(height - 1).ok()?;
+    let needed = effective_stride.checked_mul(rows_before_last)?.checked_add(row_bytes)?;
+    Some((effective_stride, needed))
+}
+
+/// Validates chunk bounds for a mapped buffer and returns the exact `needed`
+/// frame slice starting at `offset`.
+pub fn checked_frame_bytes(bytes: &[u8], offset: usize, size: usize, needed: usize) -> Option<&[u8]> {
+    if size < needed {
+        return None;
+    }
+    let chunk_end = offset.checked_add(size)?;
+    if chunk_end > bytes.len() {
+        return None;
+    }
+    let end = offset.checked_add(needed)?;
+    bytes.get(offset..end)
+}
+
+/// Computes `(mmap_offset, mmap_len, slice_offset)` for a DMA-BUF mapping,
+/// aligning `mapoffset` down to `page_size` and validating bounds and overflow.
+pub fn dmabuf_map_range(
+    mapoffset: usize,
+    offset: usize,
+    size: usize,
+    len: usize,
+    max: usize,
+    page_size: usize,
+) -> Option<(i64, usize, usize)> {
+    if len == 0 || page_size == 0 || (size > 0 && size < len) {
+        return None;
+    }
+    if size > 0 {
+        mapoffset.checked_add(size)?;
+    }
+    mapoffset.checked_add(offset)?.checked_add(len)?;
+    // why: spa_data.maxsize describes the region starting at mapoffset, not byte 0 of the fd
+    let region_end = offset.checked_add(len)?;
+    if max > 0 && region_end > max {
+        return None;
+    }
+    let base = mapoffset - (mapoffset % page_size);
+    let slice_offset = (mapoffset - base).checked_add(offset)?;
+    let map_len = slice_offset.checked_add(len)?;
+    let base_i64 = i64::try_from(base).ok()?;
+    Some((base_i64, map_len, slice_offset))
+}
+
+/// Records why a frame was dropped before the first frame arrived.
+pub fn record_drop_reason(slot: &Mutex<Option<String>>, reason: &'static str) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(reason.to_string());
+    }
+}
+
+/// Formats the error returned when no first frame arrives before `timeout`.
+pub fn first_frame_timeout_error(timeout: Duration, last_drop: Option<&str>) -> String {
+    let base = format!(
+        "pipewire: timed out waiting for the first frame: no frame from the compositor in {} s",
+        timeout.as_secs()
+    );
+    match last_drop {
+        Some(reason) => format!("{base} (last frame dropped: {reason})"),
+        None => base,
+    }
+}
+
 /// Waits for `publish_frame`'s first signal, a setup error from the
 /// PipeWire thread, or `timeout`.
 pub fn wait_for_first_frame(ready: &mpsc::Receiver<Result<(), String>>, timeout: Duration) -> Result<(), String> {
     match ready.recv_timeout(timeout) {
         Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "pipewire: timed out waiting for the first frame: no frame from the compositor in {} s",
-            timeout.as_secs()
-        )),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(first_frame_timeout_error(timeout, None)),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err("pipewire thread ended".into()),
     }
 }
 
+/// Waits for `publish_frame`'s first signal, a setup error from the
+/// PipeWire thread, or `timeout`, appending the last drop reason on timeout.
+pub fn wait_for_first_frame_with_reason(
+    ready: &mpsc::Receiver<Result<(), String>>,
+    timeout: Duration,
+    last_drop: &Mutex<Option<String>>,
+) -> Result<(), String> {
+    match ready.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let reason = last_drop.lock().ok().and_then(|guard| guard.clone());
+            Err(first_frame_timeout_error(timeout, reason.as_deref()))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("pipewire thread ended".into()),
+    }
+}
+
+// ------------------------------------------------------------------ the share picker
+
+/// How long one start may wait for the user in the desktop's share picker
+/// (and its remote-control prompt), across every step of that start: one
+/// bounded wait, so a picker nobody answers ends the run instead of hanging.
+pub const PICKER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The start of the error when nobody answered the picker in time. Retries
+/// look for it, so a picker nobody answered is not opened again.
+pub const PICKER_TIMED_OUT: &str = "nobody answered the desktop's share picker";
+
+/// The line printed before the portal may show its picker, so a run that
+/// waits for a click says so (Hyprland's picker printed nothing, and the
+/// run looked hung).
+/// `restoring`: a saved choice is sent, so the picker shows only if the
+/// desktop refuses it.
+pub fn picker_line(private: Option<&str>, remote: bool, restoring: bool, wait: Duration) -> String {
+    let what = match private {
+        Some(name) => format!("the {name} window (Private mode shares only that window)"),
+        None => "the screen to share (Freefall sees only what you pick there)".into(),
+    };
+    let control = if remote {
+        ", and allow remote control (drive mode moves the pointer and types)"
+    } else {
+        ""
+    };
+    let start = if restoring {
+        "asking your desktop for the share you picked before; if its share picker opens instead,"
+    } else {
+        "waiting for your desktop's share picker:"
+    };
+    format!(
+        "{start} pick {what}{control}. Freefall waits {} s, then stops.",
+        wait.as_secs()
+    )
+}
+
+/// The error when the picker step `method` had no answer within `wait`.
+pub fn picker_timed_out(method: &str, wait: Duration) -> String {
+    format!(
+        "{PICKER_TIMED_OUT} within {} s ({method}), so Freefall stopped: run it again and pick in the \
+         picker, or press Cancel there",
+        wait.as_secs()
+    )
+}
+
+/// How long the next portal Response may take: what is left of the picker
+/// wait when one is running (never less than zero), `otherwise` outside it.
+pub fn response_wait(
+    picker_until: Option<std::time::Instant>,
+    now: std::time::Instant,
+    otherwise: Duration,
+) -> Duration {
+    match picker_until {
+        Some(until) => until.saturating_duration_since(now).max(PICKER_STEP_MIN),
+        None => otherwise,
+    }
+}
+
+/// Each picker step gets at least this long, so a user who picks near the
+/// end of the wait still leaves the next step (Start) time to answer.
+pub const PICKER_STEP_MIN: Duration = Duration::from_secs(10);
+
+/// Wait for a portal Response that a helper thread forwards on `answered`.
+/// `picker`: the wait is the user's (the picker error), not the portal's.
+pub fn wait_response<T>(
+    answered: &std::sync::mpsc::Receiver<Option<T>>,
+    wait: Duration,
+    method: &str,
+    picker: bool,
+) -> Result<T, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    match answered.recv_timeout(wait) {
+        Ok(Some(msg)) => Ok(msg),
+        Ok(None) | Err(RecvTimeoutError::Disconnected) => Err("the portal went away".into()),
+        // The whole picker wait, not what was left of it for this step.
+        Err(RecvTimeoutError::Timeout) if picker => Err(picker_timed_out(method, PICKER_TIMEOUT)),
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "the portal did not answer {method} within {} s",
+            wait.as_secs()
+        )),
+    }
+}
+
+/// Whether a D-Bus error says the portal has no such interface: GDBus
+/// answers Properties.Get with "No such interface", and a method call with
+/// UnknownInterface or UnknownMethod naming it.
+pub fn no_such_interface(error: &str) -> bool {
+    error.contains("No such interface") || error.contains("UnknownInterface")
+}
+
+/// Drive mode on a desktop whose portal has no RemoteDesktop interface
+/// (xdg-desktop-portal-hyprland, for one): said before any picker opens.
+pub fn no_remote_desktop() -> String {
+    "drive mode needs the desktop portal's RemoteDesktop interface to move the pointer and type, and \
+     this desktop's portal has none (xdg-desktop-portal-hyprland does not offer it): dry-run, guide \
+     and background (with --private) still work here"
+        .into()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picker_line_says_what_to_pick_and_how_long_it_waits() {
+        let full = picker_line(None, false, false, PICKER_TIMEOUT);
+        assert!(
+            full.starts_with("waiting for your desktop's share picker: pick the screen"),
+            "{full}"
+        );
+        assert!(full.ends_with("Freefall waits 60 s, then stops."), "{full}");
+        assert!(!full.contains("remote control"));
+        let private = picker_line(Some("gedit"), false, false, PICKER_TIMEOUT);
+        assert!(
+            private.contains("pick the gedit window (Private mode shares only that window)"),
+            "{private}"
+        );
+        let drive = picker_line(None, true, false, PICKER_TIMEOUT);
+        assert!(
+            drive.contains("allow remote control (drive mode moves the pointer and types)"),
+            "{drive}"
+        );
+        // A saved choice the desktop may refuse (GNOME shows its dialog then).
+        let restoring = picker_line(None, false, true, PICKER_TIMEOUT);
+        assert!(
+            restoring.starts_with(
+                "asking your desktop for the share you picked before; if its share picker opens instead, pick the screen"
+            ),
+            "{restoring}"
+        );
+    }
+
+    #[test]
+    fn a_picker_nobody_answers_ends_with_a_clear_error_within_the_wait() {
+        // A fake portal that never answers: the helper thread keeps the
+        // sender alive and sends nothing.
+        let (tx, rx) = std::sync::mpsc::channel::<Option<u32>>();
+        let started = std::time::Instant::now();
+        let err = wait_response(&rx, Duration::from_millis(50), "SelectSources", true).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            err.starts_with(PICKER_TIMED_OUT) && err.contains("(SelectSources)"),
+            "{err}"
+        );
+        // It names the whole wait, not what was left of it for this step.
+        assert!(err.contains("within 60 s"), "{err}");
+        assert!(!retry_without_cursor(&err) && !crate::restore::retry_without_token(true, &err));
+        // Outside the picker, the portal's own timeout words.
+        let err = wait_response(&rx, Duration::from_millis(10), "CreateSession", false).unwrap_err();
+        assert_eq!(err, "the portal did not answer CreateSession within 0 s");
+        drop(tx);
+    }
+
+    #[test]
+    fn a_portal_that_answers_or_goes_away_is_told_apart_from_a_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Some(7u32)).unwrap();
+        assert_eq!(wait_response(&rx, Duration::from_secs(1), "Start", true), Ok(7));
+        tx.send(None).unwrap();
+        assert_eq!(
+            wait_response(&rx, Duration::from_secs(1), "Start", true).unwrap_err(),
+            "the portal went away"
+        );
+        drop(tx);
+        assert_eq!(
+            wait_response(&rx, Duration::from_secs(1), "Start", true).unwrap_err(),
+            "the portal went away"
+        );
+    }
+
+    #[test]
+    fn the_picker_wait_is_shared_by_every_step_of_one_start() {
+        let now = std::time::Instant::now();
+        let until = Some(now + PICKER_TIMEOUT);
+        assert_eq!(response_wait(until, now, Duration::from_secs(120)), PICKER_TIMEOUT);
+        let later = now + Duration::from_secs(45);
+        assert_eq!(
+            response_wait(until, later, Duration::from_secs(120)),
+            Duration::from_secs(15)
+        );
+        // A pick near the end still leaves the next step (Start) time to answer.
+        assert_eq!(
+            response_wait(until, now + Duration::from_secs(55), Duration::from_secs(120)),
+            PICKER_STEP_MIN
+        );
+        assert_eq!(
+            response_wait(until, now + Duration::from_secs(90), Duration::from_secs(120)),
+            PICKER_STEP_MIN
+        );
+        assert_eq!(
+            response_wait(None, now, Duration::from_secs(120)),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn select_sources_is_asked_again_without_a_cursor_only_for_other_errors() {
+        assert!(retry_without_cursor(
+            "portal: org.freedesktop.DBus.Error.InvalidArgs: cursor_mode"
+        ));
+        assert!(!retry_without_cursor(&response(1).unwrap_err()));
+        assert!(!retry_without_cursor(&picker_timed_out(
+            "SelectSources",
+            PICKER_TIMEOUT
+        )));
+    }
+
+    #[test]
+    fn a_portal_without_remote_desktop_is_recognised_and_names_the_modes_that_work() {
+        // busctl on xdg-desktop-portal-hyprland: ScreenCast version 6, RemoteDesktop "No such interface".
+        assert!(no_such_interface(
+            "portal: org.freedesktop.DBus.Error.InvalidArgs: No such interface \u{201c}org.freedesktop.portal.RemoteDesktop\u{201d}"
+        ));
+        assert!(no_such_interface(
+            "portal: org.freedesktop.DBus.Error.UnknownInterface: RemoteDesktop"
+        ));
+        assert!(!no_such_interface("portal: org.freedesktop.DBus.Error.NoReply"));
+        let why = no_remote_desktop();
+        assert!(
+            why.starts_with("drive mode needs the desktop portal's RemoteDesktop interface"),
+            "{why}"
+        );
+        assert!(
+            why.contains("dry-run, guide and background (with --private) still work"),
+            "{why}"
+        );
+    }
 
     fn node(id: u32, serial: Option<u64>) -> RemoteNode {
         RemoteNode { id, serial }
@@ -260,58 +655,21 @@ mod tests {
     }
 
     #[test]
-    fn first_frame_supplies_missing_portal_bounds_before_ready() {
-        let stream = Stream::default();
-        let latest: Mutex<Option<[u32; 2]>> = Mutex::new(None);
-        let (tx, rx) = mpsc::channel();
-        let bounds = || stream.bounds(*latest.lock().unwrap());
-        assert_eq!(bounds(), None);
-        assert!(
-            wait_for_first_frame(&rx, Duration::ZERO)
-                .unwrap_err()
-                .contains("timed out")
-        );
-
-        publish_frame(&latest, [2, 1], &tx);
-        wait_for_first_frame(&rx, Duration::ZERO).unwrap();
-        assert_eq!(bounds(), Some([0.0, 0.0, 2.0, 1.0]));
-
-        // Later frames replace the newest one and never signal again.
-        publish_frame(&latest, [3, 1], &tx);
-        assert_eq!(bounds(), Some([0.0, 0.0, 3.0, 1.0]));
-        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    }
-
-    #[test]
-    fn startup_preserves_setup_errors_and_detects_worker_exit() {
-        let (tx, rx) = mpsc::channel();
-        tx.send(Err("pipewire: setup failed".into())).unwrap();
-        drop(tx);
-        assert_eq!(
-            wait_for_first_frame(&rx, Duration::ZERO).unwrap_err(),
-            "pipewire: setup failed"
-        );
-        assert_eq!(
-            wait_for_first_frame(&rx, Duration::ZERO).unwrap_err(),
-            "pipewire thread ended"
-        );
-    }
-
-    #[test]
     fn a_failed_format_negotiation_stops_at_once_with_a_clear_error() {
         // public #1495: the link fails with "no more input formats"; the
-        // stream's error state is sent on the ready channel and ends the
-        // wait right away, not after FIRST_FRAME_TIMEOUT.
-        let (tx, rx) = mpsc::channel();
+        // stream's error state fails the frame slot and ends the wait right
+        // away, not after FIRST_FRAME_TIMEOUT.
+        let slot = std::sync::Arc::new(crate::frames::FrameSlot::new());
+        let shared = slot.clone();
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            let _ = tx.send(Err(stream_failed("no more input formats")));
+            shared.fail(stream_failed("no more input formats"));
         });
         let start = std::time::Instant::now();
-        let err = wait_for_first_frame(&rx, FIRST_FRAME_TIMEOUT).unwrap_err();
+        let err = slot.wait_frame(FIRST_FRAME_TIMEOUT).unwrap_err();
         worker.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
-        assert!(!err.contains("timed out"), "{err}");
+        assert!(!err.contains("no frame from the compositor"), "{err}");
         assert!(err.contains("no video format Freefall can read"), "{err}");
         assert!(err.contains("no more input formats"), "{err}");
         assert!(err.contains("capture stopped"), "{err}");
@@ -335,12 +693,122 @@ mod tests {
         assert!(err.contains("no frame from the compositor"), "{err}");
     }
 
+    #[test]
+    fn select_cursor_mode_prefers_embedded_then_hidden_then_none() {
+        assert_eq!(
+            select_cursor_mode(Some(CURSOR_HIDDEN | CURSOR_EMBEDDED)),
+            Some(CURSOR_EMBEDDED)
+        );
+        assert_eq!(select_cursor_mode(Some(CURSOR_EMBEDDED | 4)), Some(CURSOR_EMBEDDED));
+        assert_eq!(select_cursor_mode(Some(CURSOR_HIDDEN | 4)), Some(CURSOR_HIDDEN));
+        assert_eq!(select_cursor_mode(Some(4)), None);
+        assert_eq!(select_cursor_mode(Some(0)), None);
+        assert_eq!(select_cursor_mode(None), None);
+    }
+
+    #[test]
+    fn retry_without_cursor_only_retries_cursor_or_invalid_argument_errors() {
+        assert!(retry_without_cursor("portal: unsupported cursor_mode"));
+        assert!(retry_without_cursor("portal: Invalid argument"));
+        assert!(retry_without_cursor("portal: option not supported"));
+        assert!(retry_without_cursor("portal: unknown cursor option"));
+        assert!(!retry_without_cursor("the portal request failed"));
+        assert!(!retry_without_cursor("unknown error"));
+        assert!(!retry_without_cursor("permission denied"));
+        assert!(!retry_without_cursor("the user cancelled the portal dialog"));
+        assert!(!retry_without_cursor(
+            "the portal did not answer SelectSources within 120 s"
+        ));
+        assert!(!retry_without_cursor("request timed out"));
+        assert!(!retry_without_cursor("the portal went away"));
+    }
+
+    #[test]
+    fn frame_bytes_needed_checks_dimensions_stride_and_overflow() {
+        assert_eq!(frame_bytes_needed(10, 4, 0), Some((40, 160)));
+        assert_eq!(frame_bytes_needed(10, 4, 64), Some((64, 232)));
+        assert_eq!(frame_bytes_needed(0, 4, 0), None);
+        assert_eq!(frame_bytes_needed(10, 0, 0), None);
+        assert_eq!(frame_bytes_needed(10, 4, 39), None);
+        assert_eq!(frame_bytes_needed(u32::MAX, 2, i32::MAX), None);
+        assert_eq!(frame_bytes_needed(u32::MAX, u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn checked_frame_bytes_returns_exact_needed_slice_within_bounds() {
+        let buf: Vec<u8> = (0..32).collect();
+        assert_eq!(checked_frame_bytes(&buf, 4, 16, 12), Some(&buf[4..16]));
+        assert_eq!(checked_frame_bytes(&buf, 4, 12, 12), Some(&buf[4..16]));
+        assert_eq!(checked_frame_bytes(&buf, 4, 11, 12), None);
+        assert_eq!(checked_frame_bytes(&buf, 24, 12, 12), None);
+        assert_eq!(checked_frame_bytes(&buf, 4, 30, 12), None);
+        assert_eq!(checked_frame_bytes(&buf, usize::MAX, 12, 12), None);
+    }
+
+    #[test]
+    fn dmabuf_map_range_aligns_mapoffset_and_checks_bounds_and_overflow() {
+        // Page-aligned and unaligned mapoffset.
+        assert_eq!(dmabuf_map_range(0, 10, 20, 20, 8192, 4096), Some((0, 30, 10)));
+        assert_eq!(dmabuf_map_range(4096, 10, 20, 20, 8192, 4096), Some((4096, 30, 10)));
+        assert_eq!(dmabuf_map_range(4106, 8, 20, 20, 8192, 4096), Some((4096, 38, 18)));
+        // size == 0 is allowed when unknown.
+        assert_eq!(dmabuf_map_range(4096, 0, 0, 4096, 8192, 4096), Some((4096, 4096, 0)));
+        // size > 0 && size < len is rejected.
+        assert_eq!(dmabuf_map_range(0, 0, 19, 20, 8192, 4096), None);
+        // spa_data.maxsize is relative to mapoffset, not byte 0 of the fd.
+        assert_eq!(dmabuf_map_range(4096, 0, 4096, 4096, 4096, 4096), Some((4096, 4096, 0)));
+        // offset + len > max is rejected.
+        assert_eq!(dmabuf_map_range(4096, 16, 4096, 4096, 4096, 4096), None);
+        // Overflow on mapoffset + size or mapoffset + offset + len.
+        assert_eq!(dmabuf_map_range(usize::MAX, 0, 1, 1, 0, 4096), None);
+        assert_eq!(dmabuf_map_range(4096, usize::MAX, 0, 1, 0, 4096), None);
+        // Empty len or zero page_size.
+        assert_eq!(dmabuf_map_range(0, 0, 0, 0, 8192, 4096), None);
+        assert_eq!(dmabuf_map_range(0, 0, 0, 4, 8192, 0), None);
+    }
+
+    #[test]
+    fn wait_for_first_frame_with_reason_reports_last_drop_on_timeout() {
+        let (_tx, rx) = mpsc::channel::<Result<(), String>>();
+        let last_drop = Mutex::new(None);
+        let plain = wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).unwrap_err();
+        assert_eq!(plain, first_frame_timeout_error(Duration::ZERO, None));
+        assert!(!plain.contains("last frame dropped"), "{plain}");
+
+        record_drop_reason(&last_drop, "frame reported empty dimensions");
+        record_drop_reason(&last_drop, "DMA-BUF modifier is not linear (not CPU-readable)");
+        let err = wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).unwrap_err();
+        assert!(
+            err.ends_with(" (last frame dropped: DMA-BUF modifier is not linear (not CPU-readable))"),
+            "{err}"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        assert!(wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).is_ok());
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("pipewire: setup failed".into())).unwrap();
+        drop(tx);
+        assert_eq!(
+            wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).unwrap_err(),
+            "pipewire: setup failed"
+        );
+        assert_eq!(
+            wait_for_first_frame_with_reason(&rx, Duration::ZERO, &last_drop).unwrap_err(),
+            "pipewire thread ended"
+        );
+    }
     /// KDE Plasma on Wayland: a window stream's portal properties carry no
     /// size (or 0 x 0). Private mode has no window until the first frame,
     /// and then the window fills the frame. A frame that arrives on the
-    /// PipeWire thread reaches the capture side through the shared slot.
+    /// PipeWire thread reaches the capture side through the shared
+    /// `FrameSlot` (public #801's case, on #365's first-frame wait).
     #[test]
     fn kde_window_stream_without_a_size_gets_its_window_from_the_first_frame() {
+        use crate::frames::{FrameSlot, RawFrame};
+        use crate::pixels::PixelFormat;
+
         let t = TargetBinding { pid: 7, start_time: 8 };
         for size in [None, Some([0, 0])] {
             let kde = Stream {
@@ -350,19 +818,24 @@ mod tests {
                 source_type: Some(SOURCE_WINDOW),
                 serial: None,
             };
-            let latest = std::sync::Arc::new(Mutex::new(None::<[u32; 2]>));
-            let (tx, rx) = mpsc::channel();
-            assert!(private_window(&kde, t, *latest.lock().unwrap()).is_empty());
+            let slot = std::sync::Arc::new(FrameSlot::private());
+            assert!(private_window(&kde, t, slot.latest_size().unwrap()).is_empty());
 
-            let shared = latest.clone();
+            let shared = slot.clone();
             let worker = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(20));
-                publish_frame(&shared, [750, 444], &tx);
+                shared.put(RawFrame {
+                    width: 750,
+                    height: 444,
+                    stride: 750 * 4,
+                    format: PixelFormat::BGRX,
+                    data: vec![0x80; 750 * 444 * 4],
+                });
             });
-            wait_for_first_frame(&rx, FIRST_FRAME_TIMEOUT).unwrap();
+            let first = slot.wait_frame(FIRST_FRAME_TIMEOUT).unwrap();
             worker.join().unwrap();
             assert_eq!(
-                private_window(&kde, t, *latest.lock().unwrap()),
+                private_window(&kde, t, Some([first.width, first.height])),
                 vec![WindowInfo {
                     owner: t,
                     rect: [0.0, 0.0, 750.0, 444.0],
@@ -390,6 +863,19 @@ mod tests {
             serial: None,
         };
         assert_eq!(monitor.bounds(None), Some([1920.0, 0.0, 2560.0, 1440.0]));
+        assert_eq!(monitor.origin(false), [1920.0, 0.0]);
+        // A window stream that reports where the window sits (KDE does) is
+        // still its own display: pointer points are already window-relative.
+        let moved_window = Stream {
+            node: 42,
+            position: Some([1920, 100]),
+            size: Some([800, 600]),
+            source_type: Some(SOURCE_WINDOW),
+            serial: None,
+        };
+        assert_eq!(moved_window.origin(true), [0.0, 0.0]);
+        assert_eq!(moved_window.origin(false), [1920.0, 100.0]);
+        assert_eq!(Stream::default().origin(false), [0.0, 0.0]);
         let t = TargetBinding { pid: 5, start_time: 6 };
         assert!(
             private_window(&monitor, t, None).is_empty(),
@@ -407,8 +893,19 @@ mod tests {
             size: Some([0, 0]),
             ..window.clone()
         };
-        assert_eq!(empty.bounds(None), None, "a 0 x 0 size is no size");
+        assert_eq!(empty.bounds(None), None, "a 0x0 stream size is empty");
         assert_eq!(empty.bounds(Some([800, 600])), Some([0.0, 0.0, 800.0, 600.0]));
+        assert!(validate_private_source(&window).is_ok());
+        assert!(validate_private_source(&monitor).unwrap_err().contains("whole screen"));
+        let unknown = Stream {
+            source_type: None,
+            ..window.clone()
+        };
+        assert!(
+            validate_private_source(&unknown)
+                .unwrap_err()
+                .contains("did not identify")
+        );
         let w = private_window(&window, t, Some([800, 600]));
         assert_eq!(
             w,
@@ -417,6 +914,32 @@ mod tests {
                 rect: [0.0, 0.0, 800.0, 600.0],
                 on_screen: true
             }]
+        );
+    }
+
+    #[test]
+    fn missing_remote_devices_checks_keyboard_and_pointer_bits() {
+        assert_eq!(missing_remote_devices(Some(DEVICE_KEYBOARD | DEVICE_POINTER)), None);
+        assert_eq!(missing_remote_devices(Some(DEVICE_KEYBOARD | DEVICE_POINTER | 4)), None);
+        let err_ptr = missing_remote_devices(Some(DEVICE_KEYBOARD)).unwrap();
+        assert!(
+            err_ptr.contains("pointer") && !err_ptr.contains("keyboard"),
+            "{err_ptr}"
+        );
+        let err_kbd = missing_remote_devices(Some(DEVICE_POINTER)).unwrap();
+        assert!(
+            err_kbd.contains("keyboard") && !err_kbd.contains("pointer"),
+            "{err_kbd}"
+        );
+        let err_zero = missing_remote_devices(Some(0)).unwrap();
+        assert!(
+            err_zero.contains("keyboard") && err_zero.contains("pointer"),
+            "{err_zero}"
+        );
+        let err_none = missing_remote_devices(None).unwrap();
+        assert!(
+            err_none.contains("keyboard") && err_none.contains("pointer"),
+            "{err_none}"
         );
     }
 }

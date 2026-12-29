@@ -1,5 +1,6 @@
 import ApplicationServices
 import AVFoundation
+import Combine
 import CoreGraphics
 import Foundation
 import Security
@@ -53,10 +54,19 @@ import Testing
     @Test func elementCommandsAreRefusedOutsideTheTargetApp() {
         let node = AXNode.application(pid: 1)  // launchd: never acted on, only its pid is read
         let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 1)
-        // No target app: no element command runs, in any mode (Guide refuses it before looking).
+        // No target app: element lines act only in the app commands go to
+        // (Executor.elementApp). With none (only Freefall in front) nothing
+        // runs; an element of another app is refused before any AX read. In
+        // any mode (Guide refuses it before looking).
         for mode in InputMode.allCases {
-            let out = Executor(mode: mode).executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
+            let none = Executor(mode: mode)
+            none.frontmostPID = { nil }
+            let out = none.executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
             #expect(!out.ok && out.error == (mode == .guide ? Executor.guideRefusal : "no_target_app") && out.planned.isEmpty)
+            let other = Executor(mode: mode)
+            other.frontmostPID = { 42 }
+            let off = other.executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
+            #expect(!off.ok && off.error == (mode == .guide ? Executor.guideRefusal : "off_target_element") && off.planned.isEmpty)
         }
         // The element belongs to another process than the target: refused before any AX read or action.
         let finder = Executor(mode: .background, targetApp: "com.apple.finder")
@@ -106,8 +116,24 @@ import Testing
         e.frontmostWait = 0
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         e.targetAlive = alive
+        e.bringForward = { _ in }
         e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         return (e, poster)
+    }
+
+    /// Keys, like a press, first bring the shared app to the front.
+    @Test func privateDriveBringsTheSharedAppForwardBeforeKeys() {
+        for cmd in [Command.press(keys: ["cmd", "shift", "r"]), .type(text: "hi")] {
+            var front: pid_t = 999
+            let (e, poster) = privateDrive(front: { front })
+            e.bringForward = { pid in
+                #expect(pid == 42 && poster.log.isEmpty)
+                front = pid
+            }
+            let out = e.execute(cmd, mapping: nil)
+            #expect(out.ok && out.via == "pid-events" && !poster.log.isEmpty)
+            #expect(poster.log.allSatisfy { $0.1 == .process(42) })
+        }
     }
 
     @Test func privateDriveTypesNothingWhenTheSharedAppIsNotInFront() {
@@ -480,6 +506,69 @@ import Testing
         #expect(drive.interruptsOnInput)
     }
 
+    /// Private Drive: a press on an app that is not in front would only bring
+    /// it forward and be lost, so the app comes to the front before the press.
+    @Test func privateDriveBringsTheSharedAppForwardBeforeAPress() {
+        let m = Mapping(shotW: 1000, shotH: 1000, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+        let click = Command.click(x: 150, y: 150, button: .left, count: 1)
+        var front: pid_t = 999
+        var asked: [pid_t] = []
+        func make(comes: Bool = true, then: @escaping () -> Void = {}) -> (Executor, RecordingPoster) {
+            front = 999
+            asked = []
+            let (e, poster) = privateDrive(front: { front })
+            e.windowStack = { [StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true)] }
+            e.windowUnder = { _, _ in 7 }
+            e.bringForward = { pid in
+                #expect(poster.log.isEmpty)  // before anything is posted
+                asked.append(pid)
+                if comes { front = pid }
+                then()
+            }
+            return (e, poster)
+        }
+        let (e, poster) = make()
+        #expect(e.execute(click, mapping: m).ok && asked == [42])
+        #expect(poster.log.map(\.0.kind) == [.mouseMove, .mouseDown, .mouseUp])
+        // Already in front: not asked again.
+        #expect(e.execute(click, mapping: m).ok && asked == [42])
+
+        // It does not come forward: nothing is pressed, and that is not "ok".
+        let (stuck, none) = make(comes: false)
+        let out = stuck.execute(click, mapping: m)
+        #expect(!out.ok && out.error == Executor.pressOffTarget && out.via == "none")
+        #expect(none.log.isEmpty && stuck.held.isEmpty)
+
+        // Another window of the app, or of another app, is now under the point.
+        let (other, quiet) = make()
+        var ids: [CGWindowID] = [7, 8]
+        other.windowUnder = { _, _ in ids.removeFirst() }
+        #expect(other.execute(click, mapping: m).error == "stale_target" && quiet.log.isEmpty)
+        var covered = false
+        let (under, still) = make(then: { covered = true })
+        under.windowStack = { [StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: !covered)] }
+        #expect(under.execute(click, mapping: m).error == "stale_target" && still.log.isEmpty)
+
+        // A click another app's window covers is refused without moving any app.
+        let (blocked, silent) = make()
+        blocked.windowStack = { [StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: false)] }
+        #expect(blocked.execute(click, mapping: m).error?.hasPrefix("off_target_window") == true)
+        #expect(asked.isEmpty && silent.log.isEmpty)
+    }
+
+    /// The reported bug: a click on the shared app while another app was in
+    /// front only brought it forward, the click itself was lost, and the step
+    /// still came back "ok". A press the app is not in front for must not be
+    /// reported as done, and must not be posted.
+    @Test func privateDriveNeverReportsAPressDoneWhileTheSharedAppStaysBack() {
+        let m = Mapping(shotW: 1000, shotH: 1000, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+        let (e, poster) = privateDrive(front: { 999 })
+        e.windowStack = { [StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true)] }
+        let out = e.execute(.click(x: 150, y: 150, button: .left, count: 1), mapping: m)
+        #expect(!out.ok)
+        #expect(!poster.log.contains { $0.0.kind == .mouseDown || $0.0.kind == .mouseUp })
+    }
+
     /// Screen mode: drive clicks are not limited to the target's windows
     /// (the agent may act on any window). Recording poster: nothing is posted.
     @Test func driveOnTheWholeScreenMayClickAnyWindow() {
@@ -595,6 +684,72 @@ import Testing
         #expect(refused([base], 50, 50))
     }
 
+    /// Freefall's status pill over the point gets out of the way; one that
+    /// stays (a confirmation) still blocks the click.
+    @Test func driveWaitsForItsOwnPillToYield() {
+        let m = Mapping(shotW: 1000, shotH: 1000, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+        for yields in [true, false] {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+            // The pill that yields does so on the 3rd stack read: give it 5 s (a hang
+            // guard; the wait ends at that read), not 0.05 s of wall time a busy runner
+            // spends before the 2nd. The one that stays still waits its short window out.
+            ex.pillWait = yields ? 5 : 0.05
+            var asked = 0
+            let app = StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true)
+            let pill = StackedWindow(x: 140, y: 140, w: 100, h: 26, isTarget: false, owner: "Freefall")
+            ex.windowStack = {
+                asked += 1
+                return yields && asked > 2 ? [app] : [pill, app]
+            }
+            let out = ex.execute(.click(x: 150, y: 150, button: .left, count: 1), mapping: m)
+            #expect(out.ok == yields && poster.log.isEmpty == !yields)
+            #expect(OwnWindows.pillYields)
+        }
+    }
+
+    /// macOS 27 lists the mouse pointer as a window: it never blocks a click,
+    /// but another app's window at the same level still does.
+    @Test func theMousePointerIsNotAWindowInTheWay() {
+        let m = Mapping(shotW: 1000, shotH: 1000, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+        let level = Int(CGWindowLevelForKey(.cursorWindow))
+        let windowServer: pid_t = 88
+        /// Clicks at (200, 200) with the pointer at `pointer` and one row at the cursor level on top.
+        func clicks(_ top: [String: Any], pointer: (x: Double, y: Double) = (200, 200)) -> Bool {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+            let info = [top, row(500, layer: 0, 100, 100, 400, 300, name: "FixtureApp")]
+            ex.windowStack = {
+                Executor.clickStack(info, target: 500, own: 700, ownClickThrough: [], ownTakingClicks: [],
+                                    pointer: pointer, windowServer: windowServer)
+            }
+            let out = ex.execute(.click(x: 200, y: 200, button: .left, count: 1), mapping: m)
+            #expect(out.ok == !poster.log.isEmpty)
+            return out.ok
+        }
+        // The real WindowServer's pointer-sized row under the pointer passes.
+        #expect(clicks(row(windowServer, layer: level, 195, 195, 28, 40, name: "Window Server")))
+        // Another app's window at that level blocks.
+        #expect(!clicks(row(600, layer: level, 195, 195, 28, 40, name: "Slack")))
+        // A small cursor-level window from another process that calls itself
+        // "Window Server" still blocks: the owner is matched by pid, not name.
+        #expect(!clicks(row(600, layer: level, 184, 184, 32, 32, name: "Window Server")))
+        // The real WindowServer's pointer-sized row away from the pointer is
+        // not the pointer, so it still blocks.
+        #expect(!clicks(row(windowServer, layer: level, 184, 184, 32, 32, name: "Window Server"), pointer: (600, 600)))
+        // Only a pointer-sized row: a large WindowServer window at that level still blocks.
+        #expect(!clicks(row(windowServer, layer: level, 0, 0, 1000, 1000, name: "Window Server")))
+        // With no WindowServer pid known, no row is taken for the pointer.
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        let info = [row(windowServer, layer: level, 195, 195, 28, 40, name: "Window Server"),
+                    row(500, layer: 0, 100, 100, 400, 300, name: "FixtureApp")]
+        ex.windowStack = {
+            Executor.clickStack(info, target: 500, own: 700, ownClickThrough: [], ownTakingClicks: [], pointer: (200, 200), windowServer: nil)
+        }
+        #expect(!ex.execute(.click(x: 200, y: 200, button: .left, count: 1), mapping: m).ok && poster.log.isEmpty)
+    }
+
     /// End to end through the executor: a floating panel from another pid
     /// on layer 3 over the target posts nothing.
     @Test func driveRefusesClicksUnderAnotherAppsFloatingPanel() {
@@ -608,12 +763,12 @@ import Testing
         // The brain gets a fixed line; only the local note names the app on top.
         let covered = ex.execute(.click(x: 200, y: 200, button: .left, count: 1), mapping: m)
         #expect(!covered.ok && covered.error == "off_target_window: blocked by another app's window")
-        #expect(covered.localNote == "Blocked by Slack")
+        #expect(covered.localNote?.text == "Blocked by Slack")
         #expect(!"\(covered.observedJSON)".contains("Slack"))
         // The menu bar belongs to the Window Server, not the target.
         let menuBar = ex.execute(.click(x: 40, y: 10, button: .left, count: 1), mapping: m)
         #expect(menuBar.error == "off_target_window: blocked by another app's window")
-        #expect(menuBar.localNote == "Blocked by Window Server")
+        #expect(menuBar.localNote?.text == "Blocked by Window Server")
         // A gap (no window under the point) has no blocker and no note.
         let gap = ex.execute(.click(x: 700, y: 500, button: .left, count: 1), mapping: m)
         #expect(gap.error?.hasPrefix("off_target_window: ") == true && !gap.error!.contains("blocked by"))
@@ -638,7 +793,7 @@ import Testing
         for owner in [nil, ""] as [String?] {
             let msg = Executor.offTarget(app: "FixtureApp", blocker: StackedWindow(x: 0, y: 0, w: 1, h: 1, isTarget: false, owner: owner))
             #expect(msg.error == "off_target_window: blocked by another app's window")
-            #expect(msg.localNote == "Blocked by another window")
+            #expect(msg.localNote?.text == "Blocked by another window")
         }
     }
 
@@ -647,7 +802,7 @@ import Testing
     @MainActor @Test func localNoteIsLoggedNotSent() {
         let s = ClientSession(config: SessionConfig())
         var logged = [String]()
-        s.events.log = { logged.append($0) }
+        s.events.log = { logged.append($0.text) }
         let cmd = WireCommand(cmdID: "c1", line: "click 1 1", frameSeq: nil, mode: "drive")
         var out = ExecOutcome(ok: false, error: "off_target_window: blocked by another app's window", via: "none")
         out.localNote = "Blocked by Slack"
@@ -999,6 +1154,241 @@ import Testing
         #expect(BuddyState(label: "whatever") == .idle)
     }
 
+    @MainActor @Test func activityWakesAHiddenOverlayBeforeItsNextIdlePoll() throws {
+        for event in ["confirm", "flight", "audio", "drawing"] {
+            let c = OverlayController()
+            c.readPointer = { .zero }
+            c.model.visible = false
+            c.startStepping()
+            defer { c.hide() }
+            c.timer?.fire()  // now sleeping for 250 ms
+            let sleeping = try #require(c.timer)
+            #expect(sleeping.isValid && sleeping.timeInterval == 0.25)
+            switch event {
+            case "confirm": c.model.requestConfirm(id: "test", summary: "Check", countdown: 3)
+            case "flight": c.model.fly(to: CGPoint(x: 200, y: 120)) {}
+            case "audio": c.model.setMicLevel(0.7)
+            default:
+                try c.drawing.store.add(DrawItem(spec: DrawSpec(shape: .box, text: "Save", id: "save"),
+                    place: DrawPlacement(rect: CGRect(x: 100, y: 100, width: 200, height: 80)), start: BuddyModel.now))
+            }
+            let awake = try #require(c.timer)
+            #expect(awake.isValid && awake.timeInterval == 1.0 / 60, "Still asleep for \(event)")
+            c.hide()
+            c.model.setMicLevel(0.4)
+            #expect(c.timer == nil)
+        }
+    }
+
+    @MainActor @Test func idleWakeRearmsAfterEachAnimationAndStopsOnHide() throws {
+        let c = OverlayController()
+        c.readPointer = { .zero }
+        c.model.followPointer = false
+        c.model.visible = false
+        c.startStepping()
+        defer { c.hide() }
+        for _ in 0..<3 {
+            c.timer?.fire()
+            let idle = try #require(c.timer)
+            #expect(idle.timeInterval == 0.25)
+            idle.fire()  // Publishing the resting pose must not wake the timer.
+            #expect(c.timer === idle)
+            c.model.state = .thinking
+            let active = try #require(c.timer)
+            #expect(!idle.isValid && active.timeInterval == 1.0 / 60)
+            c.model.state = .working
+            active.fire()
+            #expect(c.timer === active && active.isValid)
+            c.model.state = .idle
+        }
+        c.timer?.fire()
+        #expect(c.timer?.timeInterval == 0.25)
+        c.hide()
+        c.model.clickRipple(at: .zero)
+        #expect(c.timer == nil)
+    }
+
+    @Test func quietNonzeroAudioLetsTheMeterSettleAndWakeAgain() {
+        let quiet = AudioLevel.level([104, -104])
+        #expect(quiet > 0 && quiet < 0.001)
+        let m = BuddyModel()
+        m.micLevel = 0.5
+        let start = BuddyModel.now
+        for i in 1...300 {
+            m.setMicLevel(quiet)
+            m.advance(pointer: .zero, now: start + Double(i) / 60)
+        }
+        #expect(m.micLevel == 0)
+        #expect(!m.wantsFastSteps)
+        m.setMicLevel(0.001)
+        #expect(!m.wantsFastSteps)
+        m.setMicLevel(0.5)
+        #expect(m.wantsFastSteps)
+    }
+
+    @Test func aPausedCompanionCanRestButStillAnimates() {
+        let c = OverlayController()
+        c.model.state = .paused
+        #expect(c.nextInterval() == 1.0 / 12)
+        c.model.visible = false
+        #expect(c.nextInterval() == 0.25)
+        c.model.clickRipple(at: .zero)
+        #expect(c.nextInterval() == 1.0 / 60)
+    }
+
+    @MainActor @Test func activeStepsKeepOneRepeatingTimer() throws {
+        let c = OverlayController()
+        c.readPointer = { .zero }
+        c.model.set(state: .working)
+        c.startStepping()
+        defer { c.hide() }
+        let timer = try #require(c.timer)
+        timer.fire()
+        #expect(timer.isValid && c.timer === timer)
+        #expect(abs(timer.timeInterval - 1.0 / 60) < 0.00001)
+    }
+
+    @MainActor @Test func overlayTimerSlowsWhenIdle() async throws {
+        // Use the real timer without showing any windows or tracking the user's pointer.
+        let c = OverlayController()
+        c.readPointer = { .zero }
+        c.model.followPointer = false
+        var ticks = 0
+        let observation = c.model.$pose.dropFirst().sink { _ in ticks += 1 }
+        defer {
+            observation.cancel()
+            c.hide()
+        }
+        c.startStepping()
+        let start = BuddyModel.now
+        try await Task.sleep(for: .seconds(1))
+        // A main actor held by a busy host for the whole second can resume this
+        // sleep before the timer's first tick: wait for that tick, 5 s at most.
+        while ticks == 0, BuddyModel.now - start < 5 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let rate = Double(ticks) / (BuddyModel.now - start)
+        // Allow a busy test host to skip ticks. A fixed 60 Hz timer fails.
+        #expect(ticks > 0 && rate < 22)
+    }
+
+    @MainActor @Test func returningToAStillPointerKeepsTheSpringFast() {
+        let c = OverlayController()
+        c.readPointer = { .zero }
+        // Move the tip away without moving the pointer observed by the controller.
+        c.model.advance(pointer: CGPoint(x: 8000, y: 8000), now: BuddyModel.now - 0.03)
+        let before = c.model.pose.tip
+        c.step()
+        #expect(c.model.pose.tip != before)
+        #expect(c.nextInterval() == 1.0 / 60)
+    }
+
+    @MainActor @Test func unlabeledGuidePointStartsItsReturnAtFullRate() throws {
+        let c = OverlayController()
+        let target = CGPoint(x: Theme.Buddy.restOffset.width + 690, y: Theme.Buddy.restOffset.height)
+        c.model.point(to: target)
+        let end = try #require(c.model.holdUntil)
+        c.model.advance(pointer: .zero, now: end - 1)  // landed, no label or ripple
+        #expect(c.nextInterval() == 1.0 / 12)
+
+        // An idle tick here would span the end of the hold.
+        var t = end - 0.08
+        c.model.advance(pointer: .zero, now: t)
+        c.model.visible = false
+        #expect(c.nextInterval() == 0.25)
+        c.model.visible = true
+        c.model.followPointer = false
+        #expect(c.nextInterval() == 1.0 / 12)
+        c.model.followPointer = true
+        while t < end {
+            #expect(c.model.pose.tip == target)
+            let interval = c.nextInterval()
+            #expect(interval == 1.0 / 60)
+            t += interval
+            c.model.advance(pointer: .zero, now: t)
+        }
+        let firstStep = target.x - c.model.pose.tip.x
+        #expect(firstStep > 0)
+        #expect(firstStep < 70)  // a 12 Hz first step jumps 207 points
+    }
+
+    @Test func aBubbleAloneKeepsFastStepsUntilItExpires() {
+        let c = OverlayController()
+        c.model.say("Ready")
+        #expect(c.nextInterval() == 1.0 / 60)
+        c.model.advance(pointer: .zero, now: BuddyModel.now + 10)
+        #expect(c.nextInterval() == 1.0 / 12)
+    }
+
+    @Test func inkAloneKeepsFastStepsUntilItFades() {
+        let c = OverlayController()
+        let end = BuddyModel.now + 6
+        c.model.draw(.init(shape: "circle", rect: .zero, color: .blue, until: end))
+        #expect(c.nextInterval() == 1.0 / 60)
+        c.model.advance(pointer: .zero, now: end + 1)
+        #expect(c.nextInterval() == 1.0 / 12)
+    }
+
+    @MainActor @Test func aKeptDrawingAloneKeepsFastStepsUntilCleared() throws {
+        let c = OverlayController()
+        try c.drawing.store.add(DrawItem(spec: DrawSpec(shape: .box, keep: true),
+            place: DrawPlacement(rect: CGRect(x: 10, y: 20, width: 120, height: 40)), start: BuddyModel.now))
+        #expect(c.nextInterval() == 1.0 / 60)
+        c.drawing.store.clear(byUser: false)
+        #expect(c.nextInterval() == 1.0 / 12)
+    }
+
+    @Test func aDoneBurstKeepsFastStepsAfterTheStateReturnsToIdle() {
+        let c = OverlayController()
+        c.model.set(state: .done)
+        c.model.set(state: .idle)
+        #expect(c.nextInterval() == 1.0 / 60)
+        c.model.advance(pointer: .zero, now: BuddyModel.now + 1)
+        #expect(c.nextInterval() == 1.0 / 12)
+    }
+
+    @Test func overlayStepsFasterOnlyWhileSomethingAnimates() {
+        // 60 Hz while flying, talking, counting down, drawing or moving the pointer.
+        #expect(OverlayController.stepInterval(visible: true, fast: true) == 1.0 / 60)
+        // Hidden buddy: drawings, clicks and confirmations still need every step.
+        #expect(OverlayController.stepInterval(visible: false, fast: true) == 1.0 / 60)
+        // Idle breath runs at 12 Hz; an idle hidden buddy only checks 4 times a second.
+        #expect(OverlayController.stepInterval(visible: true, fast: false) == 1.0 / 12)
+        #expect(OverlayController.stepInterval(visible: false, fast: false) == 0.25)
+        let m = BuddyModel()
+        m.set(state: .listening, text: "Listening")
+        #expect(!m.wantsFastSteps)  // waiting for a request: the idle breath
+        m.set(state: .idle, text: "")
+        #expect(!m.wantsFastSteps)
+        m.set(state: .thinking, text: "Thinking")
+        #expect(m.wantsFastSteps)
+        m.set(state: .listening, text: "Listening")
+        m.micLevel = 0.4
+        #expect(m.wantsFastSteps)  // push-to-talk or Live is open
+        m.micLevel = 0
+        m.requestConfirm(id: "c1", summary: "Press Search", countdown: 3)
+        #expect(m.wantsFastSteps)  // a countdown is running
+        m.answerConfirm(false)
+        #expect(!m.wantsFastSteps)
+    }
+
+    @Test func aHiddenBuddyIdlesSlowlyButNeverSlowsAnAction() {
+        let c = OverlayController()  // never shown: no window, no timer
+        c.model.visible = false
+        #expect(c.nextInterval() == 0.25)
+        c.fastUntil = BuddyModel.now + 60  // the pointer moves; the buddy following it is not on screen
+        #expect(c.nextInterval() == 0.25)
+        c.model.visible = true
+        #expect(c.nextInterval() == 1.0 / 60)
+        c.model.visible = false
+        c.model.requestConfirm(id: "c1", summary: "Press Search", countdown: 3)
+        #expect(c.nextInterval() == 1.0 / 60)
+        c.model.answerConfirm(false)
+        #expect(c.nextInterval() == 0.25)
+        c.model.landing = [(BuddyModel.now + 60, {})]  // a click waits for the landing
+        #expect(c.nextInterval() == 1.0 / 60)
+    }
+
     @Test func confirmationCountsDownPausesOnHoverAndTimesOutToNo() {
         let m = BuddyModel()
         var answer: Bool?
@@ -1038,7 +1428,8 @@ import Testing
         #expect(answers.count == 1 && answers[0].0 == "c1" && answers[0].1 == false)
         // A user answer is sent once, not followed by a second "no".
         m.requestConfirm(id: "c2", summary: "Press Send", countdown: 10)
-        t += 1  // past the first half second
+        m.hoverConfirm(true)  // the user's pointer rests on the pill
+        t += 1  // past the first second and the 0.8 s rest
         m.answerConfirm(true, source: .click)
         #expect(answers.count == 2 && answers[1].0 == "c2" && answers[1].1 == true)
     }

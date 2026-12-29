@@ -157,7 +157,7 @@ class Client:
                 "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True, error="") for c in cmds]
             )
         except ConnectionClosed:
-            pass
+            pass  # why: the test server closed the socket early — the last result has nowhere to go
 
     async def speak(self, name):
         from freefall.server.session import HEADER
@@ -238,8 +238,8 @@ def local(lang):
 @pytest.mark.parametrize("lang", ["en", "fr", "ar"])
 def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisper, monkeypatch):  # noqa: F811
     """Check 1 and 3: the transcript becomes the task, the planner gets it,
-    the fixture gets the planned actions, the reply comes back as `say`, and
-    nothing leaves the Mac."""
+    the fixture gets the planned actions, its narration stays off the
+    overlay, and nothing leaves the Mac."""
     as_brain_host(monkeypatch, "macos")
     whisper.text = RECORDED[f"{lang}_open_type"]
 
@@ -252,7 +252,9 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
         assert c.of("task.updated")[0]["origin"] == "user"
         assert planner.calls[0]["messages"][1].content.startswith(f"Task: {RECORDED[f'{lang}_open_type']}")
         assert c.lines == [FIRST, 'type "hello"', 'say "I typed hello"', 'done "typed hello"']
-        assert [s["text"] for s in c.of("say")] == ["I typed hello"]
+        # The planner still writes its say line; the user does not see it:
+        # the task acted, so it was narration (quiet while it works, docs/app.md).
+        assert c.of("say") == []
         assert c.of("error") == []
 
     wire(local(lang), body, monkeypatch)
@@ -358,7 +360,7 @@ def test_cloud_speech_names_openai_and_sends_the_audio_once(offline, monkeypatch
         return httpx.Response(200, json={"text": RECORDED["en_open_type"]})
 
     monkeypatch.setattr(
-        "freefall.audio.stt.client", lambda base_url="": httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        "freefall.providers._http.client", lambda base_url="": httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-0000000000000000")
     cfg = Config(provider="fake:scripted", decider="local", stt="openai:gpt-4o-mini-transcribe", stt_language="en")

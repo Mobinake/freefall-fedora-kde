@@ -49,6 +49,20 @@ impl Brain {
     fn idle(&mut self) -> bool {
         self.0.recv(Duration::from_millis(20)).unwrap().is_none()
     }
+    /// The next event within `wait`, decoded as [`Brain::next`] does.
+    fn within(&mut self, wait: Duration) -> Option<(String, Value)> {
+        Some(match self.0.recv(wait).unwrap()? {
+            Incoming::Text(t) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                (v["type"].as_str().unwrap().to_string(), v["data"].clone())
+            }
+            Incoming::Binary(b) => {
+                let (kind, ts, seq, _) = media::decode(&b).unwrap();
+                ("media".into(), json!({"kind": kind as u8, "ts": ts, "seq": seq}))
+            }
+            Incoming::Closed => panic!("closed"),
+        })
+    }
 }
 
 fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
@@ -113,6 +127,13 @@ fn password_manager_windows_are_hidden_from_every_frame_unless_turned_off() {
         assert!(c.capture_once().unwrap());
         brain.expect("media");
         assert_eq!(h.plans.borrow().last().unwrap().hide, vec![vault], "private={private}");
+        let target = if private { Some(APP.pid) } else { None };
+        assert_eq!(h.plans.borrow().last().unwrap().target_pid, target, "private={private}");
+        assert_eq!(
+            *h.password_manager_targets.borrow(),
+            vec![target, target],
+            "the session and the after-grab read use the plan's target, private={private}"
+        );
     }
     let (mut c, mut brain, h) = session_with(Mode::DryRun, false, |cfg| cfg.hide_password_managers = false);
     h.password_managers.borrow_mut().push(vault);
@@ -160,6 +181,36 @@ fn frames_say_they_were_captured_after_the_inputs_before_them() {
     let ts = brain.expect("media")["ts"].as_f64().unwrap();
     let captured = brain.expect("media.frame.meta")["captured"].as_f64().unwrap();
     assert!(at < captured && captured <= ts, "{at} < {captured} <= {ts}");
+}
+#[test]
+fn keyboard_and_text_commands_do_not_require_a_frame_mapping() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "type", "line": "type \"abc\"", "frame_seq": 9999, "mode": "dry-run"},
+            {"cmd_id": "press", "line": "press win", "frame_seq": 9999, "mode": "dry-run"},
+            {"cmd_id": "hold", "line": "hold shift", "frame_seq": 9999, "mode": "dry-run"},
+            {"cmd_id": "release", "line": "release shift", "frame_seq": 9999, "mode": "dry-run"},
+            {"cmd_id": "click", "line": "click 10 20", "frame_seq": 9999, "mode": "dry-run"}
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"]["planned"], json!(["unicode 3 chars"]));
+    assert_eq!(r[1]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[1]["observed"]["planned"], json!(["key_down cmd", "key_up cmd"]));
+    assert_eq!(r[2]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[2]["observed"]["planned"], json!(["key_down shift"]));
+    assert_eq!(r[3]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[3]["observed"]["planned"], json!(["key_up shift"]));
+    let pointer = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "click", "line": "click 10 20", "frame_seq": 9999, "mode": "dry-run"}]),
+    );
+    assert_eq!(pointer[0]["error"], json!("no_frame_mapping"));
+    assert!(h.posted.borrow().is_empty(), "dry-run never posts input");
 }
 
 #[test]
@@ -1345,6 +1396,9 @@ fn dry_run_types_nothing_so_it_is_never_refused() {
     assert!(c.capture_once().unwrap());
     brain.expect("media");
     brain.expect("media.frame.meta");
+    // The focused password field reaches the brain by role only.
+    let state = brain.expect("client.state");
+    assert_eq!(state["ax_focus"], json!({"role": privacy::SECURE_ROLE, "title": ""}));
     brain.expect("ax.elements");
     let r = command(
         &mut brain,
@@ -1353,4 +1407,314 @@ fn dry_run_types_nothing_so_it_is_never_refused() {
     );
     assert_eq!(r[0]["observed"]["via"], json!("dry-run"));
     assert!(h.posted.borrow().is_empty());
+}
+
+/// Capture until frame 1 has left the client's frame history, draining what
+/// each capture sends, so a line that names frame 1 names an expired frame.
+fn expire_frame_one(c: &mut Client<MemTransport>, brain: &mut Brain) {
+    for _ in 0..16 {
+        assert!(c.capture_once().unwrap());
+        while !brain.idle() {}
+    }
+    let r = command(brain, c, json!([bg("probe", "move 1 1")]));
+    assert_eq!(r[0]["error"], json!("no_frame_mapping"), "frame 1 expired: {r:?}");
+}
+
+fn bg_expired(id: &str, line: &str) -> Value {
+    json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"})
+}
+
+fn confirmed(mut cmd: Value) -> Value {
+    cmd["confirmed"] = json!(true);
+    cmd
+}
+
+/// Public #3018: keys and text no longer need their frame, except into a
+/// password field. On an expired frame (or none named), Return, Space and
+/// typed text into a focused password field are refused with
+/// `no_frame_mapping`, with or without the yes, and nothing is posted, as on
+/// main: credentials are only typed against the frame the user saw. Text that
+/// tabs out and types on is refused the same way whatever the focus. On a
+/// live frame the confirmed line still posts.
+#[test]
+fn keys_on_an_expired_frame_never_reach_a_password_field_even_with_a_yes() {
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    expire_frame_one(&mut c, &mut brain);
+    h.tree.borrow_mut()[1].focused = true;
+    let before = h.posted.borrow().len();
+    for (i, line) in [
+        "type \"hunter2\"",
+        "press return",
+        "press enter",
+        "press space",
+        "press cmd+return",
+        "hold return",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = command(&mut brain, &mut c, json!([bg_expired(&format!("c{i}"), line)]));
+        assert_eq!(r[0]["error"], json!("no_frame_mapping"), "{line}: {r:?}");
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([confirmed(bg_expired(&format!("y{i}"), line))]),
+        );
+        assert_eq!(r[0]["error"], json!("no_frame_mapping"), "confirmed {line}: {r:?}");
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([confirmed(
+                json!({"cmd_id": format!("n{i}"), "line": line, "mode": "background"})
+            )]),
+        );
+        assert_eq!(
+            r[0]["error"],
+            json!("no_frame_mapping"),
+            "confirmed {line} without a frame: {r:?}"
+        );
+    }
+    assert_eq!(h.posted.borrow().len(), before, "nothing posted, not even with the yes");
+
+    // On the live frame the yes still types.
+    let live = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 17, "mode": "background", "confirmed": true});
+    let r = command(&mut brain, &mut c, json!([live("l1", "press return")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    let after_return = h.posted.borrow().len();
+    assert!(after_return > before, "posted after the yes on a live frame");
+    let r = command(&mut brain, &mut c, json!([live("l2", "type \"hunter2\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(
+        h.posted.borrow().len() > after_return,
+        "typed after the yes on a live frame"
+    );
+
+    // Focus elsewhere: keys and text on the expired frame run unasked.
+    h.tree.borrow_mut()[1].focused = false;
+    let before = h.posted.borrow().len();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            bg_expired("k1", "type \"ada\""),
+            bg_expired("k2", "press tab"),
+            bg_expired("k3", "hold shift"),
+            bg_expired("k4", "release shift"),
+            bg_expired("k5", "press return"),
+        ]),
+    );
+    assert_eq!(r.len(), 5, "{r:?}");
+    for res in &r {
+        assert_eq!(res["ok"], json!(true), "{r:?}");
+    }
+    assert!(h.posted.borrow().len() > before, "keys posted");
+    // But text that leaves the field and types on is refused on an expired
+    // frame, yes or not, whatever the focus.
+    let before = h.posted.borrow().len();
+    let r = command(&mut brain, &mut c, json!([bg_expired("t1", "type \"ada\\thunter2\"")]));
+    assert_eq!(r[0]["error"], json!("no_frame_mapping"), "{r:?}");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([confirmed(bg_expired("t2", "type \"ada\\thunter2\""))]),
+    );
+    assert_eq!(r[0]["error"], json!("no_frame_mapping"), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), before, "nothing typed");
+    // On the live frame it still asks, then runs with the yes.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "t3", "line": "type \"ada\\thunter2\"", "frame_seq": 17, "mode": "background"}]),
+    );
+    assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
+    let r = command(&mut brain, &mut c, json!([live("t4", "type \"ada\\thunter2\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(h.posted.borrow().len() > before, "typed after the yes on a live frame");
+}
+
+/// A click into the password field on a live frame is remembered after that
+/// frame expires: typing on afterwards against the expired frame is refused
+/// with `no_frame_mapping`, yes or not, and nothing is posted.
+#[test]
+fn a_click_into_a_password_field_still_counts_after_its_frame_expires() {
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    let r = command(&mut brain, &mut c, json!([bg("c1", "click 150 215")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    expire_frame_one(&mut c, &mut brain);
+    let before = h.posted.borrow().len();
+    for (i, line) in ["type \"hunter2\"", "press return"].iter().enumerate() {
+        let r = command(&mut brain, &mut c, json!([bg_expired(&format!("c{i}"), line)]));
+        assert_eq!(r[0]["error"], json!("no_frame_mapping"), "{line}: {r:?}");
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([confirmed(bg_expired(&format!("y{i}"), line))]),
+        );
+        assert_eq!(r[0]["error"], json!("no_frame_mapping"), "confirmed {line}: {r:?}");
+    }
+    assert_eq!(h.posted.borrow().len(), before, "nothing typed");
+}
+
+/// Public #3018 keeps pointer lines fail-closed: on an expired frame, or with
+/// no frame named at all, move, click, double, drag and scroll are refused
+/// with `no_frame_mapping` and nothing is posted.
+#[test]
+fn pointer_lines_on_an_expired_frame_fail_closed() {
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    expire_frame_one(&mut c, &mut brain);
+    let before = h.posted.borrow().len();
+    let pointer = [
+        "move 10 20",
+        "click 150 115",
+        "double 150 115",
+        "drag 10 20 30 40",
+        "scroll 10 20 0 120",
+    ];
+    for (i, line) in pointer.iter().enumerate() {
+        let r = command(&mut brain, &mut c, json!([bg_expired(&format!("p{i}"), line)]));
+        assert_eq!(r[0]["error"], json!("no_frame_mapping"), "{line}: {r:?}");
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": format!("n{i}"), "line": line, "mode": "background"}]),
+        );
+        assert_eq!(
+            r[0]["error"],
+            json!("no_frame_mapping"),
+            "{line} without a frame: {r:?}"
+        );
+    }
+    assert_eq!(h.posted.borrow().len(), before, "nothing posted");
+    // The newest frame still maps them.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "ok", "line": "move 10 20", "frame_seq": 17, "mode": "background"}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+}
+
+/// A Private-mode target whose one window the user can minimize (or move to
+/// another desktop): the window list then shows it as not on screen, as the
+/// Linux and Windows backends do.
+fn hideable_session() -> (Client<MemTransport>, Brain, std::rc::Rc<std::cell::Cell<bool>>) {
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Hideable {
+        inner: fakes::FakeCapture,
+        away: Rc<Cell<bool>>,
+    }
+
+    impl Capture for Hideable {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.inner.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.inner.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            vec![WindowInfo {
+                owner: APP,
+                rect: [100.0, 100.0, 800.0, 500.0],
+                on_screen: !self.away.get(),
+            }]
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.inner.grab(display, plan)
+        }
+    }
+
+    let away = Rc::new(Cell::new(false));
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, _h) = fakes::backends(Some(APP));
+    backends.capture = Box::new(Hideable {
+        inner: fakes::FakeCapture {
+            owner: Some(APP),
+            ..Default::default()
+        },
+        away: away.clone(),
+    });
+    let mut cfg = ClientConfig::new("freefall-linux/0.1");
+    cfg.mode = Mode::Background;
+    cfg.platform = Some("linux".into());
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    (c, brain, away)
+}
+
+/// Everything the client sent until it went quiet, binary frames as "media".
+fn drain(brain: &mut Brain) -> Vec<(String, Value)> {
+    std::iter::from_fn(|| brain.within(Duration::from_millis(50))).collect()
+}
+
+#[test]
+fn a_hidden_target_window_is_reported_as_a_frame_hold_until_it_is_back() {
+    // Public #3401 (Xvfb + openbox, the GTK fixture shared with --private):
+    // the user minimizes the window, the client stops sending frames and
+    // used to say nothing, so the brain went on with the last picture as if
+    // it were current. The client now says it holds frames, on the first
+    // capture that finds no window: the brain's settle waits 1.5 s after an
+    // action, and the next turn must already know the picture is old.
+    let (mut c, mut brain, away) = hideable_session();
+    assert!(c.capture_once().unwrap());
+    let first = drain(&mut brain);
+    assert_eq!(first[0].0, "media");
+    assert!(
+        first
+            .iter()
+            .all(|(k, d)| k != "client.state" || d.get("frames_held").is_none())
+    );
+
+    away.set(true); // minimized, or moved to another desktop
+    assert!(!c.capture_once().unwrap());
+    let held = drain(&mut brain);
+    assert_eq!(held.len(), 1, "{held:?}");
+    let (kind, state) = &held[0];
+    assert_eq!(kind, "client.state");
+    assert_eq!(state["frames_held"], "the window is minimized or on another desktop");
+    assert!(state["frames_held_since"].as_f64().is_some(), "{state}");
+    // Validated against the brain's own schema (unknown fields rejected).
+    let _: freefall_client_core::protocol::brain::ClientState = serde_json::from_value(state.clone()).unwrap();
+
+    // Still away: no frame and no repeat of the report.
+    assert!(!c.capture_once().unwrap());
+    assert!(drain(&mut brain).is_empty());
+
+    // Back: the hold is cleared before the next frame goes out.
+    away.set(false);
+    assert!(c.capture_once().unwrap());
+    let back = drain(&mut brain);
+    assert_eq!(back[0].0, "client.state", "{back:?}");
+    assert!(back[0].1.get("frames_held").is_none(), "{back:?}");
+    assert!(back[0].1.get("frames_held_since").is_none(), "{back:?}");
+    assert_eq!(back[1].0, "media", "{back:?}");
+    // Later reports (focus) never carry an old hold.
+    assert!(
+        back.iter()
+            .all(|(k, d)| k != "client.state" || d.get("frames_held").is_none())
+    );
+}
+
+#[test]
+fn a_target_hidden_from_the_first_capture_is_reported_too() {
+    let (mut c, mut brain, away) = hideable_session();
+    away.set(true);
+    assert!(!c.capture_once().unwrap());
+    let held = drain(&mut brain);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(
+        held[0].1["frames_held"],
+        "the window is minimized or on another desktop"
+    );
 }

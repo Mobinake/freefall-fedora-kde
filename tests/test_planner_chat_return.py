@@ -446,7 +446,12 @@ def test_return_in_a_note_asks_when_the_app_is_not_a_known_editor(monkeypatch, s
     ran, asked = run(
         monkeypatch, [NOTE], NOTES_SCRIPT, task="List milk and eggs", decider="fake", risk=0.1, states=states
     )
-    assert asked == [(2, "press return (the focused element is textarea, where Return may send)")]
+    # notes-then-unknown: the report after the change is held back as maybe
+    # read in Notes (test_stale_app_focus), so the same line asks as unknown.
+    reasons = ["press return (the focused element is textarea, where Return may send)"]
+    if states[-1].get("frontmost_bundle") != states[0].get("frontmost_bundle"):
+        reasons.append("press return (the focused element is unknown)")
+    assert len(asked) == 1 and asked[0][0] == 2 and asked[0][1] in reasons, asked
     assert "press return" not in ran
 
 
@@ -469,7 +474,7 @@ def test_a_line_that_may_bring_another_app_forward_ends_the_exemption(monkeypatc
 @pytest.mark.parametrize(
     "script, before",
     [
-        # Review round 2: a scroll over another app's window (Slack behind
+        # A scroll over another app's window (Slack behind
         # Notes) makes the Mac client's Background keys go there.
         ['click 20 78\nscroll 110 10 0 3\npress return\ndone "x"\n', 2],
         ['click 20 78\nscroll 110 10 0 3\ntype "hi"\npress return\ndone "x"\n', 3],
@@ -489,7 +494,7 @@ TWO_TURNS = ["scroll 110 10 0 3\n", 'press return\ndone "x"\n']
 
 
 def test_a_report_from_before_the_last_command_never_lends_the_exemption(monkeypatch):
-    # Review round 4 (R3-2): turn 1 scrolls over another window, turn 2
+    # Turn 1 scrolls over another window, turn 2
     # presses Return. The only report is from before the scroll: it names
     # Notes, but keys may go to the window scrolled over. Asks.
     ran, asked = run(

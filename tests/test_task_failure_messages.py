@@ -107,6 +107,16 @@ def test_message_is_bounded():
     assert len(failure_message(RunResult("error", error="x" * 2000))) == 300
 
 
+def test_provider_error_shows_the_providers_words():
+    # Public #423: a Gemini planner that answers with nothing ended the task
+    # with a generic failure; the reason is now the provider's own sentence.
+    result = RunResult("error", error="ProviderError: Gemini blocked the request (SAFETY) and sent no reply")
+    errors, notes, _ = finish(result)
+    message = "Task failed: Gemini blocked the request (SAFETY) and sent no reply"
+    assert errors == [{"code": "error", "message": message}]
+    assert notes == [message]
+
+
 def test_model_failure_names_the_model_not_verification(capsys):
     # A provider error (bad key, rate limit, network, unreadable reply) says
     # the model call failed and why; never "without verification".

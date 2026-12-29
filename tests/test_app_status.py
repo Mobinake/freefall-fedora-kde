@@ -52,7 +52,7 @@ def test_all_allowed_reports_ok_and_no_fix(tmp_path):
 
 def test_missing_grants_name_freefall_not_the_terminal():
     s = status(screen_recording=False, accessibility=False, microphone="denied")
-    lines, fixes = app_status.report(s, None, now=NOW)
+    lines, fixes = app_status.report(s, None, now=NOW, mac=(27, 3))
     text = "\n".join(fixes)
     assert len(fixes) == 3
     assert "Screen Recording is off for Freefall" in text
@@ -98,7 +98,8 @@ def test_no_app_and_no_check_is_cli_only():
     "bad", ["not json", json.dumps([1]), json.dumps(status(version=2)), json.dumps(status(accessibility="yes"))]
 )
 def test_unreadable_or_foreign_files_are_ignored(tmp_path, bad):
-    assert app_status.read_status(write(tmp_path, bad)) is None
+    path = write(tmp_path, bad)
+    assert app_status.read_status(path) is None
 
 
 def test_check_reads_the_file_from_home(tmp_path):

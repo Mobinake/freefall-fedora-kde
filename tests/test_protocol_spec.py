@@ -11,6 +11,7 @@ the Python brain and the Swift client. No sockets, no models, no OS input.
 
 import ast
 import asyncio
+import importlib.util
 import json
 import re
 from io import BytesIO
@@ -20,7 +21,6 @@ import pytest
 from jsonschema import Draft202012Validator
 from PIL import Image
 
-import freefall
 from freefall.config import Config
 from freefall.server import session as session_mod
 from freefall.server.session import HEADER, MODES, Session
@@ -40,7 +40,7 @@ ROOT = repo_root()
 SPEC = json.loads((ROOT / SPEC_NAME).read_text(encoding="utf-8"))
 DEFS = SPEC["$defs"]
 VALIDATOR = Draft202012Validator(SPEC)
-PKG = Path(freefall.__file__).resolve().parent
+PKG = Path(importlib.util.find_spec("freefall").origin).resolve().parent
 
 
 def events(direction: str) -> dict[str, str]:
@@ -317,7 +317,7 @@ def swift_source() -> str:
     for rel in ("app/Sources/FreefallCore/Protocol.swift", "clients/macos/Sources/FreefallCore/Protocol.swift"):
         if (ROOT / rel).is_file():
             return (ROOT / rel).read_text(encoding="utf-8")
-    pytest.skip("Swift client not in this checkout")
+    raise pytest.skip.Exception("Swift client not in this checkout")
 
 
 def swift_event_names(src: str) -> dict[str, set[str]]:

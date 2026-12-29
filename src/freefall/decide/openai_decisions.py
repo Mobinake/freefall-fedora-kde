@@ -5,8 +5,9 @@ from time import perf_counter
 
 import httpx
 
-from ..providers._http import client
+from ..providers import _http
 from ..providers.openai_responses import image_part
+from .base import MalformedDecision, http_refusal
 from .structured import answers, levels, validate
 
 
@@ -43,14 +44,25 @@ class OpenAIDecisions:
         key = self.api_key or os.environ["OPENAI_API_KEY"]
         # Pooled per base URL: risk, step_done and replan questions reuse one
         # warm TLS connection instead of a fresh handshake per call.
-        response = await client(self.base_url).post(
+        response = await _http.client(self.base_url).post(
             f"{self.base_url}/decisions",
             json=body,
             headers={"Authorization": f"Bearer {key}"},
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
-        response.raise_for_status()
-        return answers(questions, response.json()["answers"], self.name, start)
+        if response.status_code >= 400:
+            raise http_refusal("OpenAI Decisions", response)
+        # A 200 with a body that is not an answers object is the backend
+        # answering with nothing usable, not the backend being unreachable:
+        # MalformedDecision makes the safety gate ask instead of dropping to
+        # the offline check on a reply it could not read.
+        try:
+            reply = response.json()
+        except (ValueError, RecursionError):
+            raise MalformedDecision("Decisions reply is not JSON") from None
+        if not isinstance(reply, dict) or "answers" not in reply:
+            raise MalformedDecision("Decisions reply is not an answers object")
+        return answers(questions, reply["answers"], self.name, start)
 
 
 def create(model, config):

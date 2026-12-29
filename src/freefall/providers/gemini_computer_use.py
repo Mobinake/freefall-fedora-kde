@@ -1,6 +1,6 @@
 """Google Gemini Computer Use provider (`streamGenerateContent` SSE over httpx).
 
-Calls a Gemini computer-use model (default `gemini-4-neon`) with the native
+Calls a Gemini computer-use model (default `gemini-3.5-flash-lite`) with the native
 `computerUse` tool enabled for `ENVIRONMENT_DESKTOP`, maps the model's
 normalized 0-999 grid coordinates into screenshot pixel space, and streams
 Freefall line commands as each action arrives.
@@ -16,13 +16,14 @@ import sys
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
+from .. import platforms
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
 from .gemini import output_budget
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .gemini import _drop_thinking_for_retry, default_thinking
+from .gemini import _drop_thinking_for_retry, default_thinking, is_thinking_rejection, stream_error_text
 
-DEFAULT_MODEL = "gemini-4-neon"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_ENVIRONMENT = "ENVIRONMENT_DESKTOP"
 GRID_SIZE = 1000
@@ -260,7 +261,7 @@ def action_to_lines(
                 return [_unsupported_say(action, data, "invalid x/y for type")]
             lines.append(f"click {pt[0]} {pt[1]}")
         if data.get("clear_before_typing"):
-            lines.append("press ctrl+a" if sys.platform == "win32" else "press cmd+a")
+            lines.append("press ctrl+a" if platforms.local_platform() in ("windows", "linux") else "press cmd+a")
             lines.append("press delete")
         text = data.get("text")
         if isinstance(text, str) and text:
@@ -500,8 +501,7 @@ class GeminiComputerUseProvider:
                     model_spec=self.name,
                 ):
                     if "error" in event:
-                        status = event["error"].get("status") or event["error"].get("code") or "unknown"
-                        raise ProviderError(f"Gemini Computer Use error: {status}")
+                        raise ProviderError(f"Gemini Computer Use error: {stream_error_text(event['error'])}")
 
                     usage = event.get("usageMetadata")
                     if isinstance(usage, Mapping):
@@ -544,7 +544,14 @@ class GeminiComputerUseProvider:
                                         yielded = True
                                         yield pending
             except ProviderError as exc:
-                if not yielded and _drop_thinking_for_retry(payload, exc):
+                # Some models reject a thinkingLevel with HTTP 400: drop it once
+                # and retry, reusing the frames encoded for this turn.
+                if (
+                    not yielded
+                    and not retried
+                    and is_thinking_rejection(exc)
+                    and _drop_thinking_for_retry(payload, exc)
+                ):
                     retried = True
                     self.timing = StreamTiming()
                     continue

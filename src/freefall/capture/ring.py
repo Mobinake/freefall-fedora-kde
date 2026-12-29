@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from collections import deque
+from typing import Any
 
 from ..types import Frame
 
@@ -23,12 +25,17 @@ class FrameRing:
         # Counts frames marked changed. Unlike last_changed_t it never ties
         # with a clock reading taken just before (coarse clocks on Windows).
         self.changes = 0
+        # True once any frame in this ring received `media.frame.meta`, meaning
+        # the client sends split JPEG + meta messages rather than JPEG-only.
+        self._saw_meta = False
 
     def push(self, frame: Frame, *, seq: int | None = None) -> Frame:
         with self._lock:
             self._seq = self._seq + 1 if seq is None else seq
             frame.seq = self._seq
             self._frames.append(frame)
+            if frame.meta.get("meta_received"):
+                self._saw_meta = True
             if frame.changed:
                 self.last_changed_t = frame.t
                 self.changes += 1
@@ -40,6 +47,8 @@ class FrameRing:
         """Wake readers after a kept frame changed in place (its metadata arrived
         after the pixels): a predicate may match it now without a new push."""
         with self._lock:
+            if not self._saw_meta and any(f.meta.get("meta_received") for f in self._frames):
+                self._saw_meta = True
             waiters = self._take_waiters()
         self._wake(waiters)
 
@@ -111,6 +120,44 @@ class FrameRing:
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
 
+    async def wait_next_after(
+        self, seq: int, t: float, timeout: float, client_t: float | None, *, accepted: Frame | None = None
+    ) -> Frame | None:
+        """Wait for the newest post-input frame, including an unchanged heartbeat.
+
+        Rechecking an accepted frame can reuse its legacy grace interval.
+        """
+        loop = asyncio.get_running_loop()
+        grace: asyncio.TimerHandle | None = None
+        grace_elapsed = False
+
+        def wake() -> None:
+            nonlocal grace_elapsed
+            grace_elapsed = True
+            self.notify()
+
+        def ready(f: Frame) -> bool:
+            nonlocal grace
+            if f is not self._frames[-1] or f.seq <= seq or not shows_after(f, t, client_t):
+                return False
+            if client_t is None or _finite_time(f.meta.get("captured")) is not None or f.meta.get("meta_received"):
+                return True
+            if self._saw_meta:
+                return False
+            if f is accepted:
+                return True
+            # One grace interval for a legacy JPEG-only stream, even if a
+            # newer frame replaces this one before the timer fires.
+            if grace is None and timeout > 0:
+                grace = loop.call_later(META_GRACE_S, wake)
+            return grace_elapsed
+
+        try:
+            return await self.wait_for(ready, timeout)
+        finally:
+            if grace is not None:
+                grace.cancel()
+
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
         """First frame marked changed that shows the screen after an action.
 
@@ -156,8 +203,21 @@ class FrameRing:
                 h.cancel()
 
 
+def _finite_time(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
 def shows_after(f: Frame, t: float, client_t: float | None) -> bool:
-    captured = f.meta.get("captured")
-    if client_t is not None and isinstance(captured, (int, float)) and not isinstance(captured, bool):
-        return captured > client_t
+    if client_t is not None:
+        captured = _finite_time(f.meta.get("captured"))
+        if captured is not None:
+            return captured > client_t
+        # `captured` is always <= the frame envelope `client_ts`: a strictly
+        # earlier envelope cannot show input posted at `client_t`, even before
+        # metadata arrives (public #2082). Strict `<` preserves coarse-clock ties.
+        client_ts = _finite_time(f.meta.get("client_ts"))
+        if client_ts is not None and client_ts < client_t:
+            return False
     return f.t > t
