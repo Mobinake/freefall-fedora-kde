@@ -158,9 +158,9 @@ class FakeGitHub:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
-                    root = outer.root.resolve()
-                    f = (root / tag / name).resolve()
-                    if f.is_relative_to(root) and f.is_file():
+                    published = {p.relative_to(outer.root).as_posix(): p for p in outer.root.rglob("*") if p.is_file()}
+                    f = published.get(f"{tag}/{name}")
+                    if f is not None:
                         self._send(f.read_bytes(), "application/octet-stream")
                         return
                 self._send(b"not found", "text/plain", 404)

@@ -53,7 +53,7 @@ const _: () = {
 };
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
-    move |e| format!("uia: {what}: {e}")
+    move |e| format!("uia: {}: {e}", what)
 }
 
 /// A cached boolean property; false when it is not cached, not supported or
