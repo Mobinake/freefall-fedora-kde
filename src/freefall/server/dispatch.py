@@ -37,6 +37,7 @@ from ..commands import (
     GUIDE_VERBS,
     MAX_ACT_LINES,
     MUTATING,
+    OS_VERBS,
     Command,
     describe_command,
     parse_line,
@@ -509,6 +510,9 @@ class WireSink(Executor):
             item["task_id"] = self.drive_task[0]  # the app runs a Drive line only for the task it allowed
         if point := target(cmd, frame):
             item["target"] = point
+        if cmd.verb in OS_VERBS:
+            # why: native OS primitives act on DBus/compositor/clipboard without frame coordinates.
+            item.pop("target", None)
         if cmd.verb == "open" and s.mode == "background" and getattr(s, "activate_open", False):
             # The final step of a task that is only opening an app
             # (Session.run_instant): bring it forward once (docs/PROTOCOL.md).
@@ -593,7 +597,10 @@ class WireSink(Executor):
         unconfirmed = isinstance(observed, dict) and observed.get("confirm") == "unconfirmed"
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t, unconfirmed=unconfirmed)
         result.copied_text = copied
-        if isinstance(observed, dict):
+        if cmd.verb == "clipboard.write":
+            # why: avoid leaving raw clipboard write text in telemetry or result metadata.
+            result.observed = observed if isinstance(observed, dict) else {}
+        elif isinstance(observed, dict):
             result.observed = observed
         if isinstance(observed, dict) and isinstance(observed.get("via"), str):
             result.via = observed["via"][:32]

@@ -283,9 +283,72 @@ def _guide_prompt(platform: str, draw: bool = True) -> str:
     prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
     if platform == "macos":
         return prompt
-    return prompt.replace(
-        "things on their computer", f"things on their {platforms.PLATFORM_NAMES[platform]} computer"
-    )
+    return prompt.replace("things on their computer", f"things on their {platforms.PLATFORM_NAMES[platform]} computer")
+
+
+MEDIA_SECTION = """
+Media controls (native OS primitives — prefer over clicking video players or blind toggle shortcuts):
+media.play ["player"]         (start or resume playback idempotently)
+media.pause ["player"]        (pause playback idempotently)
+media.next ["player"]         (skip to the next track or video)
+media.previous ["player"]     (return to the previous track or video)
+media.seek SECONDS ["player"] (seek relative seconds, e.g. 30 or -10)
+- For pausing, playing, skipping, or seeking media, prefer these 1-turn idempotent commands rather than clicking video players or blind toggle shortcuts.
+"""
+
+WINDOW_SECTION = """
+Window controls (native OS primitives):
+window.list                   (list open windows)
+window.focus "query"          (focus a matching window by title or app class)
+- Use window.list / window.focus to inspect or switch windows directly instead of cycling with alt+tab.
+"""
+
+CLIPBOARD_SECTION = """
+Clipboard controls (native OS primitives — user confirmation required):
+clipboard.read                (read clipboard text; asks user confirmation)
+clipboard.write "text"        (write text to clipboard; asks user confirmation)
+- Use clipboard.read / clipboard.write only when explicitly required by the task.
+"""
+
+
+def _format_os_state(os_state: dict | None) -> str | None:
+    """Format compact `os_state` context without ever reading clipboard keys."""
+    if not isinstance(os_state, dict) or not os_state:
+        return None
+    parts: list[str] = []
+    win = os_state.get("active_window")
+    if isinstance(win, dict):
+        title = plain_note(win.get("title", ""))[:80]
+        wm_class = plain_note(win.get("wm_class", ""))[:40]
+        pid = win.get("pid")
+        details = [
+            p for p in (wm_class, f"pid={pid}" if isinstance(pid, int) and not isinstance(pid, bool) else "") if p
+        ]
+        suffix = f" ({', '.join(details)})" if details else ""
+        if title or suffix:
+            parts.append(f'active_window="{title}"{suffix}')
+    media = os_state.get("media")
+    if isinstance(media, list) and media:
+        items: list[str] = []
+        for entry in media[:5]:
+            if not isinstance(entry, dict):
+                continue
+            player = plain_note(entry.get("player", ""))[:40]
+            status = plain_note(entry.get("status", ""))[:20]
+            title = plain_note(entry.get("title", ""))[:80]
+            if player or status:
+                label = f"{player}: {status}" if player and status else (player or status)
+                if title:
+                    label += f" — {title}"
+                items.append(label)
+        if items:
+            parts.append("media=[" + "; ".join(items) + "]")
+    audio_active = os_state.get("audio_active")
+    if isinstance(audio_active, bool):
+        parts.append(f"audio_active={'yes' if audio_active else 'no'}")
+    if not parts:
+        return None
+    return "OS state: " + " | ".join(parts)
 
 
 def system_prompt(
@@ -298,6 +361,9 @@ def system_prompt(
     language: str = "",
     app_client: bool = False,
     can_open: bool = False,
+    can_media: bool = False,
+    can_window: bool = False,
+    can_clipboard: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
     named: bool = False,
@@ -307,6 +373,8 @@ def system_prompt(
     app_client: the Freefall app executes the lines (it has `open "Name"`).
     can_open: the client advertised capability `open` (enables Linux native
     `open "App"` and `open "https://..."` guidance).
+    can_media/can_window/can_clipboard: client advertised native OS primitive
+    capabilities for media.*, window.*, and clipboard.*.
     pointer: add the `point "..."` line.
     elements: add the element commands (only when this turn has a table).
     guide: the teaching prompt (Guide mode): say, point and ink only.
@@ -336,12 +404,17 @@ def system_prompt(
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
+    os_sections = (
+        (MEDIA_SECTION if can_media else "")
+        + (WINDOW_SECTION if can_window else "")
+        + (CLIPBOARD_SECTION if can_clipboard else "")
+    )
     el = (
         (ELEMENT_PROMPT + (NAMED_PRESS_PROMPT if named else "") + (DRAW_ELEMENT_PROMPT if draw else ""))
         if elements
         else ""
     )
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    return prompt + os_sections + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 
 # The clock the Now line reads: None is the brain's local clock. A replay sets
@@ -385,6 +458,8 @@ def build_context(
     app_notes: tuple[str, list[str]] | None = None,
     steer_updates: list[str] | None = None,
     confirmed_names: bool = False,
+    os_state: dict | None = None,
+    before_crop: bool = False,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -421,6 +496,11 @@ def build_context(
     if grid:
         screen += "; write every X Y on the 0-1000 grid"
     lines.append(screen)
+    if before_crop:
+        lines.append("Image 1 (NOW — use ONLY this image for coordinates)")
+        lines.append("Image 2 (BEFORE crop around last action)")
+    if (os_line := _format_os_state(os_state)) is not None:
+        lines.append(os_line)
     if cursor_px is not None:
         cx, cy = cursor_px
         if grid:

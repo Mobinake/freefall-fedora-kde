@@ -24,6 +24,7 @@
 //! `label`, `card`, `text`, `pen`, `marker`, `erase`, `clear`, `answer`) are
 //! parsed here as `Line::Draw` so the session can route them to the overlay.
 
+use crate::backend::OsPrimitive;
 use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,31 @@ pub enum Line {
     Open {
         target: String,
     },
+    /// Native OS primitives (`media.*`, `window.*`, `clipboard.*`).
+    MediaPlay {
+        player: Option<String>,
+    },
+    MediaPause {
+        player: Option<String>,
+    },
+    MediaNext {
+        player: Option<String>,
+    },
+    MediaPrevious {
+        player: Option<String>,
+    },
+    MediaSeek {
+        seconds: f64,
+        player: Option<String>,
+    },
+    WindowList,
+    WindowFocus {
+        query: String,
+    },
+    ClipboardRead,
+    ClipboardWrite {
+        text: String,
+    },
     /// Draw shapes, ink, labels, cards, or answers onto the client overlay.
     Draw {
         verb: String,
@@ -130,6 +156,24 @@ impl Line {
     }
     pub fn posts_input(&self) -> bool {
         !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw { .. })
+    }
+    /// Convert a native OS primitive command line to its backend enum variant.
+    pub fn to_os_primitive(&self) -> Option<OsPrimitive> {
+        Some(match self {
+            Line::MediaPlay { player } => OsPrimitive::MediaPlay { player: player.clone() },
+            Line::MediaPause { player } => OsPrimitive::MediaPause { player: player.clone() },
+            Line::MediaNext { player } => OsPrimitive::MediaNext { player: player.clone() },
+            Line::MediaPrevious { player } => OsPrimitive::MediaPrevious { player: player.clone() },
+            Line::MediaSeek { seconds, player } => OsPrimitive::MediaSeek {
+                seconds: *seconds,
+                player: player.clone(),
+            },
+            Line::WindowList => OsPrimitive::WindowList,
+            Line::WindowFocus { query } => OsPrimitive::WindowFocus { query: query.clone() },
+            Line::ClipboardRead => OsPrimitive::ClipboardRead,
+            Line::ClipboardWrite { text } => OsPrimitive::ClipboardWrite { text: text.clone() },
+            _ => return None,
+        })
     }
 }
 
@@ -675,7 +719,7 @@ fn parse_draw(verb: &str, rest: &str, raw: &str) -> Result<Line, String> {
 pub fn parse(line: &str) -> Result<Line, String> {
     let line = line.trim();
     let end = line
-        .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == '_' || c == '.'))
         .unwrap_or(line.len());
     let (word, rest) = line.split_at(end);
     if rest.starts_with(is_word) {
@@ -773,6 +817,51 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
+        "media.play" | "media.pause" | "media.next" | "media.previous" => {
+            let player = parse_optional_player(verb, rest)?;
+            match verb {
+                "media.play" => Line::MediaPlay { player },
+                "media.pause" => Line::MediaPause { player },
+                "media.next" => Line::MediaNext { player },
+                "media.previous" => Line::MediaPrevious { player },
+                _ => unreachable!(),
+            }
+        }
+        "media.seek" => {
+            let parts = draw_tokens(rest)?;
+            if parts.is_empty() || parts.len() > 2 {
+                return Err("media.seek needs <seconds> [\"player\"]".into());
+            }
+            let seconds: f64 = parts[0]
+                .parse()
+                .ok()
+                .filter(|v: &f64| v.is_finite())
+                .ok_or_else(|| "media.seek needs finite seconds".to_string())?;
+            let player = match parts.get(1) {
+                Some(raw) => Some(validate_short_arg(unquote(raw)?, "media.seek player")?),
+                None => None,
+            };
+            Line::MediaSeek { seconds, player }
+        }
+        "window.list" => {
+            if !rest.is_empty() {
+                return Err("window.list takes no arguments".into());
+            }
+            Line::WindowList
+        }
+        "window.focus" => {
+            let query = validate_short_arg(unquote(quoted)?, "window.focus")?;
+            Line::WindowFocus { query }
+        }
+        "clipboard.read" => {
+            if !rest.is_empty() {
+                return Err("clipboard.read takes no arguments".into());
+            }
+            Line::ClipboardRead
+        }
+        "clipboard.write" => Line::ClipboardWrite {
+            text: typed(unquote(quoted)?)?,
+        },
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
@@ -780,6 +869,24 @@ pub fn parse(line: &str) -> Result<Line, String> {
 }
 
 /// `press #N`, `click #N`, `type #N "text"`, `focus #N`.
+fn validate_short_arg(value: String, label: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.chars().count() > MAX_OPEN_CHARS || value.chars().any(char::is_control) {
+        return Err(format!("{label} needs a non-empty name"));
+    }
+    Ok(value)
+}
+
+fn parse_optional_player(verb: &str, rest: &str) -> Result<Option<String>, String> {
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let parts = draw_tokens(rest)?;
+    if parts.len() != 1 {
+        return Err(format!("{verb} accepts at most one player name"));
+    }
+    Ok(Some(validate_short_arg(unquote(&parts[0])?, verb)?))
+}
+
 fn element(verb: &str, right: bool, rest: &str) -> Result<Line, String> {
     let (n, tail) = element_id(rest)?;
     if verb == "type" {
@@ -1130,6 +1237,66 @@ mod tests {
             r#"label 10 20 """#,
             "erase",
             "box 10 20 30 40 color=#11223310",
+        ] {
+            assert!(parse(bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn parses_os_primitives_and_rejects_malformed() {
+        assert_eq!(parse("media.play").unwrap(), Line::MediaPlay { player: None });
+        assert_eq!(
+            parse(r#"media.pause "firefox""#).unwrap(),
+            Line::MediaPause {
+                player: Some("firefox".into())
+            }
+        );
+        assert_eq!(parse("media.next").unwrap(), Line::MediaNext { player: None });
+        assert_eq!(parse("media.previous").unwrap(), Line::MediaPrevious { player: None });
+        assert_eq!(
+            parse(r#"media.seek -10.5 "vlc""#).unwrap(),
+            Line::MediaSeek {
+                seconds: -10.5,
+                player: Some("vlc".into())
+            }
+        );
+        assert_eq!(
+            parse("media.seek 30").unwrap(),
+            Line::MediaSeek {
+                seconds: 30.0,
+                player: None
+            }
+        );
+        assert_eq!(parse("window.list").unwrap(), Line::WindowList);
+        assert_eq!(
+            parse(r#"window.focus "Dolphin""#).unwrap(),
+            Line::WindowFocus {
+                query: "Dolphin".into()
+            }
+        );
+        assert_eq!(parse("clipboard.read").unwrap(), Line::ClipboardRead);
+        assert_eq!(
+            parse(r#"clipboard.write "hello world""#).unwrap(),
+            Line::ClipboardWrite {
+                text: "hello world".into()
+            }
+        );
+
+        assert!(parse("media.play").unwrap().posts_input());
+        assert!(parse("window.list").unwrap().to_os_primitive().is_some());
+        assert!(parse("clipboard.read").unwrap().to_os_primitive().is_some());
+
+        for bad in [
+            "media.play a b",
+            "media.seek",
+            "media.seek NaN",
+            "media.seek inf",
+            "media.seek 1 2 3",
+            "window.list extra",
+            r#"window.focus """#,
+            "clipboard.read extra",
+            r#"clipboard.write """#,
+            "media.unknown",
         ] {
             assert!(parse(bad).is_err(), "should reject {bad}");
         }

@@ -35,7 +35,7 @@ def test_retyping_into_a_field_that_appends_stops_as_stuck(line):
     result = asyncio.run(brain.run("write hello in the note"))
     assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
     assert _typed(backend) == ["hello", "hello"]  # the third copy never ran
-    assert "exactly the same actions" in provider.calls[2]["messages"][1].content
+    assert "exactly the same actions" in provider.calls[2]["messages"][-1].content
 
 
 def test_a_typing_turn_with_other_lines_is_still_a_typing_turn():
@@ -121,7 +121,7 @@ def test_done_after_typing_the_same_text_again_is_not_believed():
     result = asyncio.run(brain.run("write hello in the note"))
     assert result.status == "stuck" and result.turns == 3
     assert _typed(backend) == ["hello", "hello"]
-    feedback = provider.calls[2]["messages"][1].content
+    feedback = provider.calls[2]["messages"][-1].content
     assert "done after typing exactly the same text" in feedback
     assert RETYPE_REASON in result.stuck_reason
 
@@ -247,7 +247,7 @@ def test_repeated_paste_combo_triggers_repeat_guard_even_when_screen_moves(combo
     result = asyncio.run(brain.run("paste the URL into Kate"))
     assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
     assert sum(e.kind == "key_down" and e.key == "v" for e in backend.posted) == 2
-    assert "exactly the same actions" in provider.calls[2]["messages"][1].content
+    assert "exactly the same actions" in provider.calls[2]["messages"][-1].content
 
 
 def test_identical_actions_with_moving_background_eventually_warn_and_stop():
@@ -256,8 +256,8 @@ def test_identical_actions_with_moving_background_eventually_warn_and_stop():
     result = asyncio.run(brain.run("scroll to the top of the page"))
     assert result.status == "stuck" and result.turns == 12
     assert sum(e.kind == "scroll" for e in backend.posted) == 11
-    assert "exactly the same actions" in provider.calls[11]["messages"][1].content
-    assert not any("exactly the same actions" in c["messages"][1].content for c in provider.calls[:11])
+    assert "exactly the same actions" in provider.calls[11]["messages"][-1].content
+    assert not any("exactly the same actions" in c["messages"][-1].content for c in provider.calls[:11])
 
 
 @pytest.mark.parametrize(
@@ -273,7 +273,7 @@ def test_click_and_double_jitter_within_threshold_warn_and_stop(turns):
     assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
     expected_mouse_downs = 4 if turns[0].startswith("double") else 2
     assert _clicks(backend) == expected_mouse_downs
-    assert "You wrote exactly the same actions as last turn" in provider.calls[2]["messages"][1].content
+    assert "You wrote exactly the same actions as last turn" in provider.calls[2]["messages"][-1].content
 
 
 def test_click_beyond_jitter_threshold_is_not_treated_as_same_action():
@@ -286,7 +286,7 @@ def test_click_beyond_jitter_threshold_is_not_treated_as_same_action():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("click the target"))
     assert result.status == "done" and _clicks(backend) == 2
-    assert not any("exactly the same actions" in c["messages"][1].content for c in provider.calls)
+    assert not any("exactly the same actions" in c["messages"][-1].content for c in provider.calls)
 
 
 def test_turn_meaningful_move_filters_small_pill_and_same_window_click_churn():
@@ -306,10 +306,11 @@ def test_turn_meaningful_move_filters_small_pill_and_same_window_click_churn():
             meta["changed_rect"] = rect
         brain.ring.push(Frame(b"\xff\xd8f", width, height, brain.clock.now(), display=DISPLAY, meta=meta))
 
-    # Small change (<2% of 1280x831) and empty changed_rect are filtered out.
+    # Phase 2 removed CLICK_SAME_WINDOW_MIN_AREA and <2% filtering so small
+    # controls (e.g. 16x16 checkboxes) count as meaningful moves.
     brain._turn_action_verbs = ["click"]
     push_frame([0, 0, 100, 100], windows=1)
-    assert brain._turn_meaningful_move(changes0) is False
+    assert brain._turn_meaningful_move(changes0) is True
 
     brain._turn_start_seq = brain.ring.seq
     push_frame([], windows=1)
@@ -321,12 +322,12 @@ def test_turn_meaningful_move_filters_small_pill_and_same_window_click_churn():
     assert brain._turn_meaningful_move(changes0) is False
     assert brain._changing_areas == [[20, 20, 400, 300]]
 
-    # Same-window >=2% and <5% area (200x200 = 3.76% of 1280x831): filtered for click, meaningful for scroll.
+    # Same-window 200x200 (3.76%) change counts as meaningful for both click and scroll.
     brain._turn_base_frame = Frame(b"\xff\xd8b", 1280, 831, brain.clock.now(), display=DISPLAY, meta={"windows": 1})
     brain._turn_start_seq = brain.ring.seq
     push_frame([600, 400, 200, 200], windows=1)
     brain._turn_action_verbs = ["click"]
-    assert brain._turn_meaningful_move(changes0) is False
+    assert brain._turn_meaningful_move(changes0) is True
     brain._turn_action_verbs = ["scroll"]
     assert brain._turn_meaningful_move(changes0) is True
     assert brain._changing_areas == [[20, 20, 400, 300]]
@@ -369,9 +370,9 @@ def test_click_moved_repeat_warn_stops_earlier_than_scroll_and_emits_warning():
     assert result.status == "stuck"
     assert result.turns == CLICK_MOVED_REPEAT_WARN + 2
     assert _clicks(backend) == CLICK_MOVED_REPEAT_WARN + 1
-    assert "You wrote exactly the same actions" in provider.calls[CLICK_MOVED_REPEAT_WARN + 1]["messages"][1].content
+    assert "You wrote exactly the same actions" in provider.calls[CLICK_MOVED_REPEAT_WARN + 1]["messages"][-1].content
     assert not any(
-        "You wrote exactly the same actions" in c["messages"][1].content
+        "You wrote exactly the same actions" in c["messages"][-1].content
         for c in provider.calls[: CLICK_MOVED_REPEAT_WARN + 1]
     )
 
@@ -396,8 +397,12 @@ def test_click_with_small_same_window_churn_stops_even_faster():
 
     brain.executor.execute = small_churn
     result = asyncio.run(brain.run("open the chat"))
-    assert result.status == "stuck" and result.turns == 3 and _clicks(backend) == 2
-    assert "You wrote exactly the same actions" in provider.calls[2]["messages"][1].content
+    # Phase 2 treats small same-window changed_rect as meaningful, so repeated
+    # clicks hit the moved-click repeat cap instead of the stationary cap.
+    assert result.status == "stuck"
+    assert result.turns == CLICK_MOVED_REPEAT_WARN + 2
+    assert _clicks(backend) == CLICK_MOVED_REPEAT_WARN + 1
+    assert "You wrote exactly the same actions" in provider.calls[CLICK_MOVED_REPEAT_WARN + 1]["messages"][-1].content
 
 
 def test_turn_meaningful_move_mixed_verbs_ring_eviction_and_unpopulated_meta():
@@ -415,7 +420,7 @@ def test_turn_meaningful_move_mixed_verbs_ring_eviction_and_unpopulated_meta():
     brain._turn_start_seq = base.seq
     changes0 = brain.ring.changes
 
-    # 1. Mixed click + scroll turn keeps >=2% same-window move (not discarded as click churn).
+    # 1. Same-window 200x200 move counts as meaningful for both mixed click+scroll and click alone.
     brain.ring.push(
         Frame(
             b"\xff\xd8m",
@@ -429,10 +434,10 @@ def test_turn_meaningful_move_mixed_verbs_ring_eviction_and_unpopulated_meta():
     brain._turn_action_verbs = ["click", "scroll"]
     assert brain._turn_meaningful_move(changes0) is True
     brain._turn_action_verbs = ["click"]
-    assert brain._turn_meaningful_move(changes0) is False
+    assert brain._turn_meaningful_move(changes0) is True
 
-    # 2. Unpopulated metadata (meta_received=False or absent when base had meta_received=True)
-    # ignores windows mismatch and still filters <2% small changes.
+    # 2. Unpopulated metadata (meta_received=False or absent) still keeps non-empty
+    # small rects meaningful (Phase 2 checkbox detection).
     brain._turn_start_seq = brain.ring.seq
     changes0 = brain.ring.changes
     brain.ring.push(
@@ -445,7 +450,7 @@ def test_turn_meaningful_move_mixed_verbs_ring_eviction_and_unpopulated_meta():
             meta={"meta_received": False, "changed_rect": [0, 0, 100, 100]},
         )
     )
-    assert brain._turn_meaningful_move(changes0) is False
+    assert brain._turn_meaningful_move(changes0) is True
 
     brain._turn_start_seq = brain.ring.seq
     changes0 = brain.ring.changes
@@ -459,7 +464,7 @@ def test_turn_meaningful_move_mixed_verbs_ring_eviction_and_unpopulated_meta():
             meta={"changed_rect": [0, 0, 100, 100]},
         )
     )
-    assert brain._turn_meaningful_move(changes0) is False
+    assert brain._turn_meaningful_move(changes0) is True
 
     # 3. Ring eviction returns True conservatively when post-start frames were dropped.
     small_ring = type(brain.ring)(size=2)

@@ -433,7 +433,7 @@ def test_a_long_type_line_is_refused_by_the_brain_and_the_run_goes_on(monkeypatc
     typed = [e.text for e in backend.posted if e.kind == "unicode"]
     assert typed[:2] == ["abcdef", "ghijkl"]  # the long line never went out; the split ones did
     assert "abcdefghijkl" not in typed
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "type of 12 characters refused" in ctx2 and "Split the text" in ctx2
     assert "(skipped: an earlier line was refused)" in ctx2
 
@@ -451,7 +451,7 @@ def _held_after_turn_one(monkeypatch, script: str, **cfg):
     asyncio.run(brain.run("type it with shift held"))
     downs = [e.key for e in backend.posted if e.kind == "key_down"]
     ups = [e.key for e in backend.posted if e.kind == "key_up"]
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     return downs, ups, ctx2, brain
 
 

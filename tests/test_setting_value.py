@@ -117,7 +117,7 @@ def test_a_planner_done_that_says_already_passes_only_on_the_value_read():
     # Read 0 every time: sent back twice, then could not confirm the change.
     assert result.status == "unverified" and result.error.startswith("could not confirm the change"), result
     assert len(kinds(events, "done_check")) == 3 and len(provider.calls) == 3
-    told = provider.calls[1]["messages"][1].content
+    told = provider.calls[1]["messages"][-1].content
     assert "the control the task asks to set does not read as done" in told
 
 

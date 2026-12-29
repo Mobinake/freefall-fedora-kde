@@ -84,7 +84,7 @@ def make(script, reason="user key_down", idle=None, **cfg):
 
 
 def turn_context(provider, turn):
-    return provider.calls[turn]["messages"][1].content
+    return provider.calls[turn]["messages"][-1].content
 
 
 def test_a_rejected_line_does_not_tell_the_model_the_user_interrupted():

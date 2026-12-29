@@ -21,7 +21,7 @@ def test_a_failed_done_check_does_not_reset_repeated_clicks(limit):
     assert result.status == "no_effect" and result.turns == 2
     assert _clicks(backend) == 2 and len(provider.calls) == 2
     assert "click 746 519" in result.error
-    assert "changed nothing on screen" in provider.calls[1]["messages"][1].content
+    assert "changed nothing on screen" in provider.calls[1]["messages"][-1].content
 
 
 def test_a_failed_verifier_check_does_not_reset_repeated_actions():
@@ -31,8 +31,8 @@ def test_a_failed_verifier_check_does_not_reset_repeated_actions():
     brain, provider, backend, _ = _live('type "video"\ndone "opened"\n', max_turns=6)
     result = asyncio.run(brain.run("open the video"))
     assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
-    assert "Verifier thinks" in provider.calls[1]["messages"][1].content
-    feedback = provider.calls[2]["messages"][1].content
+    assert "Verifier thinks" in provider.calls[1]["messages"][-1].content
+    feedback = provider.calls[2]["messages"][-1].content
     assert "done after typing exactly the same text" in feedback and "exactly the same actions" in feedback
 
 

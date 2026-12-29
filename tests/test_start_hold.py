@@ -164,7 +164,7 @@ def test_a_second_start_key_while_start_is_open_is_not_pressed(monkeypatch, repo
     assert start_open
     assert [e.text for e in backend.posted if e.kind == "unicode"] == ["Paint"]
     assert any("press win (not pressed: Start is already open" in c for c in brain.confirmed)
-    assert "Start was already open" in provider.calls[2]["messages"][1].content
+    assert "Start was already open" in provider.calls[2]["messages"][-1].content
 
 
 def test_the_start_key_is_pressed_when_start_is_closed(monkeypatch):

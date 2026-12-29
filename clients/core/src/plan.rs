@@ -273,6 +273,15 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         | Line::TypeElement { .. }
         | Line::FocusElement { .. }
         | Line::Open { .. }
+        | Line::MediaPlay { .. }
+        | Line::MediaPause { .. }
+        | Line::MediaNext { .. }
+        | Line::MediaPrevious { .. }
+        | Line::MediaSeek { .. }
+        | Line::WindowList
+        | Line::WindowFocus { .. }
+        | Line::ClipboardRead
+        | Line::ClipboardWrite { .. }
         | Line::Draw { .. }
         | Line::NoInput { .. } => vec![],
     })

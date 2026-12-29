@@ -186,7 +186,7 @@ def test_context_carries_held_modifiers_and_confirmed_commands():
     brain, provider, backend, _ = make(scripts)
     result = asyncio.run(brain.run("select things"))
     assert result.status == "done" and result.turns == 2
-    second_ctx = provider.calls[1]["messages"][1].content
+    second_ctx = provider.calls[1]["messages"][-1].content
     assert "Held modifiers: shift" in second_ctx
     # Held keys no longer need a confirmation: only sends, deletes, payments, credentials do.
     assert "click 5 5 (ok, simulated" in second_ctx and "would ask user" not in second_ctx
@@ -199,7 +199,7 @@ def test_rejected_lines_feed_back_and_risky_commands_are_flagged():
     decider = FakeDecider({"risk": 4})
     brain, provider, backend, _ = make(scripts, decider=decider)
     result = asyncio.run(brain.run("t"))
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "rejected 'click 99999 1'" in ctx2
     typed = [t for t in result.timings if t.command.startswith("type")][0]
     assert typed.extra["verdict"] == "confirm" and typed.extra["risk"] == 1.0
@@ -248,7 +248,7 @@ def test_step_done_verification_and_timing_table():
 def test_no_commands_produces_feedback():
     brain, provider, backend, _ = make(["I think I should click.\n", 'done "ok"\n'])
     asyncio.run(brain.run("t"))
-    assert "no valid command lines" in provider.calls[1]["messages"][1].content
+    assert "no valid command lines" in provider.calls[1]["messages"][-1].content
 
 
 def test_note_and_task_commands_update_store():
@@ -490,7 +490,7 @@ def test_done_with_low_step_done_keeps_going_in_live_mode():
     brain.cfg.dry_run = False
     result = asyncio.run(brain.run("t"))
     assert len(provider.calls) == 2
-    assert "not done yet" in provider.calls[1]["messages"][1].content
+    assert "not done yet" in provider.calls[1]["messages"][-1].content
     assert result.status == "unverified" and "no turns left" in result.error
 
 
@@ -605,7 +605,7 @@ def test_the_same_actions_three_turns_running_stop_the_run():
     assert len(provider.calls) == 3 and _clicks(backend) == 2  # the third copy never ran
     assert "click 746 519" in result.error
     # The model was told before its third turn.
-    assert "exactly the same actions as last turn: click 746 519" in provider.calls[2]["messages"][1].content
+    assert "exactly the same actions as last turn: click 746 519" in provider.calls[2]["messages"][-1].content
 
 
 def test_doing_something_different_after_the_warning_continues():
@@ -627,7 +627,7 @@ def test_a_repeated_line_is_skipped_but_the_rest_of_the_turn_runs():
     result = asyncio.run(brain.run("search cats"))
     assert result.status == "done" and _clicks(backend) == 2
     assert any(e.kind == "unicode" for e in backend.posted)
-    assert "click 746 519 (skipped: the same action already ran" in provider.calls[3]["messages"][1].content
+    assert "click 746 519 (skipped: the same action already ran" in provider.calls[3]["messages"][-1].content
 
 
 def _screen_moves_after_each_action(brain, only=None):
@@ -663,7 +663,7 @@ def test_the_same_click_that_keeps_changing_the_screen_is_not_stuck():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("finish the setup wizard"))
     assert result.status == "max_turns" and result.turns == 5 and _clicks(backend) == 5
-    assert not any("exactly the same actions" in c["messages"][1].content for c in provider.calls)
+    assert not any("exactly the same actions" in c["messages"][-1].content for c in provider.calls)
 
 
 def test_the_same_click_stops_once_the_screen_stops_changing():
@@ -685,8 +685,8 @@ def test_the_same_click_stops_once_the_screen_stops_changing():
     result = asyncio.run(brain.run("finish the setup wizard"))
     # Clicks 1-2 turn pages, click 3 changes nothing (warned), the 4th copy is skipped.
     assert result.status == "stuck" and result.turns == 4 and _clicks(backend) == 3
-    assert "exactly the same actions as last turn: click 900 700" in provider.calls[3]["messages"][1].content
-    assert not any("exactly the same actions" in c["messages"][1].content for c in provider.calls[:3])
+    assert "exactly the same actions as last turn: click 900 700" in provider.calls[3]["messages"][-1].content
+    assert not any("exactly the same actions" in c["messages"][-1].content for c in provider.calls[:3])
 
 
 def test_scrolling_that_changes_nothing_is_stuck():
@@ -707,8 +707,8 @@ def test_press_return_with_no_screen_change_gives_actionable_feedback():
     # Nothing changed after the Return, so done alone never passes (public #1297).
     assert result.status == "no_effect" and len(provider.calls) == 3
     assert "press return changed nothing on screen" in result.error
-    assert "No visible screen change after press return" in provider.calls[1]["messages"][1].content
-    assert "Submit button" in provider.calls[1]["messages"][1].content
+    assert "No visible screen change after press return" in provider.calls[1]["messages"][-1].content
+    assert "Submit button" in provider.calls[1]["messages"][-1].content
 
 
 def test_no_change_feedback_sends_no_extra_frames():
@@ -723,8 +723,8 @@ def test_no_change_feedback_sends_no_extra_frames():
     result = asyncio.run(brain.run("open the video"))
     # Neither click changed the screen: done is refused twice, not taken (public #1297).
     assert result.status == "no_effect" and len(provider.calls) == 4
-    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
-    assert "No visible screen change after click 100 200" in provider.calls[2]["messages"][1].content
+    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][-1].content
+    assert "No visible screen change after click 100 200" in provider.calls[2]["messages"][-1].content
     assert [c["images"] for c in provider.calls] == [1, 1, 1, 1]
     assert brain.ring.newest().seq == seq0  # nothing captured or synthesized beyond the one frame
 
@@ -742,7 +742,7 @@ def test_an_action_that_changes_nothing_does_not_finish_the_run():
     )
     result = asyncio.run(brain.run("submit the form"))
     assert len(provider.calls) == 2, result
-    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
+    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][-1].content
     assert result.status == "no_effect" and result.claim == "already submitted"
     assert result.summary.startswith("Not finished: click 746 519 changed nothing on screen")
     assert "click 746 519 changed nothing on screen" in result.error
@@ -790,7 +790,7 @@ def test_an_unconfirmed_type_is_not_retyped_blindly():
     result = asyncio.run(brain.run("send msg"))
     typed = result.timings[0]
     assert typed.command == 'type "msg\\n"' and not typed.extra.get("error")
-    second_ctx = provider.calls[1]["messages"][1].content
+    second_ctx = provider.calls[1]["messages"][-1].content
     assert 'type "msg\\n" (unconfirmed: it may already have gone through; do not repeat it' in second_ctx
     assert 'type "msg\\n" (ok)' not in second_ctx
     assert [t.command for t in result.timings].count('type "msg\\n"') == 1

@@ -466,7 +466,7 @@ def test_a_run_whose_only_click_was_skipped_finishes_on_a_later_done():
     result = asyncio.run(brain.run("open the video"))
     assert not any(e.kind == "mouse_down" for e in backend.posted)
     assert result.status == "done" and len(provider.calls) == 2
-    assert "No visible screen change" not in provider.calls[1]["messages"][1].content
+    assert "No visible screen change" not in provider.calls[1]["messages"][-1].content
 
 
 # ------------------------------------------------ the server sink's last await

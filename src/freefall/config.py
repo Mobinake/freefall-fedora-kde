@@ -222,6 +222,11 @@ _CWD_CONFIG_REFUSED = frozenset(
         # Fast paths skip the planner model for hardcoded phrases: a cloned
         # repo must not turn them on behind the user's back.
         "enable_fast_paths",
+        # Client-advertised native OS primitive capabilities: a cloned repo
+        # must not claim media, window, or clipboard access.
+        "can_media",
+        "can_window",
+        "can_clipboard",
     }
 )
 
@@ -442,6 +447,10 @@ class Config:
     # Legacy phrase-matching fast paths (instant / instant_es). Off by default
     # so every user request goes through the planner model.
     enable_fast_paths: bool = False
+    # Client-advertised native OS primitive capabilities.
+    can_media: bool = False
+    can_window: bool = False
+    can_clipboard: bool = False
 
     # storage
     runs_dir: str = "runs"

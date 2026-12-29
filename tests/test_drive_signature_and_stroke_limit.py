@@ -89,7 +89,7 @@ def test_the_seventh_drag_of_a_turn_is_skipped_and_the_run_goes_on():
     # The `done` after the skipped stroke did not end that turn: the drawing
     # was not finished. The model was told and finished on the next turn.
     assert result.status == "done" and result.turns == 2
-    told = provider.calls[1]["messages"][1].content
+    told = provider.calls[1]["messages"][-1].content
     assert f"more than {MAX_STROKES_PER_TURN} strokes in one turn" in told
     assert "draw the rest now" in told
     assert any("skipped: more than 6 strokes" in c for c in brain.confirmed)
@@ -163,7 +163,7 @@ def test_the_forty_first_point_is_skipped_and_the_button_is_still_let_go():
     assert len([k for k in kinds[down:up] if k in ("mouse_drag", "mouse_move")]) == MAX_STROKE_POINTS
     assert brain._held_at is None and "mouse" not in brain.gate.held
     assert result.status == "done"
-    assert f"more than {MAX_STROKE_POINTS} move points in one stroke" in provider.calls[1]["messages"][1].content
+    assert f"more than {MAX_STROKE_POINTS} move points in one stroke" in provider.calls[1]["messages"][-1].content
 
 
 def test_moves_with_no_button_held_are_not_points():

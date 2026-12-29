@@ -55,7 +55,7 @@ def test_the_same_launch_every_turn_stops_as_stuck_on_turn_three(monkeypatch, pl
     assert all(turn <= 2 for turn, _ in asked)
     assert len(returns) == 2
     assert "third attempt" in result.error
-    assert "exactly the same actions" in provider.calls[2]["messages"][1].content
+    assert "exactly the same actions" in provider.calls[2]["messages"][-1].content
 
 
 def test_a_skipped_launch_skips_the_rest_of_its_turn(monkeypatch):

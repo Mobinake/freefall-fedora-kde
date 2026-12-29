@@ -388,7 +388,7 @@ def test_point_without_a_pointer_feeds_back_and_runs_nothing():
     brain, backend, provider = brain_with(None, ['point "Click OK"\n', 'done "ok"\n'])
     asyncio.run(brain.run("t"))
     assert backend.posted == []
-    assert "point is unavailable" in provider.calls[1]["messages"][1].content
+    assert "point is unavailable" in provider.calls[1]["messages"][-1].content
     assert "Pointer lane" not in provider.calls[0]["messages"][0].content
 
 

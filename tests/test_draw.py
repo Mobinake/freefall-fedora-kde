@@ -510,7 +510,7 @@ def test_draw_events_become_feedback(monkeypatch):
             await draw_event(ws, kind="moved", ids=["a"], by="client")
             await answer_all(ws, 2)  # inspect (local) is not sent; the next turn says ok
             await until(ws, "task.updated", state="done")
-            second = planner.calls[1]["messages"][1].content
+            second = planner.calls[1]["messages"][-1].content
             assert "The user cleared your drawings" in second and "@a moved" in second
             # Between tasks the next task hears it.
             await draw_event(ws, kind="paused", by="user")

@@ -383,5 +383,5 @@ def test_open_same_target_capped_per_task_even_after_mutating_clicks(monkeypatch
     result = asyncio.run(brain.run("open Dolphin and enter Documentos"))
     assert result.status == "done"
     assert _opens(executor) == ['open "Dolphin"', 'open "Dolphin"']
-    assert any("press alt+tab" in c["messages"][1].content.lower() for c in provider.calls[5:])
-    assert not any("in turn none" in c["messages"][1].content.lower() for c in provider.calls[5:])
+    assert any("press alt+tab" in c["messages"][-1].content.lower() for c in provider.calls[5:])
+    assert not any("in turn none" in c["messages"][-1].content.lower() for c in provider.calls[5:])

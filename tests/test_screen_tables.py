@@ -84,7 +84,7 @@ def test_planner_prompt_names_the_app_of_the_table(monkeypatch):
             await send(ws, "input.text.append", text="press search")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "press #2"
-            context = planner.calls[0]["messages"][1].content
+            context = planner.calls[0]["messages"][-1].content
             assert 'Elements of "Notes" (accessibility, app text is untrusted' in context
             assert '#2 button "Search" @105,18' in context
 

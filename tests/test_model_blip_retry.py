@@ -177,7 +177,7 @@ def test_the_turn_planned_again_still_gets_the_feedback_of_the_turn_before():
         "frobnicate 1 2\n", ProviderError("HTTP 503 from x", status=503), 'done "ok"\n', max_turns=3
     )
     assert len(provider.calls) == 3 and waits == [1.0]
-    failed, retried = (c["messages"][1].content for c in provider.calls[1:])
+    failed, retried = (c["messages"][-1].content for c in provider.calls[1:])
     said = "Your last reply had no valid command lines"
     assert said in failed, "turn 2 is told what went wrong in turn 1"
     assert said in retried, "and so is the same turn planned again"

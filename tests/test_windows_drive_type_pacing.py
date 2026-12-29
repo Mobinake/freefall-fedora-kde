@@ -113,7 +113,7 @@ def test_a_1001_character_line_never_reaches_the_client_and_the_model_splits_it(
     # The long line and the Return after it were never sent; the split lines were.
     assert sent == [f'type "{half}"', f'type "{half}a"']
     assert result.status == "done" and not brain.killswitch.stopped
-    told = brain.provider.calls[1]["messages"][1].content
+    told = brain.provider.calls[1]["messages"][-1].content
     assert "type of 1001 characters refused" in told
     assert "Split the text into type lines of at most 1000 characters each" in told
     assert any("refused: too long for Windows Drive" in c for c in brain.confirmed)

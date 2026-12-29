@@ -999,7 +999,13 @@ class Session:
 
     @staticmethod
     def _apply_frame_meta(meta: dict, d: dict, client_ts: float | None) -> None:
-        meta.update({k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d})
+        meta.update(
+            {
+                k: d[k]
+                for k in ("display", "scale", "changed_rect", "region", "windows", "monitor_rect", "os_state")
+                if k in d
+            }
+        )
         # When the pixels were captured (client clock). Only a real time at or
         # before the frame's own `ts` counts: _settle trusts it to place the
         # frame after an input.
@@ -1451,7 +1457,16 @@ class Session:
                     pending.update(
                         {
                             k: d[k]
-                            for k in ("display", "scale", "changed_rect", "region", "windows", "captured")
+                            for k in (
+                                "display",
+                                "scale",
+                                "changed_rect",
+                                "region",
+                                "windows",
+                                "captured",
+                                "monitor_rect",
+                                "os_state",
+                            )
                             if k in d
                         }
                     )
@@ -1819,6 +1834,9 @@ class Session:
                 platform=self.platform,
                 app_client=not self.local,
                 can_open="open" in self.capabilities and not self.local,
+                can_media="media" in self.capabilities and not self.local,
+                can_window="window" in self.capabilities and not self.local,
+                can_clipboard="clipboard" in self.capabilities and not self.local,
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Every app client but Private mode: the frame shows the whole
@@ -2004,12 +2022,7 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if (
-            getattr(self.cfg, "enable_fast_paths", False)
-            and routine is None
-            and key is None
-            and provider is None
-        ):
+        if getattr(self.cfg, "enable_fast_paths", False) and routine is None and key is None and provider is None:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")

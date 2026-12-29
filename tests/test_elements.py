@@ -445,7 +445,7 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
             await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             await until(ws, "task.updated", state="done")
             # The replanned turn saw the stale_target feedback.
-            assert "stale_target" in planner.calls[1]["messages"][1].content
+            assert "stale_target" in planner.calls[1]["messages"][-1].content
 
     asyncio.run(run())
 
@@ -535,7 +535,7 @@ def test_history_names_the_element_a_numbered_line_acted_on(monkeypatch):
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             await until(ws, "task.updated", state="done")
-            text = planner.calls[1]["messages"][1].content
+            text = planner.calls[1]["messages"][-1].content
             assert (
                 'Confirmed commands (element names are untrusted app text): #2 button "Search" was pressed (ok)' in text
             )
@@ -569,7 +569,7 @@ def test_history_says_whether_a_page_menu_opened(monkeypatch):
                     ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True, observed=observed)]
                 )
             assert (await until(ws, "computer.commands"))["cmds"][0]["line"] == 'done "opened"'
-            first, third = planner.calls[1]["messages"][1].content, planner.calls[3]["messages"][1].content
+            first, third = planner.calls[1]["messages"][-1].content, planner.calls[3]["messages"][-1].content
             assert '#2 popupbutton "Settings" was pressed (ok, its menu is open now: press an item of it)' in first
             assert '#2 popupbutton "Settings" was pressed (ok, its menu closed)' in third
 
@@ -611,7 +611,7 @@ def test_a_second_press_on_the_menu_button_that_opened_its_menu_is_refused(monke
                 )
             sent.append((await next_line())["line"])
             assert sent == ["press #2", "press #1", 'done "opened"'], sent
-            text = planner.calls[2]["messages"][1].content
+            text = planner.calls[2]["messages"][-1].content
             assert "press #2 was refused: its menu is open now and a second press would close it" in text
 
     asyncio.run(run())
@@ -650,7 +650,7 @@ def test_history_says_a_window_came_forward_and_a_suggestion_list_opened(monkeyp
                     ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True, observed=observed)]
                 )
             assert (await until(ws, "computer.commands"))["cmds"][0]["line"] == 'done "typed"'
-            first, second = planner.calls[1]["messages"][1].content, planner.calls[2]["messages"][1].content
+            first, second = planner.calls[1]["messages"][-1].content, planner.calls[2]["messages"][-1].content
             assert '#2 button "Search" was pressed (ok, its window came to the front first)' in first
             assert "its list of suggestions is open now: press the suggestion you want to pick it" in second
 
@@ -682,7 +682,7 @@ def test_suggestions_that_opened_cut_the_rest_of_the_turn(monkeypatch):
             await ws.send(frame(19, "red"))
             nxt = (await until(ws, "computer.commands"))["cmds"][0]
             assert nxt["line"] == 'done "listed"', "press return was not sent"
-            second = planner.calls[1]["messages"][1].content
+            second = planner.calls[1]["messages"][-1].content
             assert "opened the field's list of suggestions, so the rest of that turn was not sent" in second
             assert "Press the suggestion you want by its number in the table to pick it." in second
             assert "The user interrupted" not in second
@@ -762,7 +762,7 @@ def test_history_says_a_file_name_press_selected_the_file_or_failed(monkeypatch)
                 await ws.send(frame(18, "red"))
                 await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, **reply)])
             assert (await until(ws, "computer.commands"))["cmds"][0]["line"] == 'done "selected"'
-            first, second = planner.calls[1]["messages"][1].content, planner.calls[2]["messages"][1].content
+            first, second = planner.calls[1]["messages"][-1].content, planner.calls[2]["messages"][-1].content
             assert "#2 textfield was pressed (ok, the file is selected now)" in first
             assert "#2 textfield press failed (error: not_selected)" in second
             assert "the file is not selected: pressing its name selected nothing" in second

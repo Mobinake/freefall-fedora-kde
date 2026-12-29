@@ -48,7 +48,7 @@ def test_115_identical_clicks_stop_after_the_limit_with_the_rest_of_the_reply():
     assert _clicks(backend) == SAME_LINE_LIMIT + 1, result
     assert _key_downs(backend) == 0
     assert sum(1 for t in result.timings if t.extra.get("repeat_skipped")) == 1
-    told = provider.calls[1]["messages"][1].content
+    told = provider.calls[1]["messages"][-1].content
     assert "wrote click 746 519 again and again" in told
     assert "the next copy and the rest of that reply were skipped" in told
 

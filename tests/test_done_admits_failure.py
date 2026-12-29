@@ -132,7 +132,7 @@ def test_the_first_done_that_admits_failure_goes_back_to_the_planner_once():
     result, provider, events = _run_lines(["click 10 10\n", failed, 'click 20 20\ndone "Saved the draft"\n'])
     assert result.status == "done" and result.summary == "Saved the draft", result
     assert len([f for k, f in events if k == "done_sent_back"]) == 1
-    assert "your own summary says 'Could not'" in provider.calls[2]["messages"][1].content
+    assert "your own summary says 'Could not'" in provider.calls[2]["messages"][-1].content
 
 
 def test_a_second_done_that_admits_failure_ends_not_done():

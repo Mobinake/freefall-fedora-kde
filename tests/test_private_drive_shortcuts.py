@@ -63,7 +63,7 @@ def test_a_screenshot_chord_is_refused_with_the_rest_of_its_turn(monkeypatch):
     # Neither the chord nor the paste after it reached the client.
     keys = [e.key for e in backend.posted if e.kind == "key_down"]
     assert "3" not in keys and "v" not in keys
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "refused: in Private mode keys go only to the shared app" in ctx2
     assert "(skipped: an earlier line was refused)" in ctx2
     assert result.turns == 2
@@ -253,7 +253,7 @@ def test_split_screenshot_in_private_drive_is_refused_and_releases_held_keys(mon
     assert "cmd" in keys_up and "shift" in keys_up
     assert brain.gate.held == set()
     assert brain.executor.held.keys == []
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "refused: in Private mode keys go only to the shared app" in ctx2
     assert "(skipped: an earlier line was refused)" in ctx2
     assert result.turns == 2
@@ -461,7 +461,7 @@ def test_split_lock_chord_never_reaches_the_client_and_the_next_turn_runs(monkey
     assert downs[-1] == "space"
     assert brain.gate.held == set()
     assert result.turns == 2
-    assert "press q refused" in provider.calls[1]["messages"][1].content
+    assert "press q refused" in provider.calls[1]["messages"][-1].content
 
 
 def test_refused_hold_win_does_not_leave_win_counted_as_held(monkeypatch):

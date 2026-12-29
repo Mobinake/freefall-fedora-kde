@@ -38,14 +38,18 @@ from ..clock import ActionTiming, SessionClock, timing_header
 from .. import draw
 from ..elements import PROMPT_VALUE_CHARS, SECRET_FIELD_NAME, SECURE_ROLES, ElementTable
 from ..commands import (
+    CLIPBOARD_VERBS,
     ELEMENT_VERBS,
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
     MAX_STROKE_POINTS,
     MAX_STROKES_PER_TURN,
+    MEDIA_VERBS,
     MUTATING,
     NAMED_VERB,
     NORM1000,
+    OS_VERBS,
+    WINDOW_VERBS,
     Command,
     LineParser,
     Rejected,
@@ -63,6 +67,7 @@ from ..decide import base as dq
 from ..decide import failure as decider_failure
 from ..decide.base import Decider
 from ..decide.local import BACKS_OUT
+
 try:
     from .utils import is_browser
 except ImportError:
@@ -145,6 +150,17 @@ from ..typed_text import scrub_secrets
 from ..typed_text import scrub as scrub_typed
 from ..types import Frame
 from ..platforms import resolve_platform
+from .history import (
+    BEFORE_IMAGE_LABEL,
+    NOW_IMAGE_LABEL,
+    SPATIAL_ACTION_VERBS,
+    TurnHistory,
+    TurnRecord,
+    changed_area_ratio,
+    format_turn_outcome,
+    make_before_crop,
+    should_attach_before_crop,
+)
 from .prompt import build_context, system_prompt
 from . import done_state
 from .planned_window import Binding, PlannedWindow, Window, keeps_window
@@ -609,7 +625,6 @@ CLICK_JITTER_PX = 8
 CLICK_MOVED_REPEAT_WARN = 5
 MOVED_REPEAT_WARN = 10
 CLICK_REPEAT_VERBS = frozenset({"click", "double", "el_press"})
-CLICK_SAME_WINDOW_MIN_AREA = 0.05
 _PASTE_COMBOS = (
     frozenset(("control", "v")),
     frozenset(("control", "shift", "v")),
@@ -1203,6 +1218,10 @@ class BrainConfig:
     app_client: bool = False
     # Client explicitly advertised capability `open` (e.g. Linux native launcher).
     can_open: bool = False
+    # Client-advertised native OS primitive capabilities.
+    can_media: bool = False
+    can_window: bool = False
+    can_clipboard: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -2888,6 +2907,16 @@ class Brain:
         self.visual_ring = visual_ring
         self._turn_drop_reasons: list[dict[str, str]] = []
         self._turn_proposed_actions: list[dict[str, Any]] = []
+        self._turn_history = TurnHistory(maxlen=4)
+        self._last_turn_record: TurnRecord | None = None
+        self._last_turn_frame: Frame | None = None
+        self._turn_hist_actions: list[str] = []
+        self._turn_hist_verbs: list[str] = []
+        self._turn_last_spatial_xy: tuple[int, int] | None = None
+        self._turn_os_outcomes: list[str] = []
+        self._turn_errors: list[str] = []
+        self._turn_history_finalized = False
+        self._turn_history_frame: Frame | None = None
         self.tasks = tasks or TaskStore()
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
@@ -3412,6 +3441,115 @@ class Brain:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
 
+    def _os_capability_error(self, cmd: Command) -> str | None:
+        if cmd.verb in MEDIA_VERBS and not self.cfg.can_media:
+            return "media capability not advertised by client"
+        if cmd.verb in WINDOW_VERBS and not self.cfg.can_window:
+            return "window capability not advertised by client"
+        if cmd.verb in CLIPBOARD_VERBS and not self.cfg.can_clipboard:
+            return "clipboard capability not advertised by client"
+        return None
+
+    @staticmethod
+    def _safe_history_line(cmd: Command) -> str:
+        if cmd.verb == "clipboard.write":
+            return f"clipboard.write ({len(str(cmd.args.get('text') or ''))} chars)"
+        return cmd.as_written
+
+    def _format_os_result(self, cmd: Command, res: ExecResult) -> tuple[str | None, str | None]:
+        """Return `(history_summary, feedback_line)` for an OS primitive result.
+
+        Clipboard contents are redacted from history/logs and returned only in
+        the single-turn feedback line for an explicit `clipboard.read`.
+        """
+        obs = res.observed if isinstance(res.observed, dict) else {}
+        if res.error:
+            err = redact(str(res.error))[:160]
+            return f"{cmd.verb} error={err}", None
+        if cmd.verb in MEDIA_VERBS:
+            status = obs.get("status")
+            player = obs.get("player")
+            title = obs.get("title")
+            pieces: list[str] = []
+            if isinstance(status, str) and status:
+                pieces.append(f"media.status={status[:40]}")
+            if isinstance(player, str) and player:
+                pieces.append(f"player={player[:40]}")
+            if isinstance(title, str) and title:
+                pieces.append(f"title={title[:80]}")
+            summary = ", ".join(pieces) if pieces else f"{cmd.verb}=ok"
+            return summary, f"{cmd.as_written}: {summary}"
+        if cmd.verb == "window.list":
+            windows = obs.get("windows")
+            if isinstance(windows, list):
+                shown: list[str] = []
+                for w in windows[:15]:
+                    if not isinstance(w, dict):
+                        continue
+                    title = str(w.get("title") or "")[:60]
+                    wm_class = str(w.get("wm_class") or "")[:32]
+                    pid = w.get("pid")
+                    pid_part = f", pid={pid}" if isinstance(pid, int) and not isinstance(pid, bool) else ""
+                    shown.append(f'"{title}" ({wm_class}{pid_part})' if wm_class else f'"{title}"')
+                summary = f"window.count={len(windows)}"
+                detail = f"window.list ({len(windows)}): " + ("; ".join(shown) if shown else "none")
+                return summary, detail
+            return "window.list=ok", "window.list: ok"
+        if cmd.verb == "window.focus":
+            focused = obs.get("focused") or obs.get("title") or cmd.args.get("query") or ""
+            summary = f"window.focused={str(focused)[:80]}"
+            return summary, f"{cmd.as_written}: {summary}"
+        if cmd.verb == "clipboard.read":
+            text = obs.get("text")
+            if isinstance(text, str):
+                summary = f"clipboard.read=ok ({len(text)} chars)"
+                # why: expose requested clipboard text only in this turn's explicit feedback, never in history/logs.
+                return summary, f"clipboard.read ({len(text)} chars): {quote(text)}"
+            return "clipboard.read=ok (0 chars)", "clipboard.read: (empty)"
+        if cmd.verb == "clipboard.write":
+            n = len(str(cmd.args.get("text") or ""))
+            summary = f"clipboard.write=ok ({n} chars)"
+            return summary, f"clipboard.write: wrote {n} chars"
+        return None, None
+
+    def _finalize_turn_history(self, turn: int, before_frame: Frame) -> TurnRecord:
+        after_frame = self.ring.newest() if hasattr(self.ring, "newest") else before_frame
+        if after_frame is None:
+            after_frame = before_frame
+        if after_frame.seq != before_frame.seq:
+            rect = (after_frame.meta or {}).get("changed_rect")
+            ratio = changed_area_ratio(rect, after_frame.width, after_frame.height)
+            width, height = after_frame.width, after_frame.height
+        elif self._turn_last_spatial_xy is not None:
+            rect = []
+            ratio = 0.0
+            width, height = before_frame.width, before_frame.height
+        else:
+            rect = None
+            ratio = None
+            width, height = before_frame.width, before_frame.height
+        outcome = format_turn_outcome(
+            changed_rect=rect,
+            width=width,
+            height=height,
+            area_ratio=ratio,
+            os_outcomes=list(self._turn_os_outcomes),
+            errors=list(self._turn_errors),
+        )
+        record = TurnRecord(
+            turn=turn,
+            actions=list(self._turn_hist_actions),
+            outcome=outcome,
+            last_spatial_xy=self._turn_last_spatial_xy,
+            changed_area_ratio=ratio,
+            action_verbs=list(self._turn_hist_verbs),
+        )
+        self._turn_history.append(record)
+        self._last_turn_record = record
+        self._last_turn_frame = before_frame
+        self._turn_history_finalized = True
+        return record
+
     def _record_visual_drop(self, raw: str, reason: str) -> None:
         if self.visual_ring is None:
             return
@@ -3711,6 +3849,8 @@ class Brain:
             return True  # a field in a window behind another window of the app
         if not self.cfg.guide and not self._releasing and self._compose_again(cmd):
             return True  # Reply again while the first one's window opens
+        if not self.cfg.guide and not self._releasing and self._os_capability_error(cmd) is not None:
+            return True
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
 
     def _note_held_confirm(self, assessment: asyncio.Future) -> None:
@@ -4107,6 +4247,14 @@ class Brain:
                     self.feedback.append(f"{why} The rest of that turn was skipped.")
                     self.print(f"  REFUSED {cmd.raw}: a field in a window behind the one in front")
                     self._log("back_window_refused", line=cmd.verb, el=cmd.args.get("el"))
+                    self._finish_timing(timing)
+                    return
+                if (why := self._os_capability_error(cmd)) is not None:
+                    safe = self._safe_history_line(cmd)
+                    self.confirmed.append(f"{safe} (refused: {why})")
+                    self.feedback.append(f"{safe} refused: {why}.")
+                    self.print(f"  REFUSED {safe}: {why}")
+                    self._log("os_capability_refused", line=safe, reason=why)
                     self._finish_timing(timing)
                     return
                 if self.cfg.private_drive:
@@ -4783,7 +4931,8 @@ class Brain:
         is how the logs find and hide the typed text (typed_text.py). The name is
         untrusted app text, quoted and capped as in the table; the safety
         checker never sees this copy."""
-        self.confirmed.append(f"{cmd.as_written} ({status})")
+        shown = Brain._safe_history_line(cmd)
+        self.confirmed.append(f"{shown} ({status})")
         if what := element_text(cmd):
             self._confirmed_named[len(self.confirmed) - 1] = f"{element_report(cmd, what, status)} ({status})"
 
@@ -8441,6 +8590,21 @@ class Brain:
         elif cmd.verb in MUTATING and res.error is None:
             # A non-open mutating action moved past the launch step; allow reopening later.
             self._reset_open_guard()
+        if res.error is None and cmd.verb in SPATIAL_ACTION_VERBS:
+            sx = cmd.args.get("x", cmd.args.get("x1"))
+            sy = cmd.args.get("y", cmd.args.get("y1"))
+            if isinstance(sx, (int, float)) and isinstance(sy, (int, float)):
+                self._turn_last_spatial_xy = (int(round(sx)), int(round(sy)))
+        self._turn_hist_actions.append(self._safe_history_line(cmd))
+        self._turn_hist_verbs.append(cmd.verb)
+        if cmd.verb in OS_VERBS:
+            hist_summary, fb_line = self._format_os_result(cmd, res)
+            if hist_summary:
+                self._turn_os_outcomes.append(hist_summary)
+            if fb_line:
+                self.feedback.append(fb_line)
+        elif res.error:
+            self._turn_errors.append(redact(str(res.error))[:120])
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -8950,13 +9114,28 @@ class Brain:
                 and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
             ):
                 t.feedback_t = request_t
+        if self._turn_history_frame is not None and not self._turn_history_finalized:
+            self._finalize_turn_history(max(1, turn - 1), self._turn_history_frame)
+        before_crop_frame: Frame | None = None
+        if (
+            not self.cfg.guide
+            and self._last_turn_frame is not None
+            and should_attach_before_crop(self._last_turn_record)
+        ):
+            assert self._last_turn_record is not None and self._last_turn_record.last_spatial_xy is not None
+            before_crop_frame = make_before_crop(
+                self._last_turn_frame,
+                self._last_turn_record.last_spatial_xy,
+            )
+        base_images = [frame] if before_crop_frame is not None else list(frames)
         if self.extra_images:
             # The number of full screenshots is only known on this turn.
+            extra_offset = len(base_images) + (1 if before_crop_frame is not None else 0)
             zooms = ". ".join(
-                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, len(frames) + 1)
+                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, extra_offset + 1)
             )
             self.feedback.append(
-                f"Use image {len(frames)} for screen coordinates. "
+                f"Use image {len(base_images)} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         steer_updates = list(self._steer_updates)
@@ -8991,18 +9170,31 @@ class Brain:
             if self.app_notes
             else None,
             steer_updates=steer_updates,
+            os_state=(frame.meta or {}).get("os_state"),
+            before_crop=before_crop_frame is not None,
         )
         context = build_context(**parts)
-        # Private hints (the user's memory) and per-app notes reach the model but never the run log.
+        # Private hints (the user's memory), per-app notes, and explicit clipboard.read
+        # feedback reach the model but never the run log.
+        logged_feedback = [
+            f"{line.split(':', 1)[0]}: [redacted]" if line.startswith("clipboard.read (") else line
+            for line in self.feedback
+        ]
         logged = build_context(
             **{
                 **parts,
+                "feedback": logged_feedback,
                 "hints": [*(h for h in self.hints if h not in self.private_hints), *live_hints],
                 "app_notes": None,
             }
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        if before_crop_frame is not None:
+            frame.label = NOW_IMAGE_LABEL
+            before_crop_frame.label = BEFORE_IMAGE_LABEL
+            images = [frame, before_crop_frame, *self.extra_images]
+        else:
+            images = list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,
@@ -9013,11 +9205,14 @@ class Brain:
             language=self.cfg.language,
             app_client=self.cfg.app_client,
             can_open=self.cfg.can_open,
+            can_media=self.cfg.can_media,
+            can_window=self.cfg.can_window,
+            can_clipboard=self.cfg.can_clipboard,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
             named=self.cfg.named_press,
         )
-        messages = [Message("system", prompt), Message("user", context)]
+        messages = [Message("system", prompt), *self._turn_history.to_messages(), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
@@ -9040,6 +9235,13 @@ class Brain:
         self._named_lines.clear()
         self._turn_drop_reasons = []
         self._turn_proposed_actions = []
+        self._turn_hist_actions = []
+        self._turn_hist_verbs = []
+        self._turn_last_spatial_xy = None
+        self._turn_os_outcomes = []
+        self._turn_errors = []
+        self._turn_history_finalized = False
+        self._turn_history_frame = frame
         parser = LineParser(
             width=frame.width,
             height=frame.height,
@@ -11010,7 +11212,6 @@ class Brain:
         recent = [f for f in all_frames if f.changed and (seq0 is None or f.seq > seq0)]
         if not recent:
             return True
-        is_click_turn = bool(self._turn_action_verbs) and all(v in CLICK_REPEAT_VERBS for v in self._turn_action_verbs)
         for f in recent:
             if base is not None and (f.width, f.height) != (base.width, base.height):
                 return True
@@ -11027,17 +11228,9 @@ class Brain:
                 return True
             if not (isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, (int, float)) for v in rect)):
                 continue
-            if self._small_change(f, base if meta_ok else None):
+            if rect[2] <= 0 or rect[3] <= 0:
                 continue
             if self._already_changing(f, record=False):
-                continue
-            if (
-                is_click_turn
-                and meta_ok
-                and f.meta.get("windows") == base.meta.get("windows")
-                and (f.width, f.height) == (base.width, base.height)
-                and rect[2] * rect[3] < CLICK_SAME_WINDOW_MIN_AREA * max(1, f.width * f.height)
-            ):
                 continue
             return True
         return False
@@ -12118,6 +12311,11 @@ class Brain:
         self._effective_max_turns = max(self._effective_max_turns, self.cfg.max_turns)
         self._reset_open_guard()
         self._open_counts.clear()
+        self._turn_history.clear()
+        self._last_turn_record = None
+        self._last_turn_frame = None
+        self._turn_history_frame = None
+        self._turn_history_finalized = False
         self._moved_repeat_streak = 0
         self._replan_streak = 0
         self._replan_window_sig = None
@@ -12885,6 +13083,9 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
+            hist_frame = getattr(self, "_turn_history_frame", None)
+            if hist_frame is not None and not self._turn_history_finalized:
+                self._finalize_turn_history(turn, hist_frame)
             if self._after_repeat(changes0, result):
                 break
         if self.interrupted.is_set():

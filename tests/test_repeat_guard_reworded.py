@@ -51,8 +51,8 @@ def test_the_reworded_turn_gets_no_same_actions_warning():
     brain, provider, backend, _ = _live([HOME, HOME, CTRL_HOME, CTRL_HOME], decider=NO_OPINION, max_turns=4)
     _screen_moves_after_each_action(brain)
     asyncio.run(brain.run("put the cursor at the very start of the first line and type ff03ok"))
-    after_turn_2 = provider.calls[2]["messages"][1].content
-    after_turn_3 = provider.calls[3]["messages"][1].content
+    after_turn_2 = provider.calls[2]["messages"][-1].content
+    after_turn_3 = provider.calls[3]["messages"][-1].content
     assert "exactly the same actions" in after_turn_2
     assert "exactly the same actions" not in after_turn_3
 

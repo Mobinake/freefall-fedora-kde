@@ -255,6 +255,6 @@ def test_brain_executes_grid_lines_in_frame_pixels(w, h, line, expected):
     brain, provider, result = run_brain(w, h, [f"{line}\n", 'done "ok"\n'])
     assert result.timings[0].command == expected
     # The model gets the grid back, in its own words, never the pixels.
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert f"{line} (ok, simulated)" in ctx2 and expected not in ctx2
     assert "0-1000 grid" in provider.calls[0]["messages"][0].content

@@ -177,7 +177,7 @@ def test_brain_run_delivers_live_steer_on_next_turn_and_consumes_event():
     result = asyncio.run(brain.run("Open Telegram"))
     assert result.status == "done"
     assert len(provider.calls) == 2
-    second_ctx = provider.calls[1]["messages"][1].content
+    second_ctx = provider.calls[1]["messages"][-1].content
     assert "LIVE USER UPDATE" in second_ctx
     assert "ya vale, vete a Brave" in second_ctx
     assert "Task: Open Telegram" in second_ctx
@@ -512,7 +512,7 @@ def test_steer_avoid_blocks_repeat_without_killswitch_preserves_on_zero_cmd_retr
             assert avoid_during_retry == ["click 300 155"]
             assert brain._steered_avoid_action is None
             assert sent_lines == ["click 300 155", "click 500 400"]
-            assert "steered you away" in provider.calls[3]["messages"][1].content
+            assert "steered you away" in provider.calls[3]["messages"][-1].content
         finally:
             await s.close()
 
@@ -692,7 +692,7 @@ def test_done_turn_rechecks_steer_after_settle_and_verify_done(hook_name):
     assert result.status == "done"
     assert result.summary == "after steer"
     assert len(provider.calls) == 2
-    assert "also check destination" in provider.calls[1]["messages"][1].content
+    assert "also check destination" in provider.calls[1]["messages"][-1].content
 
 
 def test_build_context_elevates_latest_steer_update_first():

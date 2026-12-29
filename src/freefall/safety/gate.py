@@ -80,8 +80,11 @@ from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
+    CLIPBOARD_VERBS,
     ELEMENT_VERBS,
+    MEDIA_VERBS,
     NAME_KEYS,
+    WINDOW_VERBS,
     Command,
     command_element,
     describe_command,
@@ -4986,6 +4989,28 @@ class SafetyGate:
             score = max(score, decided)
         return score, ms, backend
 
+    @staticmethod
+    def _os_primitive_verdict(cmd: Command) -> Verdict | None:
+        """Gate native OS primitives: clipboard reads/writes always confirm; media/window allow."""
+        if cmd.verb == "clipboard.read":
+            return Verdict(
+                "confirm",
+                "always asks: clipboard.read exposes clipboard contents that may contain secrets or private data",
+                force=True,
+            )
+        if cmd.verb == "clipboard.write":
+            n = len(str(cmd.args.get("text") or ""))
+            return Verdict(
+                "confirm",
+                f"always asks: clipboard.write overwrites the user clipboard ({n} chars)",
+                force=True,
+            )
+        if cmd.verb in MEDIA_VERBS or cmd.verb in WINDOW_VERBS:
+            return Verdict("allow", "low-risk native OS primitive", 0.0, 0.0, "os_primitive")
+        if cmd.verb in CLIPBOARD_VERBS:
+            return Verdict("confirm", "always asks: clipboard access requires confirmation", force=True)
+        return None
+
     async def assess(
         self,
         cmd: Command,
@@ -5040,6 +5065,8 @@ class SafetyGate:
         # Before the profile split: the floor profile's typed secrets are
         # redacted in logs and the decider's copy as on main.
         self._mark_secret_typing(cmd, targets)
+        if (os_verdict := self._os_primitive_verdict(cmd)) is not None:
+            return os_verdict
         if self.profile == GATE_FLOOR:
             return self._assess_floor(cmd, context, under, targets, held, app, screen, blind, focus, stale)
         v = self.rule_check(cmd, held)
