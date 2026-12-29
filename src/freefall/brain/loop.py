@@ -213,6 +213,15 @@ ADOPT_NEVER = frozenset(
         # Windows (the executable, as WindowsFrontApp.bundle_id names it)
         "credentialuibroker.exe",
         "consent.exe",
+        # KDE Plasma / Linux privileged prompts, keyrings, pinentry, and portals
+        "polkit-kde-authentication-agent-1",
+        "org.kde.polkit-kde-authentication-agent-1",
+        "kwalletd6",
+        "kwalletmanager5",
+        "pinentry-qt",
+        "pinentry-gtk-2",
+        "pinentry-gnome3",
+        "xdg-desktop-portal-kde",
     }
 )
 RETARGET_POLL_S = 0.05

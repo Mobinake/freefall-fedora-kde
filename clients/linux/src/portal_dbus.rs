@@ -21,6 +21,7 @@ use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::input::{self, Op};
 use crate::keysyms;
+use crate::kwin_windows;
 use crate::monitor;
 use crate::pixels::{self, Canvas};
 use crate::portal::{self, DESTINATION, OBJECT, Stream};
@@ -564,6 +565,13 @@ impl Capture for PortalCapture {
         }
     }
 
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        if self.target.is_some() {
+            return Vec::new();
+        }
+        kwin_windows::query_password_manager_logical_rects()
+    }
+
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let f = match self.pending.take() {
             Some(res) => res?,
@@ -592,6 +600,8 @@ impl Capture for PortalCapture {
         let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
         let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
         canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
+        let hide = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
+        freefall_client_core::privacy::black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
@@ -811,5 +821,33 @@ mod tests {
         assert_eq!(parse_u32(&Value::U32(3)), Some(3));
         assert_eq!(parse_u32(&Value::Value(Box::new(Value::U32(1)))), Some(1));
         assert_eq!(parse_u32(&Value::Str("3".into())), None);
+    }
+
+    #[test]
+    fn capture_plan_black_out_paints_password_manager_rects_solid_black() {
+        let mut canvas = Canvas {
+            width: 8,
+            height: 6,
+            rgb: vec![200u8; 8 * 6 * 3],
+        };
+        let plan = CapturePlan {
+            region: [0.0, 0.0, 8.0, 6.0],
+            keep: None,
+            windows: None,
+            hide: vec![[2.0, 1.0, 3.0, 2.0]],
+            target_pid: None,
+            hide_password_managers: true,
+        };
+        let hide = plan.hidden_after_grab(|| vec![[6.0, 4.0, 2.0, 2.0]]);
+        freefall_client_core::privacy::black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
+
+        for y in 0..6usize {
+            for x in 0..8usize {
+                let idx = (y * 8 + x) * 3;
+                let in_hide = (2..5).contains(&x) && (1..3).contains(&y) || (6..8).contains(&x) && (4..6).contains(&y);
+                let expected = if in_hide { [0, 0, 0] } else { [200, 200, 200] };
+                assert_eq!(&canvas.rgb[idx..idx + 3], &expected, "pixel ({x}, {y})");
+            }
+        }
     }
 }

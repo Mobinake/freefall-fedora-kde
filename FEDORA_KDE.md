@@ -26,6 +26,35 @@ This fork provides a working **Freefall** build (Rust Linux client `freefall-lin
 - **Official icon, KDE desktop launcher & native `Meta+Esc` GlobalShortcuts:** `freefall.svg` + `ai.freefall.app.desktop` for KWin.
 - **Real-time `--events-json` & fail-closed `--confirm-stdin`:** structured JSONL events and interactive confirmation/consent control in `freefall-linux`.
 - **Native Linux `freefall doctor`:** checks Wayland/X11, PipeWire, `xdg-desktop-portal-kde`, AT-SPI, and local PII redaction readiness.
+- **KDE / Polkit `ADOPT_NEVER` & Wayland password-manager blackout:** refuses click-triggered adoption into KDE privilege, keyring, pinentry, and portal windows (`polkit-kde-authentication-agent-1`, `kwalletd6`, `kwalletmanager5`, `pinentry-*`, `xdg-desktop-portal-kde`) and blacks out visible password-manager windows in full-screen Wayland frames via `kwin_windows`.
+
+## KDE Plasma Security & Capture Exclusion
+
+### Privilege Dialogs & Wayland Password-Manager Blackout
+- `ADOPT_NEVER` (`src/freefall/brain/loop.py`) blocks click-triggered focus adoption without prompting on `polkit-kde-authentication-agent-1`, `org.kde.polkit-kde-authentication-agent-1`, `kwalletd6`, `kwalletmanager5`, `pinentry-qt`, `pinentry-gtk-2`, `pinentry-gnome3`, and `xdg-desktop-portal-kde`.
+- In full-screen Wayland capture (`PortalCapture` + `clients/linux/src/kwin_windows.rs`), visible password-manager windows (`1Password`, `Bitwarden`, `KeePassXC`, `kwalletmanager5`, `kwalletd6`, etc.) are queried best-effort via `org.kde.KWin /Scripting` (or `kdotool` fallback, <= 150 ms budget, 250 ms cache) and painted solid `(0, 0, 0)` black before JPEG encoding.
+
+### KWin `excludeFromCapture` Rule for `wmclass=ai.freefall.app`
+To prevent Freefall's own floating pill (`wmclass=ai.freefall.app`) from appearing in `ScreenCast` frames sent to the VLM, configure a KWin window rule in **System Settings → Window Management → Window Rules → Add New...**:
+
+- **Window class (`wmclass`):** Exact Match `ai.freefall.app`
+- **Property → Exclude from capture:** `Force` → `Yes`
+
+Equivalent `~/.config/kwinrulesrc` rule snippet (for a dedicated rule group, updating `[General] rules=` / `count=`):
+
+```ini
+Description=Freefall Exclude From Capture
+wmclass=ai.freefall.app
+wmclassmatch=1
+excludefromcapture=true
+excludefromcapturerule=2
+```
+
+Reload KWin rules after editing:
+
+```bash
+gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.reconfigure
+```
 
 ## Tested Environment (Exact Components)
 

@@ -38,6 +38,7 @@ pub mod display;
 pub mod frames;
 pub mod input;
 pub mod keysyms;
+pub mod kwin_windows;
 pub mod launcher;
 pub mod monitor;
 pub mod pixels;
