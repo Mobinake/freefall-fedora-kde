@@ -162,7 +162,10 @@ fn runner_distinguishes_a_connection_check_from_an_unfinished_request() {
     args.text = Some("click".into());
     args.seconds = 5;
     let err = request(&args).unwrap_err();
-    assert!(err.contains("the pointer is not over the screen Freefall sees"), "{err}");
+    assert!(
+        err.contains("the pointer is not over the screen Freefall sees"),
+        "{err}"
+    );
 }
 
 #[test]
