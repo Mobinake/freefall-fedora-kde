@@ -2,6 +2,7 @@
 
 import base64
 import json
+import logging
 import os
 from dataclasses import asdict
 
@@ -10,6 +11,27 @@ import httpx
 from . import _http
 from ._http import _safe_error_text
 from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
+
+log = logging.getLogger(__name__)
+
+# Reasoning tokens count against max_output_tokens; reserve room for reasoning.
+REASONING_HEADROOM = 2048
+
+
+def _normalize_effort(value: str | None) -> str:
+    raw = str(value or "low").strip().lower()
+    if raw in ("off", "none"):
+        return "off"
+    if raw in ("low", "medium"):
+        return raw
+    return "low"
+
+
+def _is_reasoning_rejection(status_code: int, reason: str) -> bool:
+    if status_code != 400:
+        return False
+    low = reason.lower()
+    return "reasoning" in low or "unknown parameter" in low or "not support" in low
 
 
 def image_part(frame: Frame):
@@ -32,117 +54,143 @@ class OpenAIResponses:
     supports_images = True
     supports_audio_in = False
 
-    def __init__(self, model="gpt-6-luna", *, api_key=None, base_url="https://api.openai.com/v1"):
+    def __init__(
+        self,
+        model="gpt-6-luna",
+        *,
+        api_key=None,
+        base_url="https://api.openai.com/v1",
+        reasoning_effort="low",
+    ):
         self.model = model
         self.name = f"openai:{model}"
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        self.reasoning_effort = _normalize_effort(reasoning_effort)
+        self.reasoning_unsupported = False
 
-    async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens=800):
-        self.timing = StreamTiming()
+    def _build_body(self, messages, images, tools, max_tokens: int, *, include_reasoning: bool = True) -> dict:
+        use_reasoning = include_reasoning and not self.reasoning_unsupported and self.reasoning_effort in ("low", "medium")
         body = {
             "model": self.model,
             "input": inputs(messages, images),
             "stream": True,
             "store": False,
-            "max_output_tokens": max_tokens,
+            "max_output_tokens": max_tokens + REASONING_HEADROOM if use_reasoning else max_tokens,
         }
+        if use_reasoning:
+            body["reasoning"] = {"effort": self.reasoning_effort}
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
+        return body
+
+    async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens=800):
+        self.timing = StreamTiming()
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         # The pooled client of this base URL: the connection of the last turn
         # (or the session's warm-up) is reused instead of a new TLS setup.
         c = _http.client(self.base_url)
-        request = c.build_request(
-            "POST", f"{self.base_url}/responses", headers={"Authorization": f"Bearer {key}"}, json=body
-        )
-        try:
-            response = await c.send(request, stream=True)
-        except httpx.HTTPError as exc:
-            # Only the exception type: its text carries the endpoint URL.
-            raise ProviderError(f"OpenAI Responses: {type(exc).__name__}") from None
-        handed_off = False
-        try:
-            self.timing.mark_headers()
-            host = httpx.URL(self.base_url).host
-            if not response.is_success:
-                # The body says why (invalid_api_key, model_not_found,
-                # rate_limit_exceeded); keys are scrubbed from it.
-                reason = _safe_error_text(await response.aread(), limit=200)
-                raise ProviderError(
-                    f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""),
-                    status=response.status_code,
-                    retry_after=parse_retry_after(response.headers.get("retry-after")),
-                )
-            saw_event = False
-            message = None  # which output message the last text was in
-            line_open = False  # that text did not end its line
-            lines = response.aiter_lines()
-            async for line in lines:
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    self.timing.mark_done()
-                    handed_off = True
-                    _http.finish_later(response, lines)  # the connection goes back to the pool
-                    return
-                try:
-                    event = json.loads(data)
-                except json.JSONDecodeError:
-                    raise ProviderError(f"{host} sent a reply that is not valid JSON") from None
-                saw_event = True
-                kind = event.get("type") if isinstance(event, dict) else None
-                if not isinstance(kind, str):
-                    raise ProviderError(f"{host} sent a stream event with no type")
-                if kind == "response.output_text.delta":
-                    delta = event.get("delta")
-                    if not isinstance(delta, str):
-                        raise ProviderError(f"{host} sent a text delta that is not text")
-                    # A reply can hold several messages (commentary, then the
-                    # commands). They are separate texts: without a line break
-                    # the first command joins the sentence before it and is lost.
-                    # output_index first: some compatible servers change item_id
-                    # within one message. Unknown is never a new message.
-                    index = event.get("output_index")
-                    part = event.get("item_id") if index is None else index
-                    if line_open and None not in (part, message) and part != message:
-                        delta = "\n" + delta
-                    message = part
-                    if delta:
-                        line_open = not delta.endswith("\n")
-                    self.timing.mark_token()
-                    yield delta
-                elif kind == "response.completed":
-                    done = event.get("response")
-                    if not isinstance(done, dict):
-                        raise ProviderError(f"{host} sent a completed event with no response object")
-                    self.timing.mark_done()
-                    usage = done.get("usage")
-                    usage = usage if isinstance(usage, dict) else {}
-                    self.timing.input_tokens = usage.get("input_tokens")
-                    self.timing.output_tokens = usage.get("output_tokens")
-                    handed_off = True
-                    _http.finish_later(response, lines)  # the connection goes back to the pool
-                    return
-                elif kind in (
-                    "error",
-                    "response.failed",
-                    "response.incomplete",
-                    "response.refusal.done",
-                ):
-                    raise ProviderError(f"OpenAI Responses: {kind}" + _event_reason(event))
-            if not saw_event:
-                kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
-                raise ProviderError(f"{host} sent no stream events (reply type {kind})")
-            raise ProviderError("Responses stream ended prematurely")
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"OpenAI Responses: {type(exc).__name__}") from None
-        finally:
-            if not handed_off:
-                await response.aclose()
+        retried = False
+        while True:
+            body = self._build_body(messages, images, tools, max_tokens, include_reasoning=not retried)
+            request = c.build_request(
+                "POST", f"{self.base_url}/responses", headers={"Authorization": f"Bearer {key}"}, json=body
+            )
+            try:
+                response = await c.send(request, stream=True)
+            except httpx.HTTPError as exc:
+                # Only the exception type: its text carries the endpoint URL.
+                raise ProviderError(f"OpenAI Responses: {type(exc).__name__}") from None
+            handed_off = False
+            try:
+                self.timing.mark_headers()
+                host = httpx.URL(self.base_url).host
+                if not response.is_success:
+                    # The body says why (invalid_api_key, model_not_found,
+                    # rate_limit_exceeded); keys are scrubbed from it.
+                    reason = _safe_error_text(await response.aread(), limit=200)
+                    if not retried and "reasoning" in body and _is_reasoning_rejection(response.status_code, reason):
+                        retried = True
+                        self.reasoning_unsupported = True
+                        log.warning(
+                            "openai-responses: %s rejected reasoning parameter; retrying once without it",
+                            self.model,
+                        )
+                        continue
+                    raise ProviderError(
+                        f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""),
+                        status=response.status_code,
+                        retry_after=parse_retry_after(response.headers.get("retry-after")),
+                    )
+                saw_event = False
+                message = None  # which output message the last text was in
+                line_open = False  # that text did not end its line
+                lines = response.aiter_lines()
+                async for line in lines:
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        self.timing.mark_done()
+                        handed_off = True
+                        _http.finish_later(response, lines)  # the connection goes back to the pool
+                        return
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError:
+                        raise ProviderError(f"{host} sent a reply that is not valid JSON") from None
+                    saw_event = True
+                    kind = event.get("type") if isinstance(event, dict) else None
+                    if not isinstance(kind, str):
+                        raise ProviderError(f"{host} sent a stream event with no type")
+                    if kind == "response.output_text.delta":
+                        delta = event.get("delta")
+                        if not isinstance(delta, str):
+                            raise ProviderError(f"{host} sent a text delta that is not text")
+                        # A reply can hold several messages (commentary, then the
+                        # commands). They are separate texts: without a line break
+                        # the first command joins the sentence before it and is lost.
+                        # output_index first: some compatible servers change item_id
+                        # within one message. Unknown is never a new message.
+                        index = event.get("output_index")
+                        part = event.get("item_id") if index is None else index
+                        if line_open and None not in (part, message) and part != message:
+                            delta = "\n" + delta
+                        message = part
+                        if delta:
+                            line_open = not delta.endswith("\n")
+                        self.timing.mark_token()
+                        yield delta
+                    elif kind == "response.completed":
+                        done = event.get("response")
+                        if not isinstance(done, dict):
+                            raise ProviderError(f"{host} sent a completed event with no response object")
+                        self.timing.mark_done()
+                        usage = done.get("usage")
+                        usage = usage if isinstance(usage, dict) else {}
+                        self.timing.input_tokens = usage.get("input_tokens")
+                        self.timing.output_tokens = usage.get("output_tokens")
+                        handed_off = True
+                        _http.finish_later(response, lines)  # the connection goes back to the pool
+                        return
+                    elif kind in (
+                        "error",
+                        "response.failed",
+                        "response.incomplete",
+                        "response.refusal.done",
+                    ):
+                        raise ProviderError(f"OpenAI Responses: {kind}" + _event_reason(event))
+                if not saw_event:
+                    kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
+                    raise ProviderError(f"{host} sent no stream events (reply type {kind})")
+                raise ProviderError("Responses stream ended prematurely")
+            except httpx.HTTPError as exc:
+                raise ProviderError(f"OpenAI Responses: {type(exc).__name__}") from None
+            finally:
+                if not handed_off:
+                    await response.aclose()
 
 
 def _event_reason(event: dict) -> str:
@@ -162,4 +210,5 @@ def create(model, config):
         model,
         api_key=config.api_key("openai"),
         base_url=config.base_url("openai") or "https://api.openai.com/v1",
+        reasoning_effort=getattr(config, "reasoning_effort", "low"),
     )

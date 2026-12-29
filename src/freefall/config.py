@@ -62,6 +62,8 @@ FREEFALL_ENVS = {
     "FREEFALL_GATE_PROFILE": "gate_profile",
     "FREEFALL_DEBUG_VISUAL_RING": "debug_visual_ring",
     "FREEFALL_VISUAL_RING_DIR": "visual_ring_dir",
+    "FREEFALL_REASONING_EFFORT": "reasoning_effort",
+    "FREEFALL_ENABLE_FAST_PATHS": "enable_fast_paths",
 }
 
 # Where Windows keeps the environment variables new processes get: the
@@ -214,9 +216,12 @@ _CWD_CONFIG_REFUSED = frozenset(
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
         "app_notes",
-        # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
-        # effort bills more reasoning tokens, so a cloned repo may not raise it.
+        # Sent to planner providers: a higher effort bills more reasoning
+        # tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        # Fast paths skip the planner model for hardcoded phrases: a cloned
+        # repo must not turn them on behind the user's back.
+        "enable_fast_paths",
     }
 )
 
@@ -431,12 +436,12 @@ class Config:
     # answer with command lines fast. [ollama] think = true keeps it on for
     # every model; think = ["qwen3-vl:8b"] keeps it on for those models only.
     ollama: dict[str, Any] = field(default_factory=dict)
-    # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
-    # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
-    # "none" to turn thinking off on a server that thinks by default. "" =
-    # not sent. OpenRouter, DeepSeek and Vercel never send it. One of
-    # REASONING_EFFORTS; anything else is a config error at load time.
-    reasoning_effort: str = ""
+    # Reasoning effort for planner turns: one of REASONING_EFFORTS
+    # ("off" | "low" | "medium"). Default "low" balances accuracy and latency.
+    reasoning_effort: str = "low"
+    # Legacy phrase-matching fast paths (instant / instant_es). Off by default
+    # so every user request goes through the planner model.
+    enable_fast_paths: bool = False
 
     # storage
     runs_dir: str = "runs"
@@ -699,11 +704,8 @@ def _coerce(current: Any, raw: str, env: str = "") -> Any:
     return raw
 
 
-# The reasoning_effort values OpenAI-compatible servers know: OpenAI's
-# (none, minimal, low, medium, high, xhigh), which Ollama, vLLM and LM Studio
-# take a subset of. A typo would otherwise reach the server on every turn and
-# fail there (HTTP 400) or be ignored without a word.
-REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+# Valid reasoning_effort values accepted across planner providers.
+REASONING_EFFORTS = ("off", "low", "medium")
 
 
 class ConfigError(ValueError):
@@ -995,17 +997,13 @@ def load_config(
     from .safety.egress import keep_local
 
     cfg.kept_local = keep_local(cfg)
-    cfg.reasoning_effort = cfg.reasoning_effort.strip().lower()
-    if cfg.reasoning_effort and cfg.reasoning_effort not in REASONING_EFFORTS:
-        why = (
-            f"reasoning_effort {cfg.reasoning_effort!r} is not one of OpenAI's values "
-            f"({', '.join(REASONING_EFFORTS)}) (check FREEFALL_REASONING_EFFORT or the config file)"
+    effort = str(cfg.reasoning_effort).strip().lower()
+    if effort not in REASONING_EFFORTS:
+        raise ConfigError(
+            f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}, not {cfg.reasoning_effort!r} "
+            "(check FREEFALL_REASONING_EFFORT or the config file)"
         )
-        if _effort_goes_to_openai(cfg):
-            raise ConfigError(why)
-        # Other OpenAI-compatible servers have values of their own (Groq
-        # documents `default` for Qwen 3): sent as written, the server decides.
-        print(f"warning: {why}; sending it as written to {cfg.provider}", file=sys.stderr)
+    cfg.reasoning_effort = effort
     return cfg
 
 

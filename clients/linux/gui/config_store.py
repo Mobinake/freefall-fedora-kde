@@ -58,6 +58,8 @@ WINDOW_HEIGHT_MAX = 1200
 DEFAULT_MAX_WIDTH = 1920
 DEFAULT_MOUSE_SPEED = "fast"
 MOUSE_SPEED_CHOICES: tuple[str, ...] = ("fast", "balanced", "deliberate")
+DEFAULT_REASONING_EFFORT = "low"
+REASONING_EFFORT_CHOICES: tuple[str, ...] = ("off", "low", "medium")
 DEFAULT_WAYLAND_PHYSICAL_TAKEOVER = False
 DEFAULT_PII_REDACTION = "off"
 DEFAULT_PII_MODEL = "rfdetr:v11"
@@ -345,6 +347,14 @@ def normalize_mouse_speed(value: Any) -> str:
     return DEFAULT_MOUSE_SPEED
 
 
+def normalize_reasoning_effort(value: Any) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in REASONING_EFFORT_CHOICES:
+            return cleaned
+    return DEFAULT_REASONING_EFFORT
+
+
 def normalize_wayland_physical_takeover(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -434,6 +444,7 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "provider": DEFAULT_PROVIDER,
         "decider": DEFAULT_DECIDER,
+        "reasoning_effort": DEFAULT_REASONING_EFFORT,
         "confirmations": DEFAULT_CONFIRMATIONS,
         "confirm_close": DEFAULT_CONFIRM_CLOSE,
         "max_width": DEFAULT_MAX_WIDTH,
@@ -464,6 +475,8 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["provider"] = data["provider"].strip()
     if isinstance(data.get("decider"), str) and data["decider"].strip():
         result["decider"] = data["decider"].strip()
+    if "reasoning_effort" in data:
+        result["reasoning_effort"] = normalize_reasoning_effort(data["reasoning_effort"])
     if isinstance(data.get("confirmations"), bool):
         result["confirmations"] = data["confirmations"]
     if isinstance(data.get("confirm_close"), bool):
@@ -517,6 +530,7 @@ def write_config(
     *,
     confirmations: bool | None = None,
     confirm_close: bool | None = None,
+    reasoning_effort: str | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
     voice_engine: str | None = None,
@@ -547,6 +561,8 @@ def write_config(
         updates["confirmations"] = "true" if bool(confirmations) else "false"
     if confirm_close is not None:
         updates["confirm_close"] = "true" if bool(confirm_close) else "false"
+    if reasoning_effort is not None:
+        updates["reasoning_effort"] = _toml_string(normalize_reasoning_effort(reasoning_effort))
     if stt is not None:
         updates["stt"] = _toml_string(stt.strip() or "off")
     if stt_language is not None:
@@ -786,6 +802,7 @@ def build_child_env(
     secrets_path: Path | None = None,
     provider: str | None = None,
     decider: str | None = None,
+    reasoning_effort: str | None = None,
     confirmations: bool | None = None,
     confirm_close: bool | None = None,
     stt: str | None = None,
@@ -817,6 +834,7 @@ def build_child_env(
         cfg = {
             "provider": DEFAULT_PROVIDER,
             "decider": DEFAULT_DECIDER,
+            "reasoning_effort": DEFAULT_REASONING_EFFORT,
             "confirmations": DEFAULT_CONFIRMATIONS,
             "confirm_close": DEFAULT_CONFIRM_CLOSE,
             "max_width": DEFAULT_MAX_WIDTH,
@@ -839,6 +857,10 @@ def build_child_env(
         env["FREEFALL_DECIDER"] = decider
     elif not env.get("FREEFALL_DECIDER", "").strip():
         env["FREEFALL_DECIDER"] = str(cfg["decider"])
+    if reasoning_effort is not None:
+        env["FREEFALL_REASONING_EFFORT"] = normalize_reasoning_effort(reasoning_effort)
+    elif not env.get("FREEFALL_REASONING_EFFORT", "").strip():
+        env["FREEFALL_REASONING_EFFORT"] = normalize_reasoning_effort(cfg.get("reasoning_effort"))
     if confirmations is not None:
         env["FREEFALL_CONFIRMATIONS"] = "true" if bool(confirmations) else "false"
     elif not env.get("FREEFALL_CONFIRMATIONS", "").strip():
