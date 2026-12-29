@@ -18,7 +18,7 @@ from typing import Any, TextIO
 
 MARK = "[redacted]"
 
-# Env var names that hold keys, beyond the defaults in config.DEFAULT_KEY_ENVS.
+# Env var names that hold keys, beyond the vendor defaults (DEFAULT_KEY_ENVS).
 # Config.set_key_env adds names chosen with --key-env or a config file.
 _extra_envs: set[str] = set()
 _SECRET_SUFFIXES = ("_API_KEY", "_KEY", "_TOKEN", "_SECRET")
@@ -126,6 +126,28 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+# vendor -> env var names tried in order
+DEFAULT_KEY_ENVS: dict[str, list[str]] = {
+    "openai": ["OPENAI_API_KEY"],
+    "anthropic": ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
+    "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    "openrouter": ["OPENROUTER_API_KEY"],
+    "deepseek": ["DEEPSEEK_API_KEY"],
+    "vercel": ["AI_GATEWAY_API_KEY"],
+    "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
+    # Optional Bearer key for authenticated Ollama-compatible gateways (stock
+    # local Ollama runs without one; public #1276, #1283). Only Ollama's own
+    # variable: a key meant for another OpenAI-compatible server never goes
+    # to Ollama's address ([keys] ollama = "NAME" picks another variable).
+    "ollama": ["OLLAMA_API_KEY"],
+    "deepgram": ["DEEPGRAM_API_KEY"],
+    "typesafe": ["TYPESAFE_API_KEY"],
+    "dashscope": ["DASHSCOPE_API_KEY"],
+    # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
+    "dexter": ["FREEFALL_DEXTER_KEY"],
+}
+
+
 def remember_env(name: str) -> None:
     """Treat env var `name` as holding a secret from now on."""
     if name:
@@ -133,8 +155,6 @@ def remember_env(name: str) -> None:
 
 
 def _secret_env_names() -> set[str]:
-    from .config import DEFAULT_KEY_ENVS
-
     names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
     names |= {k for k in os.environ if k.upper().endswith(_SECRET_SUFFIXES)}
     return names

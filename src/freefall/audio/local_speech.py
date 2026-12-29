@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import hashlib
+import importlib
 import importlib.metadata
 import json
 import os
@@ -29,9 +30,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterable
-
-from .speech_worker import SpeechWorker
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 if TYPE_CHECKING:
     import httpx
@@ -419,6 +418,7 @@ def language(supported: tuple[str, ...]) -> str:
 
             wanted += list(NSLocale.preferredLanguages())
         except ImportError:
+            # why: Foundation is macOS-only — the locale environment variables below are still read
             pass
     wanted.append(os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", ""))
     for tag in wanted:
@@ -465,7 +465,7 @@ class Model:
         return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
 
 
-_model: Model | SpeechWorker | None = None
+_model: Model | Any = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 _isolate = False  # set by preload: only the long-lived server needs the helper
 WORKER_FAILED = "On-device speech stopped. Please repeat."
@@ -477,17 +477,24 @@ def wants_worker() -> bool:
     return sys.platform == "darwin" and not getattr(sys, "frozen", False)
 
 
+def _worker():
+    """The helper module (speech_worker.py), loaded on first use. Its entry
+    point imports this module to build Model, so a module-level import here
+    would close an import cycle with it."""
+    return importlib.import_module(".speech_worker", __package__)
+
+
 def _unload() -> None:
     global _model
     old, _model = _model, None
-    if isinstance(old, SpeechWorker):
+    if isinstance(old, _worker().SpeechWorker):
         old.close()
 
 
 def _load(spec: str):
     if _isolate:
         try:
-            return SpeechWorker(spec, models_root())
+            return _worker().SpeechWorker(spec, models_root())
         except (OSError, EOFError, ValueError) as exc:
             # The in-process model then works, or raises the reason it cannot.
             print(f"note: speech helper did not start ({type(exc).__name__}), loading {spec} here", file=sys.stderr)
@@ -504,7 +511,7 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
             _model = _load(spec)
         if pcm is None:
             return ""
-        if isinstance(_model, SpeechWorker):
+        if isinstance(_model, _worker().SpeechWorker):
             try:
                 return _model.transcribe(pcm, rate, language_hint)
             except (OSError, EOFError, ValueError):

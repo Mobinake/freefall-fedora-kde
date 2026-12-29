@@ -22,26 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-# vendor -> env var names tried in order
-DEFAULT_KEY_ENVS: dict[str, list[str]] = {
-    "openai": ["OPENAI_API_KEY"],
-    "anthropic": ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
-    "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-    "openrouter": ["OPENROUTER_API_KEY"],
-    "deepseek": ["DEEPSEEK_API_KEY"],
-    "vercel": ["AI_GATEWAY_API_KEY"],
-    "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
-    # Optional Bearer key for authenticated Ollama-compatible gateways (stock
-    # local Ollama runs without one; public #1276, #1283). Only Ollama's own
-    # variable: a key meant for another OpenAI-compatible server never goes
-    # to Ollama's address ([keys] ollama = "NAME" picks another variable).
-    "ollama": ["OLLAMA_API_KEY"],
-    "deepgram": ["DEEPGRAM_API_KEY"],
-    "typesafe": ["TYPESAFE_API_KEY"],
-    "dashscope": ["DASHSCOPE_API_KEY"],
-    # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
-    "dexter": ["FREEFALL_DEXTER_KEY"],
-}
+from .redact import DEFAULT_KEY_ENVS
 
 DEFAULT_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
@@ -911,3 +892,47 @@ def split_spec(spec: str) -> tuple[str, str]:
     if not sep:
         return vendor.strip().lower(), ""
     return vendor.strip().lower(), rest.strip()
+
+
+def _key_vendor(spec: str) -> str | None:
+    """The vendor whose key a spec needs (None = no key needed)."""
+    vendor, rest = split_spec(spec)
+    if vendor in {
+        "local",
+        "heuristic",
+        "none",
+        "fake",
+        "off",  # push to talk turned off (audio/stt.py OffSTT)
+        "nemotron",
+        "ollama",
+        "lmstudio",
+        "vllm",
+        "openai-compatible",
+        "whisper-local",
+        "chatgpt",
+        "codex",
+        "parakeet",
+        "canary",
+        "whisper",
+    }:
+        return None
+    if vendor == "structured":
+        return _key_vendor(rest)
+    if vendor in {"jev", "typesafe"} and rest.startswith("openrouter:"):
+        return "openrouter"
+    return {
+        "openai-decisions": "openai",
+        "decisions": "openai",
+        "jev": "typesafe",
+        "gemini-decision": "gemini",
+        "claude": "anthropic",
+        "google": "gemini",
+        "gemini-live": "gemini",
+        "gemini-duplex": "gemini",
+        "gemini-computer-use": "gemini",
+        "openai-responses": "openai",
+        "openai-realtime": "openai",
+        "realtime": "openai",
+        "qwen": "dashscope",
+        "qwen-omni": "dashscope",
+    }.get(vendor, vendor)
