@@ -1,11 +1,13 @@
 # Freefall Fedora KDE Fork — Agent Workflow
 
-## Remotes and Branches (Commit-Only Workflow)
+## Remotes and Branches (PR-Optional Workflow on `main`)
 
-- `fork` (`Mobinake/freefall-fedora-kde`): personal Fedora 45 KDE fork. Default and primary working branch is `fedora-kde-main`.
-- `origin` (`walidboulanouar/freefall`): upstream repository. Never push to `origin` or `main`, and never open pull requests against `walidboulanouar/freefall`.
-- **Direct commits on `fedora-kde-main` (no PR workflow)**: in this repository, commit and push work directly to `fork fedora-kde-main` (`git push fork fedora-kde-main`). Do not create `dev`/`feature/`/`fix/` branches or open pull requests unless explicitly requested by the owner.
-- Never run `git checkout main` / `git switch main` or push to `main`.
+- `fork` (`Mobinake/freefall-fedora-kde`): personal Fedora 45 KDE fork. Default and primary working branch is `main` (`fedora-kde-main` is legacy/deprecated — do not push new work to it).
+- `origin` (`walidboulanouar/freefall`): upstream repository (read-only). Never push to `origin` and never open pull requests against `walidboulanouar/freefall`.
+- **Ask Before PR vs Direct to `main` (Mandatory)**:
+  - Before starting work on any problem or task, **always ask the owner whether to open a PR**.
+  - **If the owner says no or does not reply**: commit and push work directly to `fork main` (`git push fork main`) after passing local gates.
+  - **If the owner says yes**: create a branch from `fork/main`, accumulate all commits for the task on that branch, and open a single PR against `fork` (`Mobinake/freefall-fedora-kde`) `main` so commits are batched together and GitHub Actions (which triggers on `push` to `main`) runs once on merge instead of on every individual commit.
 
 ## Commits and Tracking
 
@@ -23,7 +25,7 @@
 
 ## Local Gates Before Pushing
 
-Run all relevant checks before pushing commits to `fork fedora-kde-main`:
+Run all relevant checks before pushing commits to `fork main` (or a PR branch targeting `fork main`):
 
 1. **Python brain, server, safety, and protocol tests** (using the bundled AppImage Python or project `.venv`):
    - `pytest -q tests/test_no_wait_for.py tests/test_protocol_spec.py tests/test_skydive_steering.py tests/test_linux_return_safety.py tests/test_drive_draw_and_turns.py tests/test_gate_always_ask_everyday_and_focus.py tests/test_gate_preview.py tests/test_task_asked.py`
