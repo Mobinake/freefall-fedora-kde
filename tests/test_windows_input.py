@@ -384,8 +384,6 @@ def test_typing_sends_one_character_per_call_with_the_measured_pause(monkeypatch
 def test_a_type_line_over_the_windows_limit_types_nothing():
     # 15 ms a character: 1,000 characters take about 15 s, the Windows
     # client's limit (public #1260, #1270). Longer lines are refused whole.
-    import asyncio
-
     from freefall.act import windows as W
     from freefall.act.executor import Executor
     from freefall.clock import SessionClock
@@ -415,8 +413,6 @@ def test_a_long_type_line_is_refused_by_the_brain_and_the_run_goes_on(monkeypatc
     # the model could not split the text. The brain refuses it first, skips the
     # rest of that turn (a Return must not submit an empty field), tells the
     # model to split it, and the next turn types the parts.
-    import asyncio
-
     from brain_host import as_brain_host
     from test_brain import make
 
@@ -443,8 +439,6 @@ def test_a_long_type_line_is_refused_by_the_brain_and_the_run_goes_on(monkeypatc
 
 
 def _held_after_turn_one(monkeypatch, script: str, **cfg):
-    import asyncio
-
     from brain_host import as_brain_host
     from test_brain import make
 

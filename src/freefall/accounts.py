@@ -148,7 +148,7 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
         try:
             p.communicate(timeout=1)
         except subprocess.TimeoutExpired:
-            pass
+            pass  # why: the child already missed the timeout — the caller is told it timed out
         return None
     return p.returncode, out[:LIMIT].decode("utf-8", "replace")
 

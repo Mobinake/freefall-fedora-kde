@@ -104,7 +104,7 @@ def _safe_notify(callback: Callable[[bool], None] | None, active: bool) -> None:
     try:
         callback(active)
     except Exception:
-        pass
+        pass  # why: a raising notification callback must not break cue playback — cues are best-effort
 
 
 class SoundCuePlayer:
@@ -181,14 +181,14 @@ class SoundCuePlayer:
                     try:
                         proc.terminate()
                     except OSError:
-                        pass
+                        pass  # why: the player may have exited already — terminate is best-effort
                     try:
                         proc.wait(timeout=0.5)
                     except (subprocess.TimeoutExpired, OSError):
                         try:
                             proc.kill()
                         except OSError:
-                            pass
+                            pass  # why: the player exited before kill arrived — cleanup is best-effort
                     return
                 self._active_procs.add(proc)
 
@@ -198,28 +198,28 @@ class SoundCuePlayer:
                     stdin.write(pcm)
                     stdin.flush()
                 except (BrokenPipeError, OSError, ValueError):
-                    pass
+                    pass  # why: a player that closed its pipe early cannot take the cue — drop it
                 finally:
                     try:
                         stdin.close()
                     except (OSError, ValueError):
-                        pass
+                        pass  # why: closing the pipe of an already-exited player may raise — child is done
             try:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 try:
                     proc.terminate()
                 except OSError:
-                    pass
+                    pass  # why: the player may have exited after the wait timeout — terminate is best-effort
                 try:
                     proc.wait(timeout=0.5)
                 except (subprocess.TimeoutExpired, OSError):
                     try:
                         proc.kill()
                     except OSError:
-                        pass
+                        pass  # why: the player exited before kill arrived — cleanup is best-effort
         except OSError:
-            pass
+            pass  # why: a missing or unspawnable player must not escape the background thread
         finally:
             with self._lock:
                 if proc is not None:
@@ -238,7 +238,7 @@ class SoundCuePlayer:
                 try:
                     proc.terminate()
                 except OSError:
-                    pass
+                    pass  # why: the player may have exited before close reached it — terminate is best-effort
         for thread in threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=1.0)

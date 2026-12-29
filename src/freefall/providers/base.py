@@ -215,4 +215,4 @@ class Provider(Protocol):
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
         """Yield text deltas. Implemented as `async def ... yield`."""
-        ...
+        pass

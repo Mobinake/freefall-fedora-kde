@@ -10,7 +10,6 @@ from freefall.providers import get_provider
 from freefall.providers.fake import FakeProvider
 from test_brain import _clicks, _live
 import test_providers
-from test_providers import cfg_with, collect, sse
 
 mock = test_providers.mock  # the fixture that answers HTTP requests in memory
 
@@ -97,9 +96,9 @@ def test_adapters_say_when_the_reply_stopped_at_the_limit(mock, monkeypatch, spe
     normal = {"anthropic": "end_turn", "openrouter": "stop", "gemini": "STOP"}[spec.split(":")[0]]
     stop = limit if at_limit else normal
     filled = [_fill(e, stop) for e in events]
-    mock(lambda r: sse(filled))
-    p = get_provider(spec, cfg_with(monkeypatch, **env))
-    assert "".join(collect(p)) == "click 1 2\nclick 6"
+    mock(lambda r: test_providers.sse(filled))
+    p = get_provider(spec, test_providers.cfg_with(monkeypatch, **env))
+    assert "".join(test_providers.collect(p)) == "click 1 2\nclick 6"
     assert p.timing.truncated is at_limit
 
 

@@ -91,7 +91,7 @@ def _writable(folder: Path) -> str:
     try:
         Path(name).unlink()
     except OSError:
-        pass
+        pass  # why: the probe file may already be gone — the write check already passed
     return "writable"
 
 

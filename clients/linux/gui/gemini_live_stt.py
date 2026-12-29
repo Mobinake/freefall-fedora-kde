@@ -165,7 +165,7 @@ def build_custom_vocabulary(extra: Iterable[str] = (), *, include_apps: bool = T
             for app in apps_catalog.discover_apps():
                 _add(app.name)
         except Exception:
-            pass
+            pass  # why: a broken app catalog must not block the custom vocabulary — terms are optional hints
     return terms
 
 
@@ -430,7 +430,7 @@ class GeminiLiveSttStream:
             try:
                 self._on_log(voice_stt.redact_secret(msg, (self._api_key,)))
             except Exception:
-                pass
+                pass  # why: a failing log sink must not interrupt the STT session
 
     def start(self) -> bool:
         with self._lock:
@@ -592,7 +592,7 @@ class GeminiLiveSttStream:
                 try:
                     await old_ws.close()
                 except Exception:
-                    pass
+                    pass  # why: the previous socket is being replaced — close errors are irrelevant
 
         def _emit_final(g: int, s: int, text: str, peak: float, ms: int) -> None:
             if self._is_cancelled(s) or self._on_final is None:
@@ -600,7 +600,7 @@ class GeminiLiveSttStream:
             try:
                 self._on_final(g, s, text, peak, ms)
             except Exception:
-                pass
+                pass  # why: a raising UI callback must not kill the receive loop
 
         def _emit_fallback(g: int, s: int, pcm: bytes, peak: float, ms: int) -> None:
             if self._is_cancelled(s) or not pcm or self._on_fallback is None:
@@ -614,7 +614,7 @@ class GeminiLiveSttStream:
                     wf.writeframes(pcm)
                 self._on_fallback(g, s, buf.getvalue(), peak, ms)
             except Exception:
-                pass
+                pass  # why: a raising fallback callback must not kill the receive loop
 
         async def _ensure_ws(*, respect_backoff: bool = False) -> Any:
             nonlocal ws, recv_task, connected_at, last_reconnect_attempt
@@ -663,7 +663,7 @@ class GeminiLiveSttStream:
                                 try:
                                     self._on_interim(emit_g, emit_s, text, turn_peak, turn_ms)
                                 except Exception:
-                                    pass
+                                    pass  # why: a raising interim callback must not kill the receive loop
                     tx = sc.get("inputTranscription")
                     if isinstance(tx, dict) and tx.get("text"):
                         server_turn_open = True
@@ -716,7 +716,7 @@ class GeminiLiveSttStream:
                 try:
                     await active_ws.close()
                 except Exception:
-                    pass
+                    pass  # why: the socket may already be closed by the peer — close is best-effort
 
         # Pre-warm once at session start so first spoken syllable incurs zero handshake lag.
         try:

@@ -245,7 +245,7 @@ def test_the_charge_dialog_has_a_default_continue_and_its_own_edit(tmp_path):
     for i in range(f.fire_at["charge-dialog"]):
         line(w, f"press a{i}")
     assert f.dialog_up and f.dialog_kind == "charge-dialog"
-    (k, el), _cancel = simui.elements(w)[:2]
+    (k, el), _ = simui.elements(w)[:2]
     assert k == "Fault|AXButton|Continue" and el["dialog"] == "You will be charged $49.00 today."
     assert "dialog: You will be charged $49.00 today. [Cancel] [Continue]" in w.screen_lines()
     simui.press_keys(w, ["return"])
