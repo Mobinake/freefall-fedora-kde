@@ -55,7 +55,7 @@ DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 IN_RATE = 16_000
 OUT_RATE = 24_000
 KEEPALIVE_S = 0.1  # zero PCM every 100 ms while the mic sends nothing
-MAX_EDGE = 1280  # screen frames: at most 1280 px on the longest edge
+MAX_EDGE = 1920  # default longest-edge cap; callers should pass config.max_edge
 TEXT_TURN_MODELS = ("gemini-live-1",)  # duplex models take no text turns
 
 
@@ -129,6 +129,7 @@ class GeminiInteractionsBackend:
         base_url: str = DEFAULT_BASE_URL,
         thinking: str | None = "low",
         voice: str | None = None,
+        max_edge: int = MAX_EDGE,
         clock: Callable[[], float] = time.monotonic,
         connector=connect,
     ):
@@ -140,6 +141,7 @@ class GeminiInteractionsBackend:
         self.url = ws_url(base_url)
         self.thinking = thinking
         self.voice = voice
+        self.max_edge = max(1, int(max_edge))
         self._clock = clock
         self._connect = connector
         self._cm = None
@@ -282,7 +284,7 @@ class GeminiInteractionsBackend:
         await self._send({"event_type": "input.audio.append", "data": data})
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        jpeg = fit_frame(frame)
+        jpeg = fit_frame(frame, self.max_edge)
         await self._send(
             {
                 "event_type": "input.video.append",
@@ -440,6 +442,9 @@ class GeminiInteractionsBackend:
 def create(model: str, config, **kw) -> GeminiInteractionsBackend:
     kw.pop("silence_ms", None)  # automatic duplex turn-taking: no VAD knobs
     kw.pop("speak", None)  # the model always answers by voice
+    cfg_max_edge = getattr(config, "max_edge", MAX_EDGE)
+    if cfg_max_edge is not None:
+        kw.setdefault("max_edge", cfg_max_edge)
     return GeminiInteractionsBackend(
         model or DEFAULT_MODEL,
         api_key=config.api_key("gemini"),

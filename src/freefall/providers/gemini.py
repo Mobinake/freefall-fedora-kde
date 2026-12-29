@@ -71,6 +71,26 @@ def default_thinking(model: str) -> dict | None:
     return {"thinkingLevel": "minimal"}
 
 
+def thinking_for_effort(model: str, reasoning_effort: str | None) -> dict | None:
+    """Map config `reasoning_effort` ("off"|"low"|"medium") to Gemini's thinkingConfig."""
+    low = model.lower()
+    major, minor = _model_version(model)
+    if major >= 4 and any(tag in low for tag in ("live", "image", "tts", "embedding", "decision")):
+        return None
+    effort = str(reasoning_effort or "low").strip().lower()
+    if effort in ("off", "none"):
+        if major >= 4 or (major == 3 and minor >= 8):
+            return {"thinkingLevel": "low"}
+        if major < 3:
+            return {"thinkingBudget": 0}
+        return {"thinkingLevel": "minimal"}
+    if effort == "low":
+        return {"thinkingBudget": 512} if major < 3 else {"thinkingLevel": "low"}
+    if effort == "medium":
+        return {"thinkingBudget": 1024} if major < 3 else {"thinkingLevel": "medium"}
+    return default_thinking(model)
+
+
 def stream_error_text(err: Any) -> str:
     """`STATUS: message` for an error object Gemini sends inside a stream (or
     a Live session), scrubbed of keys and cut to ERROR_TEXT_LIMIT."""
@@ -163,13 +183,26 @@ class GeminiProvider:
     # converts them to the frame's pixels (commands.grid_to_frame).
     coordinate_space = "norm1000"
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, thinking: dict | None | str = "auto"):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        thinking: dict | None | str = "auto",
+        *,
+        reasoning_effort: str | None = None,
+    ):
         self.model = model.removeprefix("models/")
         self.name = f"gemini:{self.model}"
         self._key = api_key
         self.base_url = base_url
-        # Flash models think by default; for a control loop latency matters more.
-        self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
+        if thinking != "auto":
+            self.thinking = thinking
+        elif reasoning_effort is not None:
+            self.thinking = thinking_for_effort(self.model, reasoning_effort)
+        else:
+            # Flash models think by default; for a control loop latency matters more.
+            self.thinking = default_thinking(self.model)
         self.timing = StreamTiming()
 
     async def stream(
@@ -238,4 +271,9 @@ class GeminiProvider:
 
 
 def create(model: str, config) -> GeminiProvider:
-    return GeminiProvider(model, config.api_key("gemini"), config.base_url("gemini"))
+    return GeminiProvider(
+        model,
+        config.api_key("gemini"),
+        config.base_url("gemini"),
+        reasoning_effort=getattr(config, "reasoning_effort", "low"),
+    )

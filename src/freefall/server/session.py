@@ -2004,7 +2004,12 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if routine is None and key is None and provider is None:
+        if (
+            getattr(self.cfg, "enable_fast_paths", False)
+            and routine is None
+            and key is None
+            and provider is None
+        ):
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -2085,6 +2090,8 @@ class Session:
         (those would lose what makes them themselves if planned later)."""
         if routines.match(self.routines, text):
             return False
+        if not getattr(self.cfg, "enable_fast_paths", False):
+            return True
         if provider is not None:
             return True
         front = self.state.get("frontmost_app")

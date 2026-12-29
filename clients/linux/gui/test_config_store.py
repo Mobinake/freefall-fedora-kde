@@ -139,6 +139,50 @@ class ConfigStoreMouseSpeedTests(unittest.TestCase):
             (False, "OPENAI_API_KEY"),
         )
 
+    def test_reasoning_effort_defaults_normalization_persistence_and_env(self) -> None:
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertEqual(cfg["reasoning_effort"], "low")
+        self.assertEqual(config_store.normalize_reasoning_effort("OFF"), "off")
+        self.assertEqual(config_store.normalize_reasoning_effort(" medium "), "medium")
+        self.assertEqual(config_store.normalize_reasoning_effort("high"), "low")
+        self.assertEqual(config_store.normalize_reasoning_effort(123), "low")
+
+        config_store.write_config(
+            config_store.DEFAULT_PROVIDER,
+            config_store.DEFAULT_DECIDER,
+            1920,
+            path=self.cfg_path,
+            reasoning_effort="medium",
+        )
+        parsed = tomllib.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["reasoning_effort"], "medium")
+        self.assertEqual(config_store.read_config(self.cfg_path)["reasoning_effort"], "medium")
+
+        env = config_store.build_child_env(
+            base_env={},
+            config_path=self.cfg_path,
+            secrets_path=self.base / "missing.env",
+        )
+        self.assertEqual(env["FREEFALL_REASONING_EFFORT"], "medium")
+
+        env_override = config_store.build_child_env(
+            base_env={"FREEFALL_REASONING_EFFORT": "off"},
+            config_path=self.cfg_path,
+            secrets_path=self.base / "missing.env",
+        )
+        self.assertEqual(env_override["FREEFALL_REASONING_EFFORT"], "off")
+
+        env_explicit = config_store.build_child_env(
+            base_env={"FREEFALL_REASONING_EFFORT": "low"},
+            config_path=self.cfg_path,
+            secrets_path=self.base / "missing.env",
+            reasoning_effort="off",
+        )
+        self.assertEqual(env_explicit["FREEFALL_REASONING_EFFORT"], "off")
+
+        self.cfg_path.write_text('reasoning_effort = "turbo"\n', encoding="utf-8")
+        self.assertEqual(config_store.read_config(self.cfg_path)["reasoning_effort"], "low")
+
 
 if __name__ == "__main__":
     unittest.main()

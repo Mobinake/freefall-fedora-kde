@@ -123,6 +123,7 @@ def test_reload_with_a_browser_in_front_runs_locally(monkeypatch):
 
     async def run():
         async with client("background") as (ws, s):
+            s.cfg.enable_fast_paths = True
             await send(ws, "client.state", held=[], frontmost_app="Safari")
             await send(ws, "input.text.append", text="reload")
             c = (await until(ws, "computer.commands"))["cmds"][0]
@@ -156,6 +157,7 @@ def test_the_target_app_decides_over_the_frontmost_report(monkeypatch, target, f
 
     async def run():
         async with client("dry-run") as (ws, s):
+            s.cfg.enable_fast_paths = True
             s.target_app = target
             await send(ws, "client.state", held=[], frontmost_app=front)
             await send(ws, "input.text.append", text="reload")

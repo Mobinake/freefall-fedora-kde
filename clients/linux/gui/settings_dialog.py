@@ -472,6 +472,27 @@ class SettingsDialog(QDialog):
         models_body.addWidget(dec_lbl)
         models_body.addWidget(self.decider_box)
 
+        reasoning_row = QHBoxLayout()
+        reasoning_lbl = QLabel("Reasoning Effort")
+        reasoning_lbl.setObjectName("fieldLabel")
+        self.reasoning_effort_box = QComboBox()
+        for code, label in (
+            ("off", "Off"),
+            ("low", "Low (recomendado)"),
+            ("medium", "Medium"),
+        ):
+            self.reasoning_effort_box.addItem(label, code)
+        cur_effort = config_store.normalize_reasoning_effort(
+            cfg.get("reasoning_effort", config_store.DEFAULT_REASONING_EFFORT)
+        )
+        effort_idx = self.reasoning_effort_box.findData(cur_effort)
+        self.reasoning_effort_box.setCurrentIndex(effort_idx if effort_idx >= 0 else 1)
+        self.reasoning_effort_box.setMinimumWidth(160)
+        reasoning_row.addWidget(reasoning_lbl)
+        reasoning_row.addStretch()
+        reasoning_row.addWidget(self.reasoning_effort_box)
+        models_body.addLayout(reasoning_row)
+
         safety_divider = QFrame()
         safety_divider.setFixedHeight(1)
         safety_divider.setStyleSheet("background-color: rgba(255, 255, 255, 18); border: none;")
@@ -829,6 +850,7 @@ class SettingsDialog(QDialog):
 
         self.provider_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.decider_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
+        self.reasoning_effort_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
         self.confirm_actions_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
         self.stt_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.stt_lang_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
@@ -870,8 +892,9 @@ class SettingsDialog(QDialog):
     def _refresh_section_summaries(self) -> None:
         prov = config_store.short_model_name(self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER)
         dec = config_store.short_model_name(self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER)
+        effort_val = config_store.normalize_reasoning_effort(self.reasoning_effort_box.currentData())
         confirm_state = "Ask On" if self.confirm_actions_cb.isChecked() else "Ask Off"
-        self.models_section.set_summary(f"{prov} · {dec} · {confirm_state}")
+        self.models_section.set_summary(f"{prov} · {dec} · {effort_val} · {confirm_state}")
 
         engine = config_store.normalize_voice_engine(self.voice_engine_box.currentData())
         if engine == "live_multimodal":
@@ -1137,6 +1160,7 @@ class SettingsDialog(QDialog):
     def _on_save(self) -> None:
         provider = self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER
         decider = self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER
+        reasoning_effort = config_store.normalize_reasoning_effort(self.reasoning_effort_box.currentData())
         confirm_active = bool(self.confirm_actions_cb.isChecked())
         voice_engine = config_store.normalize_voice_engine(self.voice_engine_box.currentData())
         live_provider = config_store.normalize_live_provider(self.live_provider_box.currentText())
@@ -1170,6 +1194,7 @@ class SettingsDialog(QDialog):
                 max_width,
                 confirmations=confirm_active,
                 confirm_close=confirm_active,
+                reasoning_effort=reasoning_effort,
                 stt=stt,
                 stt_language=stt_language,
                 voice_engine=voice_engine,
@@ -1195,6 +1220,7 @@ class SettingsDialog(QDialog):
         self._saved_config = {
             "provider": provider,
             "decider": decider,
+            "reasoning_effort": reasoning_effort,
             "confirmations": confirm_active,
             "confirm_close": confirm_active,
             "max_width": max_width,

@@ -63,7 +63,10 @@ from ..decide import base as dq
 from ..decide import failure as decider_failure
 from ..decide.base import Decider
 from ..decide.local import BACKS_OUT
-from ..instant import is_browser
+try:
+    from .utils import is_browser
+except ImportError:
+    from ..instant import is_browser
 from .. import named_press
 from ..open_links import SCHEME
 from ..providers.base import (
@@ -89,7 +92,6 @@ from . import (
     start_launch,
     table_proof,
 )
-from . import mail_subject
 from . import tips as app_tips
 from .redraw import REDRAW_QUIET_S, REDRAW_WAIT_S, band_changed
 from ..safety.gate import (
@@ -3209,6 +3211,7 @@ class Brain:
         self._last_mutation_closed: bool = False
         self._closed_turn: bool = False
         self._skip_mutating_turn: bool = False
+        self._post_confirm_barrier: str | None = None
         self._turn_mutating_count: int = 0
         self._steer_eval_idx: int = 0
         self._turn_start_seq: int | None = None
@@ -3345,6 +3348,7 @@ class Brain:
         self._last_mutation_closed = False
         self._closed_turn = False
         self._skip_mutating_turn = False
+        self._post_confirm_barrier = None
         self._turn_mutating_count = 0
         self._steer_skipped_turn = False
         self._open_counts.clear()
@@ -7749,6 +7753,33 @@ class Brain:
             self._log("after_close_skipped", line=cmd.raw, turn=self._turn_no)
             self._finish_timing(timing)
             return
+        if (
+            not self._releasing
+            and self._post_confirm_barrier is not None
+            and cmd.verb in MUTATING
+            and not (
+                self._post_confirm_barrier in ("type", "el_type")
+                and cmd.verb == "press"
+                and cmd.args.get("keys") in (["return"], ["space"])
+            )
+        ):
+            self._not_run(cmd)
+            self._record_visual_drop(cmd.raw, "batch_barrier_skipped")
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "after confirmation in same turn"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra.update(verdict="deny", post_confirm_skipped=True)
+            self._done_summary = None
+            self.confirmed.append(f"{cmd.as_written} (skipped: after confirmation in same turn)")
+            self.feedback.append(
+                f"{cmd.as_written} was skipped because the previous action required confirmation. "
+                "Observe the updated screen before acting further."
+            )
+            self.print(f"  SKIPPED {cmd.raw}: post-confirmation barrier")
+            self._log("post_confirm_skipped", line=cmd.raw, turn=self._turn_no)
+            self._finish_timing(timing)
+            return
         if not self._releasing and self._skip_mutating_turn and cmd.verb in MUTATING:
             self._not_run(cmd)
             self._record_visual_drop(cmd.raw, "batch_barrier_skipped")
@@ -8331,6 +8362,14 @@ class Brain:
             status = f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
+        if not self._releasing and cmd.verb in MUTATING and verdict.confirmed:
+            # why: after a human-confirmed action, remaining queued actions in
+            # the same turn must wait until the brain re-observes the screen;
+            # keep return/space right after confirmed typing so they still hit
+            # the gate as an atomic text-entry sequence.
+            self._post_confirm_barrier = cmd.verb
+            if cmd.verb not in ("type", "el_type"):
+                self._skip_mutating_turn = True
         if verdict.action == "confirm":
             status += ", would ask user" if self.cfg.dry_run else ""
         if res.error is None and (menu := menu_state(res.observed)):
@@ -9488,54 +9527,10 @@ class Brain:
         return None
 
     def _sent_with_typed_subject(self) -> str | None:
-        """mail_subject.DONE_REFUSED when a send ran in this task and typed
-        text of this task went into a reply's or forward's kept Subject field
-        (mail_subject.typed_into_subject); None otherwise."""
-        if not self._sent:
-            return None
-        rec = table_proof.record_for(self)
-        if not rec.same_task(self.task or ""):
-            return None
-        el = mail_subject.typed_into_subject(list(rec.lines), self.task or "")
-        if el is None:
-            return None
-        n = next(
-            (k for k, row in (self.table.elements.items() if self.table else []) if mail_subject.is_subject(row)),
-            "N",
-        )
-        return mail_subject.DONE_REFUSED.format(n=n)
+        return None
 
     def _subject_kept(self, cmd: Command) -> str | None:
-        """mail_subject.REFUSED when this type line would go into the Subject
-        field of a reply or forward that already holds its subject, in a task
-        that names no subject; None otherwise. The field is the line's own
-        element (type #N) or the one the last focus line of this task named."""
-        if cmd.verb not in ("type", "el_type") or self.cfg.dry_run:
-            return None
-        rec = table_proof.record_for(self)
-        lines = list(rec.lines) if rec.same_task(self.task or "") else []
-        el = mail_subject.typing_into(cmd.verb, cmd.args.get("element"), lines)
-        if not mail_subject.kept_subject(el, self.task or ""):
-            return None
-        n = next((k for k, row in (self.table.elements.items() if self.table else []) if row is el), None)
-        if n is None and self.table is not None:
-            n = next((k for k, row in self.table.elements.items() if mail_subject.is_subject(row)), None)
-        body = None
-        if self.table is not None:
-            body = next(
-                (
-                    k
-                    for k, row in self.table.elements.items()
-                    if row.get("role") in ("AXTextArea", "textarea") and not mail_subject.is_subject(row)
-                ),
-                None,
-            )
-        how = (
-            f'write type #{body} "..." (the message body)'
-            if body is not None
-            else (f"focus #{n} (the Subject field) and press tab, then type the message")
-        )
-        return mail_subject.REFUSED.format(line=cmd.as_written, n=n if n is not None else "N", how=how)
+        return None
 
     def _note_typing_target(self, cmd: Command) -> None:
         """After a line passed the quick event guard: the field a later bare
@@ -12217,6 +12212,7 @@ class Brain:
             self._inspected = self._showed = self._refused_turn = self._steer_skipped_turn = False
             self._closed_turn = False
             self._skip_mutating_turn = False
+            self._post_confirm_barrier = None
             self._turn_mutating_count = 0
             self._screen_moved = None
             self._turn_strokes = self._stroke_points = 0

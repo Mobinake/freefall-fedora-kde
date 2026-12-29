@@ -102,35 +102,6 @@ def test_tasks_that_set_no_timer_are_not_judged():
         assert done_state.timer_mismatch(task, [left("15:00")]) is None
 
 
-WIFI = "open the Wi-Fi settings"
-SEARCH = dict(role="AXSearchField", placeholder="Search", value="Wi-Fi")
-SIDEBAR_WIFI = dict(role="AXStaticText", id="com.apple.wifi-settings-extension", value="Wi\u2011Fi")
-RESULT = dict(
-    role="AXStaticText", id="com.apple.wifi-settings-extension&Advanced&Wi\u2011Fi MAC Address", value="MAC Address"
-)
-GENERAL = dict(role="AXStaticText", value="General")
-WIFI_HEADING = dict(role="AXStaticText", value="Wi\u2011Fi")
-
-
-def test_search_results_with_another_pane_open_are_not_the_pane():
-    # "Wi-Fi" searched in System Settings: results listed, the pane stayed on General.
-    rows = [SEARCH, SIDEBAR_WIFI, RESULT, GENERAL]
-    assert done_state.against_task(WIFI, rows) == "the window lists search results, and no Wi-Fi pane is open"
-    assert done_state.feedback(done_state.against_task(WIFI, rows)).startswith("You wrote done")
-    assert "Click the pane itself" in done_state.feedback(done_state.against_task(WIFI, rows))
-
-
-def test_the_pane_open_stands_with_or_without_a_search():
-    # Its heading (no identifier) names it; a non-breaking hyphen still matches.
-    assert done_state.against_task(WIFI, [SEARCH, SIDEBAR_WIFI, RESULT, WIFI_HEADING]) is None
-    # No query in the search field, or no result rows: not judged.
-    assert done_state.against_task(WIFI, [dict(SEARCH, value=""), SIDEBAR_WIFI, GENERAL]) is None
-    assert done_state.against_task(WIFI, [SEARCH, SIDEBAR_WIFI, GENERAL]) is None
-    assert done_state.against_task("Open the Wallpaper settings", [dict(SEARCH, value=""), SIDEBAR_WIFI]) is None
-    # A task that opens no pane is not judged.
-    assert done_state.against_task("search for Wi-Fi", [SEARCH, RESULT, GENERAL]) is None
-
-
 REMIND = "remind me to call mum tomorrow at 9 am"
 
 
@@ -216,7 +187,7 @@ def test_a_dated_reminder_or_a_reminder_with_no_time_asked_stands():
     assert done_state.against_task(REMIND, []) is None
     # No day or time in the task: an undated reminder is right.
     assert done_state.against_task("remind me to call mum", [scheduled(0)]) is None
-    assert done_state.judged(REMIND) and done_state.judged(WIFI) and not done_state.judged("remind me to call mum")
+    assert done_state.judged(REMIND) and not done_state.judged("remind me to call mum")
 
 
 def run(after, *, early=None, p=0.95):

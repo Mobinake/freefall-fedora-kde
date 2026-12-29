@@ -1,7 +1,7 @@
 # CodeQL on every pull request, every push to main and weekly, for every
-# language here that CodeQL reads: Python, Rust, Swift and the workflows
+# language here that CodeQL reads: Python, Rust and the workflows
 # themselves. Results go to code scanning. Required checks: codeql-python,
-# codeql-rust, codeql-swift, codeql-actions.
+# codeql-rust, codeql-actions.
 name: CodeQL
 
 on:
@@ -33,7 +33,6 @@ jobs:
           - { language: python, os: ubuntu-latest, build-mode: none }
           - { language: rust, os: ubuntu-latest, build-mode: none }
           - { language: actions, os: ubuntu-latest, build-mode: none }
-          - { language: swift, os: macos-latest, build-mode: manual }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -43,9 +42,6 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           queries: security-and-quality
-      - name: Build the Swift package
-        if: matrix.language == 'swift'
-        run: swift build --package-path app
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         with:
           category: /language:${{ matrix.language }}

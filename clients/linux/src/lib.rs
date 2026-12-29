@@ -174,6 +174,13 @@ pub fn with_cause(why: String, cause: Option<String>) -> String {
 pub const MAX_WIDTH_USAGE: &str = "       [--max-width N]  scale screenshots down to at most N px wide (default 1920; \
      1280 helps a slow model on this computer, public #1225)";
 
+/// JPEG quality flag for VLM frame encoding.
+pub const JPEG_QUALITY_USAGE: &str =
+    "       [--jpeg-quality N]  JPEG encoding quality from 50 to 95 (default 85; env FREEFALL_JPEG_QUALITY)";
+
+/// Active-monitor auto-crop flag for combined multi-monitor desktops.
+pub const ACTIVE_MONITOR_ONLY_USAGE: &str = "       [--active-monitor-only[=BOOL]|--no-active-monitor-only]  crop combined multi-monitor frames to the active monitor (default true; env FREEFALL_ACTIVE_MONITOR_ONLY)";
+
 /// Structured real-time output flag for GUI launchers.
 pub const EVENTS_JSON_USAGE: &str =
     "       [--events-json]  emit one JSON event object per line on stdout (diagnostics on stderr)";
@@ -207,10 +214,15 @@ pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on
 /// Smallest and largest `--max-width`.
 pub const MAX_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 320..=7680;
 
+/// Smallest and largest `--jpeg-quality`.
+pub const JPEG_QUALITY_RANGE: std::ops::RangeInclusive<u8> = pixels::JPEG_QUALITY_MIN..=pixels::JPEG_QUALITY_MAX;
+
 /// Linux-specific CLI flags stripped before `runner::parse_args`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinuxFlags {
     pub max_width: Option<u32>,
+    pub jpeg_quality: Option<u8>,
+    pub active_monitor_only: Option<bool>,
     pub events_json: bool,
     pub confirm_stdin: bool,
     pub drive_consent: bool,
@@ -220,14 +232,69 @@ pub struct LinuxFlags {
     pub enable_draw: bool,
 }
 
-/// Take Linux-specific flags (`--max-width N`, `--events-json`,
-/// `--confirm-stdin`, `--drive-consent`, `--stdin-tasks`, `--mouse-speed ...`)
-/// out of `args` before passing the rest to the shared parser.
+fn parse_jpeg_quality(value: &str, source: &str) -> Result<u8, String> {
+    value
+        .trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|q| JPEG_QUALITY_RANGE.contains(q))
+        .ok_or_else(|| {
+            format!(
+                "{source} must be a number from {} to {}",
+                JPEG_QUALITY_RANGE.start(),
+                JPEG_QUALITY_RANGE.end()
+            )
+        })
+}
+
+fn parse_bool_flag(value: &str, source: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("{source} must be true or false")),
+    }
+}
+
+/// Resolve effective JPEG quality from CLI flag and `FREEFALL_JPEG_QUALITY`.
+pub fn resolve_jpeg_quality(cli: Option<u8>, env: Option<&str>) -> Result<u8, String> {
+    if let Some(q) = cli {
+        return Ok(q.clamp(*JPEG_QUALITY_RANGE.start(), *JPEG_QUALITY_RANGE.end()));
+    }
+    match env {
+        Some(raw) if !raw.trim().is_empty() => parse_jpeg_quality(raw, "FREEFALL_JPEG_QUALITY"),
+        _ => Ok(pixels::JPEG_QUALITY),
+    }
+}
+
+/// Resolve effective active-monitor crop setting from CLI flag and
+/// `FREEFALL_ACTIVE_MONITOR_ONLY` (default `true`).
+pub fn resolve_active_monitor_only(cli: Option<bool>, env: Option<&str>) -> Result<bool, String> {
+    if let Some(v) = cli {
+        return Ok(v);
+    }
+    match env {
+        Some(raw) if !raw.trim().is_empty() => parse_bool_flag(raw, "FREEFALL_ACTIVE_MONITOR_ONLY"),
+        _ => Ok(true),
+    }
+}
+
+/// Take Linux-specific flags (`--max-width N`, `--jpeg-quality N`,
+/// `--active-monitor-only`, `--events-json`, `--confirm-stdin`,
+/// `--drive-consent`, `--stdin-tasks`, `--mouse-speed ...`) out of `args`
+/// before passing the rest to the shared parser.
 pub fn take_linux_flags(args: Vec<String>) -> Result<(Vec<String>, LinuxFlags), String> {
     let mut rest = Vec::with_capacity(args.len());
     let mut flags = LinuxFlags::default();
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
+        if let Some(value) = arg.strip_prefix("--jpeg-quality=") {
+            flags.jpeg_quality = Some(parse_jpeg_quality(value, "--jpeg-quality")?);
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--active-monitor-only=") {
+            flags.active_monitor_only = Some(parse_bool_flag(value, "--active-monitor-only")?);
+            continue;
+        }
         match arg.as_str() {
             "--max-width" => {
                 let value = it.next().ok_or("--max-width needs a value")?;
@@ -244,6 +311,12 @@ pub fn take_linux_flags(args: Vec<String>) -> Result<(Vec<String>, LinuxFlags), 
                     })?;
                 flags.max_width = Some(w);
             }
+            "--jpeg-quality" => {
+                let value = it.next().ok_or("--jpeg-quality needs a value")?;
+                flags.jpeg_quality = Some(parse_jpeg_quality(&value, "--jpeg-quality")?);
+            }
+            "--active-monitor-only" => flags.active_monitor_only = Some(true),
+            "--no-active-monitor-only" => flags.active_monitor_only = Some(false),
             "--mouse-speed" => {
                 let value = it.next().ok_or("--mouse-speed needs a value")?;
                 flags.mouse_speed =
@@ -622,12 +695,41 @@ pub fn main() -> i32 {
     if let Some(width) = flags.max_width {
         pixels::set_frame_width(width);
     }
+    let is_help_flag = args.iter().any(|x| x == "--help" || x == "-h");
+    if !is_help_flag {
+        let jpeg_env = std::env::var("FREEFALL_JPEG_QUALITY").ok();
+        match resolve_jpeg_quality(flags.jpeg_quality, jpeg_env.as_deref()) {
+            Ok(q) => pixels::set_jpeg_quality(q),
+            Err(e) => {
+                eprintln!("{e}");
+                if flags.events_json {
+                    emit_json(&LiveEvent::Error { code: None, message: e });
+                    emit_json(&LiveEvent::Done { exit_code: 2 });
+                }
+                return 2;
+            }
+        }
+        let active_env = std::env::var("FREEFALL_ACTIVE_MONITOR_ONLY").ok();
+        match resolve_active_monitor_only(flags.active_monitor_only, active_env.as_deref()) {
+            Ok(enabled) => pixels::set_active_monitor_only(enabled),
+            Err(e) => {
+                eprintln!("{e}");
+                if flags.events_json {
+                    emit_json(&LiveEvent::Error { code: None, message: e });
+                    emit_json(&LiveEvent::Done { exit_code: 2 });
+                }
+                return 2;
+            }
+        }
+    }
     let allow_drive = flags.drive_consent && flags.confirm_stdin;
     let mut a = match runner::parse_args_with_options(&args, allow_drive) {
         Ok(a) => a,
         Err(e) if e == runner::USAGE => {
             println!("{e}");
             println!("{MAX_WIDTH_USAGE}");
+            println!("{JPEG_QUALITY_USAGE}");
+            println!("{ACTIVE_MONITOR_ONLY_USAGE}");
             println!("{EVENTS_JSON_USAGE}");
             println!("{CONFIRM_STDIN_USAGE}");
             println!("{DRIVE_CONSENT_USAGE}");
@@ -643,6 +745,8 @@ pub fn main() -> i32 {
             let is_help = e.starts_with("usage:") || e.contains("\nusage:");
             if is_help {
                 eprintln!("{MAX_WIDTH_USAGE}");
+                eprintln!("{JPEG_QUALITY_USAGE}");
+                eprintln!("{ACTIVE_MONITOR_ONLY_USAGE}");
                 eprintln!("{EVENTS_JSON_USAGE}");
                 eprintln!("{CONFIRM_STDIN_USAGE}");
                 eprintln!("{DRIVE_CONSENT_USAGE}");
@@ -1071,6 +1175,9 @@ mod tests {
             "--stdin-tasks",
             "--max-width",
             "1280",
+            "--jpeg-quality",
+            "90",
+            "--no-active-monitor-only",
             "--mouse-speed",
             "balanced",
             "--evdev-takeover",
@@ -1084,6 +1191,8 @@ mod tests {
             flags,
             LinuxFlags {
                 max_width: Some(1280),
+                jpeg_quality: Some(90),
+                active_monitor_only: Some(false),
                 events_json: true,
                 confirm_stdin: true,
                 drive_consent: true,
@@ -1098,9 +1207,42 @@ mod tests {
         assert!(take_linux_flags(s(&["--mouse-speed", "deliberate"])).is_ok());
         assert!(take_linux_flags(s(&["--mouse-speed", "turbo"])).is_err());
         assert!(take_linux_flags(s(&["--mouse-speed"])).is_err());
+        assert_eq!(
+            take_linux_flags(s(&["--jpeg-quality=75"])).unwrap().1.jpeg_quality,
+            Some(75)
+        );
+        assert!(take_linux_flags(s(&["--jpeg-quality", "49"])).is_err());
+        assert!(take_linux_flags(s(&["--jpeg-quality", "96"])).is_err());
+        assert!(take_linux_flags(s(&["--jpeg-quality"])).is_err());
+        assert_eq!(
+            take_linux_flags(s(&["--active-monitor-only"]))
+                .unwrap()
+                .1
+                .active_monitor_only,
+            Some(true)
+        );
+        assert_eq!(
+            take_linux_flags(s(&["--active-monitor-only=false"]))
+                .unwrap()
+                .1
+                .active_monitor_only,
+            Some(false)
+        );
+        assert!(take_linux_flags(s(&["--active-monitor-only=maybe"])).is_err());
+        assert_eq!(resolve_jpeg_quality(None, None), Ok(85));
+        assert_eq!(resolve_jpeg_quality(None, Some("92")), Ok(92));
+        assert_eq!(resolve_jpeg_quality(Some(70), Some("92")), Ok(70));
+        assert!(resolve_jpeg_quality(None, Some("40")).is_err());
+        assert_eq!(resolve_active_monitor_only(None, None), Ok(true));
+        assert_eq!(resolve_active_monitor_only(None, Some("false")), Ok(false));
+        assert_eq!(resolve_active_monitor_only(None, Some("0")), Ok(false));
+        assert_eq!(resolve_active_monitor_only(Some(true), Some("false")), Ok(true));
+        assert!(resolve_active_monitor_only(None, Some("invalid")).is_err());
         let (rest, flags) = take_linux_flags(s(&["--fake"])).unwrap();
         assert_eq!(rest, s(&["--fake"]));
         assert_eq!(flags, LinuxFlags::default());
+        assert!(JPEG_QUALITY_USAGE.contains("--jpeg-quality"));
+        assert!(ACTIVE_MONITOR_ONLY_USAGE.contains("--active-monitor-only"));
         assert!(EVENTS_JSON_USAGE.contains("--events-json"));
         assert!(CONFIRM_STDIN_USAGE.contains("--confirm-stdin"));
         assert!(DRIVE_CONSENT_USAGE.contains("--drive-consent"));
@@ -1247,7 +1389,7 @@ mod tests {
         pixels::set_frame_width(1280);
         let canvas = pixels::Canvas::black(1920, 1080);
         let fitted = canvas.fit_width(pixels::frame_width());
-        assert_eq!((fitted.width, fitted.height), (960, 540), "a whole factor: 1920 / 2");
+        assert_eq!((fitted.width, fitted.height), (1280, 720), "exact bilinear resize");
         pixels::set_frame_width(before);
     }
 

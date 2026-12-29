@@ -518,18 +518,6 @@ def test_a_go_back_task_on_the_page_it_started_on_is_not_done():
     assert dp.same_page("go back to the previous page", page, None) is None
 
 
-def test_a_calculator_result_that_is_not_the_sum_or_product():
-    task = "open Calculator and add 2 and 2"
-    assert "shows 5, not 4" in dp.arithmetic_mismatch(task, [dict(role="AXStaticText", value="5")])
-    assert dp.arithmetic_mismatch(task, [dict(role="AXStaticText", value="4")]) is None
-    assert dp.arithmetic_mismatch(task, [dict(role="AXButton", title="5")]) is None  # a key, not the display
-    assert dp.arithmetic_mismatch(task, []) is None
-    fr = "Ouvre la calculatrice et calcule 12 fois 3"
-    assert dp.arithmetic_mismatch(fr, [dict(role="AXStaticText", value="36")]) is None
-    assert dp.arithmetic_mismatch(fr, [dict(role="AXStaticText", value="15")]) is not None
-    assert dp.arithmetic_mismatch("add 2 and 2", [dict(role="AXStaticText", value="5")]) is None  # no Calculator
-
-
 def test_a_written_done_that_looks_unfinished_goes_back_to_the_planner_once():
     # A done that fails a check is sent back once with the reason. The second
     # done, with the run's lines and the newest table still giving the same

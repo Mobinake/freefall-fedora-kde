@@ -44,6 +44,14 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Active captured monitor rectangle `[x, y, w, h]` in global coordinates
+    /// for the most recent `grab`, when cropped from a multi-monitor desktop.
+    fn last_monitor_rect(&self) -> Option<[i64; 4]> {
+        None
+    }
+    /// Pass the last executed click `(global_xy, timestamp)` so capture
+    /// backends can draw a subtle feedback ring for spatial self-correction.
+    fn set_last_click(&mut self, _click: Option<([f64; 2], std::time::Instant)>) {}
 }
 
 #[derive(Debug, Clone, PartialEq)]

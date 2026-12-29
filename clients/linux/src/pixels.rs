@@ -132,37 +132,130 @@ impl Canvas {
         n * (y2 - y1) as usize
     }
 
-    /// Box-average down by an integer factor so the width is at most `max_w`.
+    /// Resize with pixel-center bilinear interpolation preserving aspect ratio
+    /// when wider than `max_w`.
     pub fn fit_width(self, max_w: u32) -> Canvas {
-        if self.width <= max_w || max_w == 0 {
+        if self.width <= max_w || max_w == 0 || self.width == 0 || self.height == 0 {
             return self;
         }
-        let k = self.width.div_ceil(max_w) as usize;
-        let (w, h) = (self.width as usize / k, self.height as usize / k);
-        let mut rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0u32; 3];
-                for yy in 0..k {
-                    let row = (y * k + yy) * self.width as usize;
-                    for xx in 0..k {
-                        let p = (row + x * k + xx) * 3;
-                        for (s, v) in sum.iter_mut().zip(&self.rgb[p..p + 3]) {
-                            *s += *v as u32;
-                        }
-                    }
-                }
-                let d = (y * w + x) * 3;
-                for (out, s) in rgb[d..d + 3].iter_mut().zip(sum) {
-                    *out = (s / (k * k) as u32) as u8;
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        let dst_w = max_w as usize;
+        let dst_h = ((self.height as f64 * (max_w as f64 / self.width as f64)).round() as usize).max(1);
+        let scale_x = src_w as f64 / dst_w as f64;
+        let scale_y = src_h as f64 / dst_h as f64;
+        let max_sx = (src_w - 1) as f64;
+        let max_sy = (src_h - 1) as f64;
+        let mut rgb = vec![0u8; dst_w * dst_h * 3];
+        for y in 0..dst_h {
+            let sy = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let fy = sy - y0 as f64;
+            let wy0 = 1.0 - fy;
+            for x in 0..dst_w {
+                let sx = ((x as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let fx = sx - x0 as f64;
+                let wx0 = 1.0 - fx;
+                let p00 = (y0 * src_w + x0) * 3;
+                let p10 = (y0 * src_w + x1) * 3;
+                let p01 = (y1 * src_w + x0) * 3;
+                let p11 = (y1 * src_w + x1) * 3;
+                let d = (y * dst_w + x) * 3;
+                for c in 0..3 {
+                    let top = self.rgb[p00 + c] as f64 * wx0 + self.rgb[p10 + c] as f64 * fx;
+                    let bot = self.rgb[p01 + c] as f64 * wx0 + self.rgb[p11 + c] as f64 * fx;
+                    rgb[d + c] = (top * wy0 + bot * fy).round().clamp(0.0, 255.0) as u8;
                 }
             }
         }
         Canvas {
-            width: w as u32,
-            height: h as u32,
+            width: dst_w as u32,
+            height: dst_h as u32,
             rgb,
         }
+    }
+
+    /// Extract a sub-rectangle `[x, y, w, h]` in canvas pixels onto a new canvas.
+    pub fn crop(&self, rect: [i64; 4]) -> Canvas {
+        let w = rect[2].max(1) as u32;
+        let h = rect[3].max(1) as u32;
+        let mut out = Canvas::black(w, h);
+        out.paste(
+            &self.rgb,
+            self.width,
+            self.height,
+            -rect[0],
+            -rect[1],
+            [0, 0, w as i64, h as i64],
+        );
+        out
+    }
+
+    /// Blend a subtle semitransparent ring centered at `(cx, cy)` in canvas
+    /// pixels so the model can see where the last click landed. Returns the
+    /// number of blended pixels.
+    pub fn draw_last_click_ring(&mut self, cx: f64, cy: f64) -> usize {
+        if !cx.is_finite() || !cy.is_finite() || self.width == 0 || self.height == 0 {
+            return 0;
+        }
+        const RADIUS: f64 = 14.0;
+        const HALF_STROKE: f64 = 1.5;
+        const FEATHER: f64 = 1.0;
+        const PEAK_ALPHA: f64 = 0.45;
+        const COLOR: [f64; 3] = [255.0, 68.0, 58.0];
+        let reach = RADIUS + HALF_STROKE + FEATHER;
+        let x0 = ((cx - reach).floor().max(0.0) as usize).min(self.width as usize);
+        let y0 = ((cy - reach).floor().max(0.0) as usize).min(self.height as usize);
+        let x1 = ((cx + reach).ceil().max(0.0) as usize).min(self.width as usize);
+        let y1 = ((cy + reach).ceil().max(0.0) as usize).min(self.height as usize);
+        let mut touched = 0usize;
+        for y in y0..y1 {
+            let dy = (y as f64 + 0.5) - cy;
+            for x in x0..x1 {
+                let dx = (x as f64 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let edge = (dist - RADIUS).abs() - HALF_STROKE;
+                if edge >= FEATHER {
+                    continue;
+                }
+                let coverage = if edge <= 0.0 { 1.0 } else { 1.0 - edge / FEATHER };
+                let alpha = PEAK_ALPHA * coverage;
+                let inv = 1.0 - alpha;
+                let idx = (y * self.width as usize + x) * 3;
+                for (c, &tint) in COLOR.iter().enumerate() {
+                    let base = self.rgb[idx + c] as f64;
+                    self.rgb[idx + c] = (base * inv + tint * alpha).round().clamp(0.0, 255.0) as u8;
+                }
+                touched += 1;
+            }
+        }
+        touched
+    }
+
+    /// Draw the subtle last-click feedback ring if `last_click` occurred less
+    /// than [`LAST_CLICK_RING_TTL`] before `now`, mapping global coordinates
+    /// into this canvas's `region`.
+    pub fn draw_last_click_ring_global(
+        &mut self,
+        last_click: Option<([f64; 2], std::time::Instant)>,
+        region: [f64; 4],
+        now: std::time::Instant,
+    ) -> usize {
+        let Some(([gx, gy], at)) = last_click else {
+            return 0;
+        };
+        if now.saturating_duration_since(at) >= LAST_CLICK_RING_TTL || region[2] <= 0.0 || region[3] <= 0.0 {
+            return 0;
+        }
+        let cx = (gx - region[0]) * self.width as f64 / region[2];
+        let cy = (gy - region[1]) * self.height as f64 / region[3];
+        if cx < 0.0 || cy < 0.0 || cx >= self.width as f64 || cy >= self.height as f64 {
+            return 0;
+        }
+        self.draw_last_click_ring(cx, cy)
     }
 
     pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
@@ -241,8 +334,8 @@ pub const MAX_FRAME_WIDTH: u32 = 1920;
 
 /// The width cap this run uses: MAX_FRAME_WIDTH, or `--max-width N`. A slow
 /// model on this computer answers much sooner with smaller screenshots
-/// (public #1225). `Canvas::fit_width` scales by a whole factor, so 1280 on a
-/// 1920-wide screen sends 960 px.
+/// (public #1225). `Canvas::fit_width` uses exact bilinear interpolation to
+/// preserve aspect ratio.
 static FRAME_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(MAX_FRAME_WIDTH);
 
 pub fn frame_width() -> u32 {
@@ -252,7 +345,37 @@ pub fn frame_width() -> u32 {
 pub fn set_frame_width(width: u32) {
     FRAME_WIDTH.store(width, std::sync::atomic::Ordering::Relaxed);
 }
-pub const JPEG_QUALITY: u8 = 70;
+
+/// Default JPEG encoding quality (higher preserves small UI text for VLMs).
+pub const JPEG_QUALITY: u8 = 85;
+pub const JPEG_QUALITY_MIN: u8 = 50;
+pub const JPEG_QUALITY_MAX: u8 = 95;
+
+static CURRENT_JPEG_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(JPEG_QUALITY);
+
+pub fn jpeg_quality() -> u8 {
+    CURRENT_JPEG_QUALITY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_jpeg_quality(quality: u8) {
+    let clamped = quality.clamp(JPEG_QUALITY_MIN, JPEG_QUALITY_MAX);
+    CURRENT_JPEG_QUALITY.store(clamped, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether full-screen capture crops combined multi-monitor desktops to the
+/// active monitor (default `true`).
+static ACTIVE_MONITOR_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn active_monitor_only() -> bool {
+    ACTIVE_MONITOR_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_active_monitor_only(enabled: bool) {
+    ACTIVE_MONITOR_ONLY.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Maximum age for drawing the subtle last-click feedback ring.
+pub const LAST_CLICK_RING_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests {
@@ -395,6 +518,75 @@ mod tests {
         assert_eq!(
             to_canvas([110.0, 120.0, 50.0, 40.0], [100.0, 100.0, 200.0, 100.0], [400, 200]),
             [20, 40, 100, 80]
+        );
+    }
+
+    #[test]
+    fn fit_width_bilinear_preserves_aspect_ratio_and_exact_sizes() {
+        let hd = Canvas::black(1920, 1080);
+        let kept = hd.fit_width(1920);
+        assert_eq!((kept.width, kept.height), (1920, 1080));
+
+        let qhd = Canvas::black(2560, 1440);
+        let scaled = qhd.fit_width(1920);
+        assert_eq!((scaled.width, scaled.height), (1920, 1080));
+
+        let smaller = Canvas::black(1920, 1080).fit_width(1280);
+        assert_eq!((smaller.width, smaller.height), (1280, 720));
+
+        // 4x1 horizontal ramp [0, 100, 200, 255] resized to 2x1 interpolates pairs.
+        let ramp = Canvas {
+            width: 4,
+            height: 1,
+            rgb: vec![0, 0, 0, 100, 100, 100, 200, 200, 200, 255, 255, 255],
+        };
+        let out = ramp.fit_width(2);
+        assert_eq!((out.width, out.height), (2, 1));
+        assert_eq!(out.rgb, vec![50, 50, 50, 228, 228, 228]);
+    }
+
+    #[test]
+    fn jpeg_quality_defaults_to_85_and_clamps() {
+        assert_eq!(JPEG_QUALITY, 85);
+        let before = jpeg_quality();
+        set_jpeg_quality(10);
+        assert_eq!(jpeg_quality(), 50);
+        set_jpeg_quality(99);
+        assert_eq!(jpeg_quality(), 95);
+        set_jpeg_quality(78);
+        assert_eq!(jpeg_quality(), 78);
+        set_jpeg_quality(before);
+    }
+
+    #[test]
+    fn draw_last_click_ring_blends_subtly_and_respects_ttl_and_bounds() {
+        let mut c = Canvas {
+            width: 64,
+            height: 64,
+            rgb: vec![20u8; 64 * 64 * 3],
+        };
+        let touched = c.draw_last_click_ring(32.0, 32.0);
+        assert!(touched > 0);
+        // Center stays untouched so target glyphs remain legible.
+        let center = (32 * 64 + 32) * 3;
+        assert_eq!(&c.rgb[center..center + 3], &[20, 20, 20]);
+        // Pixel on the ring (dx=14, dy=0) shifts toward red while staying semitransparent.
+        let rim = (32 * 64 + 46) * 3;
+        assert!(c.rgb[rim] > 100 && c.rgb[rim] < 200, "r={}", c.rgb[rim]);
+        assert!(c.rgb[rim + 1] > 20 && c.rgb[rim + 1] < 80, "g={}", c.rgb[rim + 1]);
+
+        let mut expired = Canvas::black(64, 64);
+        let now = std::time::Instant::now();
+        let old = now - std::time::Duration::from_secs(11);
+        assert_eq!(
+            expired.draw_last_click_ring_global(Some(([32.0, 32.0], old)), [0.0, 0.0, 64.0, 64.0], now),
+            0
+        );
+        let fresh = now - std::time::Duration::from_secs(2);
+        assert!(expired.draw_last_click_ring_global(Some(([1952.0, 32.0], fresh)), [1920.0, 0.0, 64.0, 64.0], now) > 0);
+        assert_eq!(
+            expired.draw_last_click_ring_global(Some(([10.0, 10.0], fresh)), [1920.0, 0.0, 64.0, 64.0], now),
+            0
         );
     }
 }

@@ -28,6 +28,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::display;
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
@@ -381,6 +382,12 @@ pub struct X11Capture {
     /// Which redirected frames hold only their app's own pixels.
     paint: RefCell<PaintTracker>,
     private_ok: bool,
+    /// Active monitor rect `[x, y, w, h]` when the most recent grab selected a
+    /// monitor from a multi-monitor desktop.
+    last_monitor_rect: Option<[i64; 4]>,
+    /// Last executed click `(global_xy, timestamp)` for subtle feedback ring.
+    last_click: Option<([f64; 2], Instant)>,
+    warned_monitor_fallback: bool,
 }
 
 impl X11Capture {
@@ -408,6 +415,9 @@ impl X11Capture {
             redirected: RefCell::new(HashMap::new()),
             paint: RefCell::new(PaintTracker::default()),
             private_ok,
+            last_monitor_rect: None,
+            last_click: None,
+            warned_monitor_fallback: false,
         })
     }
 
@@ -640,17 +650,66 @@ impl Capture for X11Capture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let (mut canvas, owner) = self.grab_canvas(display, plan)?;
+        let mut effective_plan = plan.clone();
+        let mut cropped_monitor = None;
+        if plan.keep.is_none() && pixels::active_monitor_only() {
+            let monitors = self.x.monitors();
+            let combined = display::is_combined_desktop(plan.region[2], plan.region[3]);
+            if monitors.len() > 1 || combined {
+                let cursor = self.x.pointer().ok().map(|(cx, cy)| [cx as f64, cy as f64]);
+                let bounds = display::union_bounds(&monitors).unwrap_or(plan.region);
+                let selected = if monitors.len() > 1 {
+                    display::select_active_monitor(bounds, &monitors, cursor, None)
+                } else {
+                    None
+                };
+                match selected {
+                    Some(mon) => {
+                        effective_plan.region = mon;
+                        cropped_monitor = Some(display::rect_to_i64(mon));
+                        self.warned_monitor_fallback = false;
+                    }
+                    None if combined && !self.warned_monitor_fallback => {
+                        self.warned_monitor_fallback = true;
+                        eprintln!(
+                            "warning: active-monitor-only could not determine active monitor for {}x{} desktop; falling back to full frame",
+                            plan.region[2].round(),
+                            plan.region[3].round()
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        self.last_monitor_rect = cropped_monitor;
+
+        let (mut canvas, owner) = self.grab_canvas(display, &effective_plan)?;
         // Password manager windows, before scaling and JPEG.
-        let hide = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
-        black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
-        let canvas = canvas.fit_width(pixels::frame_width());
+        let hide = effective_plan.hidden_after_grab(|| self.password_manager_windows_for(effective_plan.target_pid));
+        black_out(
+            &mut canvas.rgb,
+            canvas.width,
+            canvas.height,
+            3,
+            effective_plan.region,
+            &hide,
+        );
+        let mut canvas = canvas.fit_width(pixels::frame_width());
+        canvas.draw_last_click_ring_global(self.last_click, effective_plan.region, Instant::now());
         Ok(Frame {
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
+            jpeg: canvas.jpeg(pixels::jpeg_quality())?,
             width: canvas.width,
             height: canvas.height,
             owner,
         })
+    }
+
+    fn last_monitor_rect(&self) -> Option<[i64; 4]> {
+        self.last_monitor_rect
+    }
+
+    fn set_last_click(&mut self, click: Option<([f64; 2], Instant)>) {
+        self.last_click = click;
     }
 }
 

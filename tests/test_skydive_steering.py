@@ -307,9 +307,8 @@ def test_session_input_text_append_steer_rejects_replay():
 
 def test_linux_prompt_includes_open_when_capability_advertised():
     p = system_prompt(platform="linux", app_client=True, can_open=True)
-    assert 'open "Telegram"' in p
-    assert 'open "Brave"' in p
-    assert 'open "https://renfe.es"' in p
+    assert 'open "Name"' in p
+    assert 'open "https://..."' in p
     assert 'open "https://example.com"' in p
     for shortcut in ("ctrl+l", "ctrl+t", "ctrl+w", "ctrl+c", "ctrl+v", "ctrl+z", "alt+tab"):
         assert shortcut in p, shortcut
@@ -319,12 +318,12 @@ def test_linux_prompt_includes_open_when_capability_advertised():
 
 def test_linux_prompt_omits_open_without_capability():
     p = system_prompt(platform="linux", app_client=True, can_open=False)
-    assert 'open "Telegram"' not in p
+    assert 'open "Name"' not in p
 
 
 def test_macos_prompt_unchanged_with_app_client():
     mac = system_prompt(platform="macos", app_client=True, can_open=False)
-    assert 'open "Safari"' in mac
+    assert 'open "Name"' in mac
     assert 'open "https://example.com"' in mac
     assert 'open "Telegram"' not in mac
 

@@ -243,6 +243,10 @@ pub struct FrameMeta {
     /// showing it, even when the frame arrives before the acknowledgement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub captured: Option<f64>,
+    /// Active captured monitor rectangle `[x, y, w, h]` in global coordinates
+    /// when a combined multi-monitor desktop was cropped to one monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_rect: Option<[i64; 4]>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
