@@ -276,6 +276,9 @@ pub trait Source {
     fn grab_focus(&mut self, obj: &ObjRef) -> Result<(), String>;
     /// EditableText.InsertText at the caret (the end when there is none).
     fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
+    /// Hint that subsequent calls belong to a bounded walk so D-Bus sources can
+    /// apply a shorter per-call timeout without affecting normal calls.
+    fn set_walk_timeout(&mut self, _timeout: Option<std::time::Duration>) {}
 }
 
 pub const MAX_NODES: usize = 3000;
@@ -338,6 +341,137 @@ pub fn to_frame(e: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
         (e[2] as f64 * sx).round() as i64,
         (e[3] as f64 * sy).round() as i64,
     ]
+}
+
+fn valid_positive_rect_f64(r: [f64; 4]) -> bool {
+    r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0
+}
+
+fn rects_intersect_f64(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] + a[2] > b[0] && a[0] < b[0] + b[2] && a[1] + a[3] > b[1] && a[1] < b[1] + b[3]
+}
+
+/// Wayland/HiDPI coordinate correction derived by crossing the window root's
+/// AT-SPI `GetExtents` reply with KWin `frameGeometry` and monitor scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExtentCorrection {
+    pub offset_x: f64,
+    pub offset_y: f64,
+    /// Divisor converting AT-SPI units into compositor logical units.
+    pub scale: f64,
+    /// Validated KWin window geometry `[x, y, w, h]` in logical coordinates.
+    pub window_bounds: Option<[f64; 4]>,
+}
+
+impl Default for ExtentCorrection {
+    fn default() -> Self {
+        Self {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale: 1.0,
+            window_bounds: None,
+        }
+    }
+}
+
+impl ExtentCorrection {
+    /// Build a correction from the root window's AT-SPI extents, KWin
+    /// `frameGeometry` (compositor logical coordinates), and monitor scale.
+    pub fn from_kwin(root_extents: Option<[i32; 4]>, frame_geometry: Option<[f64; 4]>, monitor_scale: f64) -> Self {
+        let Some(geom) = frame_geometry.filter(|g| valid_positive_rect_f64(*g)) else {
+            return Self::default();
+        };
+        let [wx, wy, ww, wh] = geom;
+        let mon_scale = if monitor_scale.is_finite() && monitor_scale > 0.0 {
+            monitor_scale
+        } else {
+            1.0
+        };
+        let mut scale = 1.0;
+        let mut offset_x = 0.0;
+        let mut offset_y = 0.0;
+
+        if let Some([rx, ry, rw, rh]) = root_extents {
+            // why: HiDPI XWayland/Qt/Chromium bridges may emit physical pixel
+            // extents (~scale * frameGeometry); match ratio against monitor
+            // scale before dividing so logical Wayland clients stay 1:1.
+            if mon_scale > 1.01 && rw > 0 && rh > 0 {
+                let ratio_x = rw as f64 / ww;
+                let ratio_y = rh as f64 / wh;
+                let err_scaled = (ratio_x - mon_scale).abs().max((ratio_y - mon_scale).abs());
+                let err_logical = (ratio_x - 1.0).abs().max((ratio_y - 1.0).abs());
+                if err_scaled <= mon_scale * 0.25 && err_scaled < err_logical {
+                    scale = mon_scale;
+                }
+            }
+            // why: native Wayland windows cannot observe their global screen
+            // origin and report (0, 0) in AT-SPI GetExtents while KWin places
+            // frameGeometry at (wx, wy).
+            if rx == 0 && ry == 0 && (wx.abs() > 1.0 || wy.abs() > 1.0) {
+                offset_x = wx;
+                offset_y = wy;
+            }
+        }
+
+        Self {
+            offset_x,
+            offset_y,
+            scale,
+            window_bounds: Some(geom),
+        }
+    }
+
+    /// Convert raw AT-SPI extents into compositor logical coordinates,
+    /// returning `None` for degenerate or out-of-window rects.
+    pub fn to_logical(&self, raw: [i32; 4]) -> Option<[f64; 4]> {
+        if raw[2] <= 0 || raw[3] <= 0 || !self.scale.is_finite() || self.scale <= 0.0 {
+            return None;
+        }
+        let logical = [
+            raw[0] as f64 / self.scale + self.offset_x,
+            raw[1] as f64 / self.scale + self.offset_y,
+            raw[2] as f64 / self.scale,
+            raw[3] as f64 / self.scale,
+        ];
+        if !valid_positive_rect_f64(logical) {
+            return None;
+        }
+        if let Some(bounds) = self.window_bounds
+            && !rects_intersect_f64(logical, bounds)
+        {
+            return None;
+        }
+        Some(logical)
+    }
+
+    /// Convert raw AT-SPI extents into frame pixel coordinates, returning
+    /// `[0, 0, 0, 0]` when degenerate or outside the window / capture region.
+    pub fn to_frame(&self, raw: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
+        if frame[0] == 0 || frame[1] == 0 || !valid_positive_rect_f64(region) {
+            return [0, 0, 0, 0];
+        }
+        let Some(logical) = self.to_logical(raw) else {
+            return [0, 0, 0, 0];
+        };
+        if !rects_intersect_f64(logical, region) {
+            return [0, 0, 0, 0];
+        }
+        let sx = frame[0] as f64 / region[2];
+        let sy = frame[1] as f64 / region[3];
+        let r = [
+            ((logical[0] - region[0]) * sx).round() as i64,
+            ((logical[1] - region[1]) * sy).round() as i64,
+            (logical[2] * sx).round() as i64,
+            (logical[3] * sy).round() as i64,
+        ];
+        if r[2] <= 0 || r[3] <= 0 {
+            return [0, 0, 0, 0];
+        }
+        if r[0] + r[2] <= 0 || r[1] + r[3] <= 0 || r[0] >= frame[0] as i64 || r[1] >= frame[1] as i64 {
+            return [0, 0, 0, 0];
+        }
+        r
+    }
 }
 
 /// The bound target's application roots: only connections whose pid is the
@@ -1177,5 +1311,46 @@ pub mod tests {
         assert!(listed.iter().all(|l| l.rect[2] > 0 && l.rect[3] > 0));
         let child = table.iter().find(|e| e.title.as_deref() == Some("RealChild")).unwrap();
         assert_eq!([child.x, child.y, child.w, child.h], [40, 150, 80, 28]);
+    }
+
+    #[test]
+    fn extent_correction_handles_wayland_offset_hidpi_and_invalid_bounds() {
+        let region = [0.0, 0.0, 1920.0, 1080.0];
+        let frame = [1920, 1080];
+
+        // Native Wayland window-relative logical coords: root origin is (0, 0) while KWin is at (400, 200).
+        let corr = ExtentCorrection::from_kwin(Some([0, 0, 800, 600]), Some([400.0, 200.0, 800.0, 600.0]), 1.5);
+        assert_eq!(corr.scale, 1.0);
+        assert_eq!((corr.offset_x, corr.offset_y), (400.0, 200.0));
+        assert_eq!(corr.to_frame([50, 100, 120, 40], region, frame), [450, 300, 120, 40]);
+
+        // HiDPI physical window-relative coords (scale 1.5x): root size is 1200x900 vs KWin 800x600.
+        let corr_hidpi = ExtentCorrection::from_kwin(Some([0, 0, 1200, 900]), Some([400.0, 200.0, 800.0, 600.0]), 1.5);
+        assert_eq!(corr_hidpi.scale, 1.5);
+        assert_eq!((corr_hidpi.offset_x, corr_hidpi.offset_y), (400.0, 200.0));
+        assert_eq!(
+            corr_hidpi.to_frame([75, 150, 180, 60], region, frame),
+            [450, 300, 120, 40]
+        );
+
+        // HiDPI physical global coords (scale 2.0x): root origin is non-zero, so no offset is added.
+        let corr_global_2x =
+            ExtentCorrection::from_kwin(Some([800, 400, 1600, 1200]), Some([400.0, 200.0, 800.0, 600.0]), 2.0);
+        assert_eq!(corr_global_2x.scale, 2.0);
+        assert_eq!((corr_global_2x.offset_x, corr_global_2x.offset_y), (0.0, 0.0));
+        assert_eq!(
+            corr_global_2x.to_frame([900, 600, 240, 80], region, frame),
+            [450, 300, 120, 40]
+        );
+
+        // Degenerate, negative, and out-of-window / out-of-region extents collapse cleanly to [0, 0, 0, 0].
+        assert_eq!(corr.to_frame([0, 0, 0, 0], region, frame), [0, 0, 0, 0]);
+        assert_eq!(corr.to_frame([50, 50, -10, 20], region, frame), [0, 0, 0, 0]);
+        assert_eq!(corr.to_frame([900, 100, 50, 20], region, frame), [0, 0, 0, 0]);
+        let small_region = [0.0, 0.0, 400.0, 300.0];
+        assert_eq!(
+            corr.to_frame([50, 100, 120, 40], small_region, [400, 300]),
+            [0, 0, 0, 0]
+        );
     }
 }

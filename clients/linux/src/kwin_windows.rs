@@ -31,6 +31,8 @@ pub struct KWinWindow {
     pub pid: Option<u32>,
     /// Whether this window is currently focused/active in KWin.
     pub active: bool,
+    /// Output scale factor of the screen hosting this window, when reported.
+    pub scale: Option<f64>,
 }
 
 /// Whether `w` belongs to a password manager or system keyring dialog.
@@ -353,6 +355,7 @@ impl<'a> JsonParser<'a> {
         let mut rect = [0.0; 4];
         let mut pid = None;
         let mut active = false;
+        let mut scale = None;
         self.skip_ws();
         if self.peek() != Some(b'}') {
             loop {
@@ -375,6 +378,16 @@ impl<'a> JsonParser<'a> {
                         }
                     }
                     "active" => active = self.parse_bool()?,
+                    "scale" => {
+                        if self.bytes[self.pos..].starts_with(b"null") {
+                            self.pos += 4;
+                        } else {
+                            let v = self.parse_f64()?;
+                            if v.is_finite() && v > 0.0 {
+                                scale = Some(v);
+                            }
+                        }
+                    }
                     _ => self.skip_value()?,
                 }
                 self.skip_ws();
@@ -395,6 +408,7 @@ impl<'a> JsonParser<'a> {
             rect,
             pid,
             active,
+            scale,
         })
     }
 
@@ -688,7 +702,8 @@ mod linux_query {
             caption: String(w.caption || ""),
             rect: [Number(g.x || 0), Number(g.y || 0), Number(g.width || 0), Number(g.height || 0)],
             pid: (typeof w.pid === "number" && w.pid > 0) ? Math.floor(w.pid) : null,
-            active: (aw && w === aw) ? true : false
+            active: (aw && w === aw) ? true : false,
+            scale: (w.output && typeof w.output.scale === "number" && w.output.scale > 0) ? Number(w.output.scale) : null
         }});
     }}
     callDBus("{dest}", "{REPORT_PATH}", "{REPORT_IFACE}", "Report", JSON.stringify({{stacked: stacked, windows: out}}));
@@ -871,6 +886,7 @@ mod linux_query {
                     rect,
                     pid: None,
                     active: false,
+                    scale: None,
                 });
             }
         }
@@ -1127,6 +1143,7 @@ mod tests {
             rect,
             pid: None,
             active: false,
+            scale: None,
         }
     }
 
@@ -1189,8 +1206,8 @@ mod tests {
         let raw = r#"{
             "stacked": true,
             "windows": [
-                {"resourceClass": "kwalletd6", "caption": "KDE \"Wallet\"\nPrompt", "rect": [10.5, 20, 300.25, 200], "pid": 4242, "active": false},
-                {"resourceClass": "org.kde.konsole", "caption": "Shell \u00e1", "rect": [0, 0, 800, 600], "pid": null, "active": true, "extra": {"ignored": [1, 2]}}
+                {"resourceClass": "kwalletd6", "caption": "KDE \"Wallet\"\nPrompt", "rect": [10.5, 20, 300.25, 200], "pid": 4242, "active": false, "scale": 1.5},
+                {"resourceClass": "org.kde.konsole", "caption": "Shell \u00e1", "rect": [0, 0, 800, 600], "pid": null, "active": true, "scale": null, "extra": {"ignored": [1, 2]}}
             ]
         }"#;
         let (windows, stacked) = parse_kwin_json(raw).unwrap();
@@ -1201,9 +1218,11 @@ mod tests {
         assert_eq!(windows[0].rect, [10.5, 20.0, 300.25, 200.0]);
         assert_eq!(windows[0].pid, Some(4242));
         assert!(!windows[0].active);
+        assert_eq!(windows[0].scale, Some(1.5));
         assert_eq!(windows[1].caption, "Shell \u{00e1}");
         assert_eq!(windows[1].pid, None);
         assert!(windows[1].active);
+        assert_eq!(windows[1].scale, None);
     }
 
     #[test]

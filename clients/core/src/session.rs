@@ -530,6 +530,21 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
+fn parse_ax_point_query(env: &Envelope) -> Option<([i64; 2], Option<u32>)> {
+    let arr = env.data.get("point")?.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let x = arr[0].as_i64()?;
+    let y = arr[1].as_i64()?;
+    let frame_seq = env
+        .data
+        .get("frame_seq")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    Some(([x, y], frame_seq))
+}
+
 fn rects_overlap(a: [i64; 4], b: [i64; 4]) -> bool {
     if a[2] <= 0 || a[3] <= 0 || b[2] <= 0 || b[3] <= 0 {
         return false;
@@ -679,7 +694,7 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
-type ActiveTableCache = (String, Vec<AxElement>, Vec<AxElement>, [u32; 2]);
+type ActiveTableCache = (String, Vec<AxElement>, Vec<AxElement>, [u32; 2], bool);
 
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
@@ -888,6 +903,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() || self.b.ax.supports_active_window_table() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target or active window
+        }
+        if self.b.ax.supports_hit_test() {
+            capabilities.push("ax.hit".to_string());
         }
         if target_app.is_none() && self.b.input.supports_open() {
             capabilities.push("open".to_string());
@@ -1190,13 +1208,21 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_active_window_table(&mut self, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let Ok(Some((binding, app_name, tree))) = self.b.ax.active_window_tree(region, size) else {
+        let Ok(Some(active)) = self.b.ax.active_window_tree(region, size) else {
             return Ok(());
         };
         let read_t = Some(self.now());
-        let (elements, truncated) = privacy::element_table(&tree, binding, size);
-        let offscreen = privacy::gate_table(&tree, binding, size, &elements);
-        if self.last_active_table.as_ref() == Some(&(app_name.clone(), elements.clone(), offscreen.clone(), size))
+        let (elements, table_truncated) = privacy::element_table(&active.nodes, active.binding, size);
+        let truncated = active.truncated || table_truncated;
+        let offscreen = privacy::gate_table(&active.nodes, active.binding, size, &elements);
+        if self.last_active_table.as_ref()
+            == Some(&(
+                active.app_name.clone(),
+                elements.clone(),
+                offscreen.clone(),
+                size,
+                truncated,
+            ))
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
@@ -1206,10 +1232,10 @@ impl<T: Transport> Client<T> {
                     table,
                     frame_seq: seq,
                     frame: size,
-                    app: Some(app_name),
+                    app: Some(active.app_name),
                     covered: None,
                     elements: None,
-                    truncated: None,
+                    truncated: truncated.then_some(true),
                     unchanged: Some(true),
                     offscreen: None,
                     read_t,
@@ -1222,14 +1248,20 @@ impl<T: Transport> Client<T> {
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_active_table = Some((app_name.clone(), elements.clone(), offscreen.clone(), size));
+        self.last_active_table = Some((
+            active.app_name.clone(),
+            elements.clone(),
+            offscreen.clone(),
+            size,
+            truncated,
+        ));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
                 table,
                 frame_seq: seq,
                 frame: size,
-                app: Some(app_name),
+                app: Some(active.app_name),
                 covered: None,
                 elements: Some(elements),
                 truncated: truncated.then_some(true),
@@ -1317,8 +1349,51 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
+        if let BrainEvent::AxQuery(q) = &event
+            && let Ok(env) = serde_json::from_str::<Envelope>(&text)
+            && let Some((point, frame_seq)) = parse_ax_point_query(&env)
+        {
+            self.handle_ax_hit_query(&q.query_id, point, frame_seq)?;
+            return Ok(Some(event));
+        }
         self.handle(&event)?;
         Ok(Some(event))
+    }
+
+    fn handle_ax_hit_query(&mut self, query_id: &str, point: [i64; 2], frame_seq: Option<u32>) -> Result<(), String> {
+        let app = match &self.cfg.scope {
+            CaptureScope::Private { name, .. } => Some(name.clone()),
+            CaptureScope::FullScreen { .. } => None,
+        };
+        let mapping = match frame_seq {
+            Some(seq) => self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m),
+            None => self.frames.back().map(|(_, m)| *m),
+        };
+        let Some(m) = mapping else {
+            return self.send(
+                ev::AX_RESULT,
+                &json!({
+                    "query_id": query_id,
+                    "app": app,
+                    "elements": [],
+                }),
+            );
+        };
+        let hit = if self.b.ax.supports_hit_test() {
+            self.b.ax.hit_at(point, m.region, m.frame)
+        } else {
+            None
+        };
+        let mut payload = json!({
+            "query_id": query_id,
+            "app": app,
+            "elements": [],
+            "frame": m.frame,
+        });
+        if let Some(el) = hit {
+            payload["hit"] = serde_json::to_value(el).expect("AxElement serializes");
+        }
+        self.send(ev::AX_RESULT, &payload)
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -1934,14 +2009,22 @@ impl<T: Transport> Client<T> {
                     .into(),
             );
         }
-        let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
+        let read_back = if self.b.ax.verify_read_back(target, &current, m.region, m.frame) {
+            Some(json!({ "role": current.role, "title": current.title, "label": current.label }))
+        } else {
+            None
+        };
         if self.cfg.mode == Mode::DryRun {
             let verb = match action {
                 AxAction::Press => "press",
                 AxAction::Focus => "focus",
                 AxAction::Insert(_) => "insert",
             };
-            return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
+            let mut obs = json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")] });
+            if let Some(rb) = read_back {
+                obs["element"] = rb;
+            }
+            return Ok(obs);
         }
         // Focus moves to this element (or stays where it was if acting fails).
         self.clicked = None;
@@ -1958,12 +2041,20 @@ impl<T: Transport> Client<T> {
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
             self.record_action();
-            return Ok(json!({ "via": via, "element": read_back }));
+            let mut obs = json!({ "via": via });
+            if let Some(rb) = read_back {
+                obs["element"] = rb;
+            }
+            return Ok(obs);
         }
         let via = self.b.ax.act(target, &current, &action)?;
         self.secure_focus = secure;
         self.record_action();
-        Ok(json!({ "via": via, "element": read_back }))
+        let mut obs = json!({ "via": via });
+        if let Some(rb) = read_back {
+            obs["element"] = rb;
+        }
+        Ok(obs)
     }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the
@@ -3186,7 +3277,7 @@ mod tests {
                 &mut self,
                 _region: [f64; 4],
                 _frame: [u32; 2],
-            ) -> Result<Option<(TargetBinding, String, Vec<AxNode>)>, String> {
+            ) -> Result<Option<crate::backend::ActiveWindowTree>, String> {
                 let binding = TargetBinding {
                     pid: 42,
                     start_time: 99,
@@ -3207,7 +3298,30 @@ mod tests {
                     }],
                     ..Default::default()
                 };
-                Ok(Some((binding, "Firefox".into(), vec![root])))
+                Ok(Some(crate::backend::ActiveWindowTree {
+                    binding,
+                    app_name: "Firefox".into(),
+                    nodes: vec![root],
+                    truncated: true,
+                }))
+            }
+            fn supports_hit_test(&self) -> bool {
+                true
+            }
+            fn hit_at(&mut self, point: [i64; 2], _region: [f64; 4], _frame: [u32; 2]) -> Option<AxElement> {
+                if point == [120, 110] {
+                    Some(AxElement {
+                        role: "button".into(),
+                        title: Some("Settings".into()),
+                        x: 100,
+                        y: 100,
+                        w: 80,
+                        h: 32,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                }
             }
         }
 
@@ -3227,21 +3341,67 @@ mod tests {
         };
         let caps = create_msg["data"]["capabilities"].as_array().unwrap();
         assert!(caps.contains(&json!("ax.elements")));
+        assert!(caps.contains(&json!("ax.hit")));
 
         assert!(c.capture_once().unwrap());
-        // Drain binary frame + frame.meta, then verify ax.elements carries app name.
+        // Drain binary frame + frame.meta, then verify ax.elements carries app name and truncated flag.
         let mut saw_table = false;
         while let Ok(Some(msg)) = brain.recv(Duration::from_millis(10)) {
             if let Incoming::Text(t) = msg {
                 let v: Value = serde_json::from_str(&t).unwrap();
                 if v["type"] == ev::AX_ELEMENTS {
                     assert_eq!(v["data"]["app"], "Firefox");
+                    assert_eq!(v["data"]["truncated"], true);
                     assert_eq!(v["data"]["elements"].as_array().unwrap().len(), 1);
                     saw_table = true;
                 }
             }
         }
         assert!(saw_table);
+
+        // ax.query with point/frame_seq returns hit element when matched and omits hit otherwise.
+        brain
+            .send_text(
+                json!({
+                    "type": ev::AX_QUERY,
+                    "id": "q1",
+                    "session": "s_1",
+                    "ts": 1.0,
+                    "data": { "query_id": "ax_hit_1", "point": [120, 110], "frame_seq": 1 }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let hit_msg = match brain.recv(Duration::from_millis(50)).unwrap().unwrap() {
+            Incoming::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("expected ax.result, got {other:?}"),
+        };
+        assert_eq!(hit_msg["type"], ev::AX_RESULT);
+        assert_eq!(hit_msg["data"]["frame"], json!([1280, 800]));
+        assert_eq!(hit_msg["data"]["hit"]["role"], "button");
+        assert_eq!(hit_msg["data"]["hit"]["title"], "Settings");
+
+        brain
+            .send_text(
+                json!({
+                    "type": ev::AX_QUERY,
+                    "id": "q2",
+                    "session": "s_1",
+                    "ts": 1.0,
+                    "data": { "query_id": "ax_hit_2", "point": [10, 10], "frame_seq": 1 }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let miss_msg = match brain.recv(Duration::from_millis(50)).unwrap().unwrap() {
+            Incoming::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("expected ax.result, got {other:?}"),
+        };
+        assert_eq!(miss_msg["type"], ev::AX_RESULT);
+        assert_eq!(miss_msg["data"]["frame"], json!([1280, 800]));
+        assert!(miss_msg["data"].get("hit").is_none());
 
         // FullScreen mode MUST still refuse #N element lines with no_target_app.
         let cmd = WireCommand {

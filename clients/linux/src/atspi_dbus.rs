@@ -95,7 +95,12 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
 }
 
 pub struct DbusSource {
+    address: String,
     conn: Connection,
+    /// Optional secondary connection with a tight per-call timeout for
+    /// active-window walks so a single slow D-Bus peer cannot exceed budget.
+    walk_conn: Option<Connection>,
+    walk_timeout: Option<Duration>,
     walk_cache: HashMap<String, Option<HashMap<String, CachedNode>>>,
     walk_cache_at: Instant,
 }
@@ -134,10 +139,22 @@ impl DbusSource {
             .build()
             .map_err(e)?;
         Ok(DbusSource {
+            address,
             conn,
+            walk_conn: None,
+            walk_timeout: None,
             walk_cache: HashMap::new(),
             walk_cache_at: Instant::now(),
         })
+    }
+
+    fn active_conn(&self) -> &Connection {
+        if self.walk_timeout.is_some()
+            && let Some(ref wc) = self.walk_conn
+        {
+            return wc;
+        }
+        &self.conn
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -145,7 +162,7 @@ impl DbusSource {
         B: Serialize + DynamicType,
         R: DeserializeOwned + Type,
     {
-        self.conn
+        self.active_conn()
             .call_method(Some(dest), path, Some(iface), method, body)
             .map_err(e)?
             .body()
@@ -180,7 +197,7 @@ impl DbusSource {
 
     fn load_bus_cache(&self, bus: &str) -> Option<HashMap<String, CachedNode>> {
         let reply = self
-            .conn
+            .active_conn()
             .call_method(Some(bus), CACHE_PATH, Some(CACHE_IFACE), "GetItems", &())
             .ok()?;
         let body = reply.body();
@@ -368,6 +385,20 @@ impl Source for DbusSource {
             Ok(())
         } else {
             Err("bad_command: the field refused the text".into())
+        }
+    }
+
+    fn set_walk_timeout(&mut self, timeout: Option<Duration>) {
+        if let Some(t) = timeout {
+            let needs_rebuild = self.walk_conn.is_none() || self.walk_timeout != Some(t);
+            if needs_rebuild {
+                self.walk_conn = zbus::blocking::connection::Builder::address(self.address.as_str())
+                    .ok()
+                    .and_then(|b| b.method_timeout(t).build().ok());
+            }
+            self.walk_timeout = Some(t);
+        } else {
+            self.walk_timeout = None;
         }
     }
 }

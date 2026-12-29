@@ -71,6 +71,62 @@ pub fn filter_windows(windows: &[WmWindow]) -> Vec<WmWindow> {
         .collect()
 }
 
+/// Active foreground window metadata from the window manager, excluding
+/// password managers, keyrings, auth prompts, and Freefall itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveWindowHint {
+    pub pid: Option<u32>,
+    /// Compositor logical `[x, y, w, h]` (`frameGeometry`), when valid.
+    pub frame_geometry: Option<[f64; 4]>,
+    /// Output scale factor (defaults to `1.0` when unavailable).
+    pub scale: f64,
+}
+
+/// Tri-state lookup separating an excluded/own active window (which must fail
+/// closed and never fall back to scanning background apps) from an unavailable
+/// window manager (X11 or non-KDE session).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActiveWindowLookup {
+    Hint(ActiveWindowHint),
+    Excluded,
+    Unavailable,
+}
+
+fn valid_frame_geometry(rect: [f64; 4]) -> Option<[f64; 4]> {
+    (rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0).then_some(rect)
+}
+
+fn normalize_scale(scale: Option<f64>) -> f64 {
+    scale.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0)
+}
+
+/// Resolve the active foreground window hint from KWin windows, strictly
+/// excluding `own_pid` and restricted windows via [`is_excluded_window`].
+pub fn active_window_lookup_from(windows: &[KWinWindow], own_pid: u32) -> ActiveWindowLookup {
+    if windows.is_empty() {
+        return ActiveWindowLookup::Unavailable;
+    }
+    let Some(active) = windows.iter().find(|w| w.active) else {
+        return ActiveWindowLookup::Unavailable;
+    };
+    if active.pid == Some(own_pid) || is_excluded_window(&active.resource_class, &active.caption) {
+        return ActiveWindowLookup::Excluded;
+    }
+    ActiveWindowLookup::Hint(ActiveWindowHint {
+        pid: active.pid,
+        frame_geometry: valid_frame_geometry(active.rect),
+        scale: normalize_scale(active.scale),
+    })
+}
+
+/// Return the active window hint when allowed and available.
+pub fn active_window_hint_from(windows: &[KWinWindow], own_pid: u32) -> Option<ActiveWindowHint> {
+    match active_window_lookup_from(windows, own_pid) {
+        ActiveWindowLookup::Hint(hint) => Some(hint),
+        ActiveWindowLookup::Excluded | ActiveWindowLookup::Unavailable => None,
+    }
+}
+
 /// Return the active window state if and only if an active window exists and is
 /// not excluded.
 pub fn active_window_from(windows: &[WmWindow]) -> Option<ActiveWindowState> {
@@ -167,6 +223,16 @@ mod linux_wm {
 
     pub fn active_window() -> Option<ActiveWindowState> {
         active_window_from(&fetch_all_windows())
+    }
+
+    pub fn active_window_lookup(own_pid: u32) -> ActiveWindowLookup {
+        let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        if !kwin_windows::is_kde_desktop(xdg.as_deref(), wayland.as_deref()) {
+            return ActiveWindowLookup::Unavailable;
+        }
+        let wins = kwin_windows::query_all_windows();
+        active_window_lookup_from(&wins, own_pid)
     }
 
     fn value_to_f64(v: &Value<'_>) -> Option<f64> {
@@ -303,6 +369,29 @@ pub fn active_window() -> Option<ActiveWindowState> {
     }
 }
 
+/// Resolve the active foreground window hint for AT-SPI O(1) PID lookup and
+/// Wayland/HiDPI geometry correction, distinguishing excluded windows from an
+/// unavailable window manager.
+pub fn active_window_lookup(own_pid: u32) -> ActiveWindowLookup {
+    #[cfg(target_os = "linux")]
+    {
+        linux_wm::active_window_lookup(own_pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = own_pid;
+        ActiveWindowLookup::Unavailable
+    }
+}
+
+/// Return the active foreground window hint if available and allowed.
+pub fn active_window_hint(own_pid: u32) -> Option<ActiveWindowHint> {
+    match active_window_lookup(own_pid) {
+        ActiveWindowLookup::Hint(hint) => Some(hint),
+        ActiveWindowLookup::Excluded | ActiveWindowLookup::Unavailable => None,
+    }
+}
+
 /// Focus a matching non-excluded window via KWin `WindowsRunner`.
 pub fn focus_window(query: &str) -> Result<WmWindow, String> {
     #[cfg(target_os = "linux")]
@@ -410,6 +499,81 @@ mod tests {
             match_focus_target(&windows, "   ")
                 .unwrap_err()
                 .starts_with("bad_command:")
+        );
+    }
+
+    #[test]
+    fn active_window_lookup_excludes_own_pid_and_restricted_windows() {
+        let kwin = |class: &str, caption: &str, rect: [f64; 4], pid: Option<u32>, active: bool, scale: Option<f64>| {
+            KWinWindow {
+                resource_class: class.into(),
+                caption: caption.into(),
+                rect,
+                pid,
+                active,
+                scale,
+            }
+        };
+        assert_eq!(active_window_lookup_from(&[], 999), ActiveWindowLookup::Unavailable);
+        assert_eq!(
+            active_window_lookup_from(
+                &[kwin(
+                    "org.kde.kate",
+                    "Doc",
+                    [0.0, 0.0, 800.0, 600.0],
+                    Some(10),
+                    false,
+                    None
+                )],
+                999
+            ),
+            ActiveWindowLookup::Unavailable
+        );
+        assert_eq!(
+            active_window_lookup_from(
+                &[kwin(
+                    "freefall",
+                    "Freefall",
+                    [0.0, 0.0, 200.0, 50.0],
+                    Some(999),
+                    true,
+                    Some(1.5)
+                )],
+                999
+            ),
+            ActiveWindowLookup::Excluded
+        );
+        assert_eq!(
+            active_window_lookup_from(
+                &[kwin(
+                    "org.keepassxc.KeePassXC",
+                    "Vault",
+                    [0.0, 0.0, 500.0, 400.0],
+                    Some(10),
+                    true,
+                    Some(1.5)
+                )],
+                999
+            ),
+            ActiveWindowLookup::Excluded
+        );
+        assert_eq!(
+            active_window_lookup_from(
+                &[kwin(
+                    "org.kde.kate",
+                    "Doc",
+                    [120.0, 80.0, 800.0, 600.0],
+                    Some(42),
+                    true,
+                    Some(1.5)
+                )],
+                999
+            ),
+            ActiveWindowLookup::Hint(ActiveWindowHint {
+                pid: Some(42),
+                frame_geometry: Some([120.0, 80.0, 800.0, 600.0]),
+                scale: 1.5,
+            })
         );
     }
 }
