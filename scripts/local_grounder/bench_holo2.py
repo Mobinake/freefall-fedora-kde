@@ -39,6 +39,8 @@ DEFAULT_TIMEOUT_S = 4.0
 DEFAULT_COUNT = 10
 DEFAULT_WIDTH = 1920
 DEFAULT_HEIGHT = 1080
+DEFAULT_GROUNDER_MAX_WIDTH = 1280
+DEFAULT_GROUNDER_JPEG_QUALITY = 85
 
 _SYSTEM_PROMPT = (
     "You are a precise GUI grounding model. Given a screenshot and a target description, "
@@ -398,9 +400,30 @@ def generate_synthetic_samples(
     return samples
 
 
-def build_payload(sample: SyntheticSample, model: str) -> dict[str, Any]:
+def _prepare_jpeg(raw_jpeg: bytes, max_width: int, quality: int = DEFAULT_GROUNDER_JPEG_QUALITY) -> bytes:
+    """Downscale probe JPEG proportionally via Pillow LANCZOS when wider than max_width."""
+    if max_width <= 0:
+        return raw_jpeg
+    with Image.open(io.BytesIO(raw_jpeg)) as img:
+        w, h = img.size
+        if w <= max_width or w <= 0 or h <= 0:
+            return raw_jpeg
+        new_h = max(1, int(round(h * max_width / w)))
+        resized = img.convert("RGB").resize((max_width, new_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
+
+
+def build_payload(
+    sample: SyntheticSample,
+    model: str,
+    *,
+    grounder_max_width: int = DEFAULT_GROUNDER_MAX_WIDTH,
+) -> dict[str, Any]:
     """Build a strictly stateless OpenAI-compatible 2-message grounding payload."""
-    b64 = base64.b64encode(sample.path.read_bytes()).decode("ascii")
+    raw_jpeg = _prepare_jpeg(sample.path.read_bytes(), grounder_max_width)
+    b64 = base64.b64encode(raw_jpeg).decode("ascii")
     return {
         "model": model,
         "temperature": 0.0,
@@ -524,11 +547,12 @@ def _run_probes(
     url: str,
     model: str,
     timeout_s: float,
+    grounder_max_width: int = DEFAULT_GROUNDER_MAX_WIDTH,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     with httpx.Client(timeout=timeout_s) as client:
         for sample in samples:
-            payload = build_payload(sample, model)
+            payload = build_payload(sample, model, grounder_max_width=grounder_max_width)
             t0 = time.perf_counter()
             resp = client.post(url, json=payload)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -577,6 +601,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| --- | --- |",
         f"| Endpoint | `{report['url']}` |",
         f"| Model | `{report['model']}` |",
+        f"| Grounder max width | {report.get('grounder_max_width', DEFAULT_GROUNDER_MAX_WIDTH)} px |",
         f"| Samples | {report['sample_count']} |",
         f"| Parse rate | {report['parse_rate'] * 100:.1f}% ({report['parsed_count']}/{report['sample_count']}) |",
         f"| Hit rate | {report['hit_rate'] * 100:.1f}% ({report['hit_count']}/{report['sample_count']}) |",
@@ -605,6 +630,7 @@ def run_benchmark(
     model: str = DEFAULT_MODEL,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     count: int = DEFAULT_COUNT,
+    grounder_max_width: int = DEFAULT_GROUNDER_MAX_WIDTH,
 ) -> dict[str, Any]:
     """Execute synthetic offline or live benchmark and return structured results."""
     with tempfile.TemporaryDirectory(prefix="freefall-holo2-bench-") as tmp:
@@ -618,7 +644,13 @@ def run_benchmark(
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                results = _run_probes(samples, target_url, model, timeout_s)
+                results = _run_probes(
+                    samples,
+                    target_url,
+                    model,
+                    timeout_s,
+                    grounder_max_width=grounder_max_width,
+                )
             finally:
                 server.shutdown()
                 server.server_close()
@@ -627,7 +659,13 @@ def run_benchmark(
             vram = read_gpu_vram_mb()
         else:
             target_url = url
-            results = _run_probes(samples, target_url, model, timeout_s)
+            results = _run_probes(
+                samples,
+                target_url,
+                model,
+                timeout_s,
+                grounder_max_width=grounder_max_width,
+            )
             parser_check = None
             vram = read_gpu_vram_mb()
 
@@ -636,6 +674,7 @@ def run_benchmark(
         "mode": mode,
         "url": target_url,
         "model": model,
+        "grounder_max_width": grounder_max_width,
         "vram": vram,
         **summary,
         "samples": results,
@@ -664,6 +703,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--count", type=int, default=DEFAULT_COUNT, help=f"Number of probes (default: {DEFAULT_COUNT})."
     )
+    parser.add_argument(
+        "--grounder-max-width",
+        type=int,
+        default=DEFAULT_GROUNDER_MAX_WIDTH,
+        help=(
+            "Downscale probe JPEGs proportionally to this width before sending "
+            f"(default: {DEFAULT_GROUNDER_MAX_WIDTH}; 0 disables downscaling)."
+        ),
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown.")
     args = parser.parse_args(argv)
 
@@ -673,6 +721,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.count <= 0:
         print("error: --count must be a positive integer", file=sys.stderr)
         return 2
+    if args.grounder_max_width < 0:
+        print("error: --grounder-max-width must be >= 0", file=sys.stderr)
+        return 2
 
     try:
         report = run_benchmark(
@@ -681,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             timeout_s=args.timeout,
             count=args.count,
+            grounder_max_width=args.grounder_max_width,
         )
     except (httpx.HTTPError, OSError) as exc:
         print(

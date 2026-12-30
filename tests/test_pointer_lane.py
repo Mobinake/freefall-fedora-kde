@@ -21,6 +21,7 @@ from freefall.point import (
     get_pointer,
     parse_holo2_coords,
     pointer_url,
+    prepare_grounder_jpeg,
 )
 from freefall.types import Frame
 
@@ -447,6 +448,7 @@ def test_config_env_validation_and_cwd_refusal(monkeypatch, tmp_path) -> None:
         "local_grounder_url",
         "local_grounder_model",
         "local_grounder_timeout_s",
+        "local_grounder_max_width",
         "planner_light_max_width",
         "planner_light_jpeg_quality",
     ):
@@ -456,6 +458,7 @@ def test_config_env_validation_and_cwd_refusal(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("FREEFALL_LOCAL_GROUNDER_URL", "http://127.0.0.1:8090/v1/chat/completions")
     monkeypatch.setenv("FREEFALL_LOCAL_GROUNDER_MODEL", "holo2-4b-q4")
     monkeypatch.setenv("FREEFALL_LOCAL_GROUNDER_TIMEOUT_S", "2.5")
+    monkeypatch.setenv("FREEFALL_LOCAL_GROUNDER_MAX_WIDTH", "1280")
     monkeypatch.setenv("FREEFALL_PLANNER_LIGHT_MAX_WIDTH", "800")
     monkeypatch.setenv("FREEFALL_PLANNER_LIGHT_JPEG_QUALITY", "65")
 
@@ -464,6 +467,7 @@ def test_config_env_validation_and_cwd_refusal(monkeypatch, tmp_path) -> None:
     assert cfg.local_grounder_url == "http://127.0.0.1:8090/v1/chat/completions"
     assert cfg.local_grounder_model == "holo2-4b-q4"
     assert cfg.local_grounder_timeout_s == 2.5
+    assert cfg.local_grounder_max_width == 1280
     assert cfg.planner_light_max_width == 800
     assert cfg.planner_light_jpeg_quality == 65
 
@@ -477,6 +481,11 @@ def test_config_env_validation_and_cwd_refusal(monkeypatch, tmp_path) -> None:
         load_config(cfg_file)
     monkeypatch.setenv("FREEFALL_LOCAL_GROUNDER_TIMEOUT_S", "2.5")
 
+    monkeypatch.setenv("FREEFALL_LOCAL_GROUNDER_MAX_WIDTH", "0")
+    with pytest.raises(ConfigError, match="local_grounder_max_width"):
+        load_config(cfg_file)
+    monkeypatch.setenv("FREEFALL_LOCAL_GROUNDER_MAX_WIDTH", "1280")
+
     monkeypatch.setenv("FREEFALL_PLANNER_LIGHT_MAX_WIDTH", "0")
     with pytest.raises(ConfigError, match="planner_light_max_width"):
         load_config(cfg_file)
@@ -485,3 +494,38 @@ def test_config_env_validation_and_cwd_refusal(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("FREEFALL_PLANNER_LIGHT_JPEG_QUALITY", "101")
     with pytest.raises(ConfigError, match="planner_light_jpeg_quality"):
         load_config(cfg_file)
+
+
+def test_prepare_grounder_jpeg_downscales_and_preserves_full_frame_coords() -> None:
+    import base64
+
+    src_1080 = _make_jpeg(1920, 1080)
+    downscaled = prepare_grounder_jpeg(src_1080, max_width=1280)
+    with Image.open(BytesIO(downscaled)) as img:
+        assert img.size == (1280, 720)
+
+    small = _make_jpeg(800, 600)
+    assert prepare_grounder_jpeg(small, max_width=1280) == small
+    assert prepare_grounder_jpeg(b"not-a-jpeg", max_width=1280) == b"not-a-jpeg"
+
+    sent_sizes: list[tuple[int, int]] = []
+    dispatched: list[str] = []
+
+    async def fake_post(url: str, payload: dict, headers: dict) -> dict:
+        data_url = payload["messages"][1]["content"][1]["image_url"]["url"]
+        raw = base64.b64decode(data_url.split(",", 1)[1])
+        with Image.open(BytesIO(raw)) as img:
+            sent_sizes.append(img.size)
+        return _chat_response('{"x": 500, "y": 500}')
+
+    async def dispatch(line: str) -> bool:
+        dispatched.append(line)
+        return True
+
+    ring = _FakeRing(Frame(src_1080, 1920, 1080, 1.0, meta={"changed_rect": []}))
+    grounder = LocalVLMGrounder(post_fn=fake_post)
+    result = asyncio.run(grounder.point("Click center", frames=ring, dispatch=dispatch))
+    assert result.status == "done"
+    assert sent_sizes == [(1280, 720), (1280, 720)]  # initial 720p + 2x zoom crop (640x360 * 2)
+    assert dispatched[0] == "click 960 540"
+    assert result.zoom_refined is True

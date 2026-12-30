@@ -9,7 +9,7 @@ Environment=HOLO2_MODEL_FILE=Holo2-4B-Q6_K.gguf
 Environment=HOLO2_MMPROJ_FILE=mmproj-Holo2-4B-f16.gguf
 Environment=HOLO2_HOST=127.0.0.1
 Environment=HOLO2_PORT=8089
-Environment=HOLO2_CTX_SIZE=2048
+Environment=HOLO2_CTX_SIZE=3072
 Environment=HOLO2_GPU_LAYERS=99
 Environment=HOLO2_PARALLEL=1
 Environment=HOLO2_ALIAS=holo2-4b

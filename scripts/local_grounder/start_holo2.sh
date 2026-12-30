@@ -10,7 +10,7 @@ HOLO2_MODEL_FILE="${HOLO2_MODEL_FILE:-Holo2-4B-Q6_K.gguf}"
 HOLO2_MMPROJ_FILE="${HOLO2_MMPROJ_FILE:-mmproj-Holo2-4B-f16.gguf}"
 HOLO2_HOST="${HOLO2_HOST:-127.0.0.1}"
 HOLO2_PORT="${HOLO2_PORT:-8089}"
-HOLO2_CTX_SIZE="${HOLO2_CTX_SIZE:-2048}"
+HOLO2_CTX_SIZE="${HOLO2_CTX_SIZE:-3072}"
 HOLO2_GPU_LAYERS="${HOLO2_GPU_LAYERS:-99}"
 HOLO2_PARALLEL="${HOLO2_PARALLEL:-1}"
 HOLO2_ALIAS="${HOLO2_ALIAS:-holo2-4b}"
@@ -38,7 +38,7 @@ Environment variables:
   HOLO2_MMPROJ_FILE  mmproj filename or absolute path (default: mmproj-Holo2-4B-f16.gguf)
   HOLO2_HOST         Bind address (default: 127.0.0.1)
   HOLO2_PORT         Bind port (default: 8089)
-  HOLO2_CTX_SIZE     Context size (default: 2048)
+  HOLO2_CTX_SIZE     Context size (default: 3072)
   HOLO2_GPU_LAYERS   GPU offload layers (default: 99)
   HOLO2_PARALLEL     Parallel decode slots (default: 1)
   HOLO2_ALIAS        Model alias exposed by /v1/chat/completions (default: holo2-4b)
@@ -108,7 +108,8 @@ require_pos_int "HOLO2_PARALLEL" "$HOLO2_PARALLEL"
 model_path="$(resolve_model_path "$HOLO2_MODEL_FILE")"
 mmproj_path="$(resolve_model_path "$HOLO2_MMPROJ_FILE")"
 
-# why: --ctx-size 2048 and --parallel 1 keep stateless grounding KV cache compact on 8 GB VRAM GPUs.
+# why: 1920x1080 Qwen3-VL prompts use ~2093 tokens (exceeding 2048); --ctx-size 3072 and
+# --parallel 1 fit both 1280x720 and native 1080p comfortably inside 8 GB VRAM.
 cmd=(
   "$LLAMA_SERVER_BIN"
   --model "$model_path"

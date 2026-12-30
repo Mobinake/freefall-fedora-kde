@@ -19,10 +19,12 @@ import math
 import re
 import time
 from collections.abc import Awaitable, Callable
+from io import BytesIO
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from PIL import Image, UnidentifiedImageError
 
 from ..brain import zoom_grounding
 from ..config import _is_loopback
@@ -31,6 +33,36 @@ from .dexter import PointerError, PointResult
 DEFAULT_LOCAL_GROUNDER_URL = "http://127.0.0.1:8089/v1/chat/completions"
 DEFAULT_LOCAL_GROUNDER_TIMEOUT_S = 4.0
 DEFAULT_LOCAL_GROUNDER_MODEL = "holo2-4b"
+DEFAULT_LOCAL_GROUNDER_MAX_WIDTH = 1280
+DEFAULT_LOCAL_GROUNDER_JPEG_QUALITY = 85
+
+
+def prepare_grounder_jpeg(
+    jpeg: bytes,
+    *,
+    max_width: int = DEFAULT_LOCAL_GROUNDER_MAX_WIDTH,
+    quality: int = DEFAULT_LOCAL_GROUNDER_JPEG_QUALITY,
+) -> bytes:
+    """Downscale wide screenshots proportionally for faster, cooler local VLM inference.
+
+    Uses Pillow LANCZOS resampling (never ImageMath). Returns the original bytes
+    when max_width <= 0, the image already fits, or decoding fails.
+    """
+    if not jpeg or max_width <= 0:
+        return jpeg
+    try:
+        with Image.open(BytesIO(jpeg)) as img:
+            w, h = img.size
+            if w <= max_width or w <= 0 or h <= 0:
+                return jpeg
+            new_h = max(1, int(round(h * max_width / w)))
+            resized = img.convert("RGB").resize((max_width, new_h), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            resized.save(buf, format="JPEG", quality=int(quality))
+            return buf.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError):
+        return jpeg
+
 
 _SYSTEM_PROMPT = (
     "You are a UI coordinate grounder. Return the center of the target element "
@@ -313,6 +345,7 @@ class LocalVLMGrounder:
         *,
         model: str = DEFAULT_LOCAL_GROUNDER_MODEL,
         timeout_s: float = DEFAULT_LOCAL_GROUNDER_TIMEOUT_S,
+        max_width: int = DEFAULT_LOCAL_GROUNDER_MAX_WIDTH,
         guard: Callable[[bytes], None] | None = None,
         post_fn: Callable[[str, dict[str, Any], dict[str, str]], Awaitable[Any]] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -323,8 +356,11 @@ class LocalVLMGrounder:
         self.url = check_local_vlm_url(url, allow_remote_http=allow_remote_http)
         if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise PointerError(f"local grounder timeout_s must be greater than 0, got {timeout_s!r}")
+        if isinstance(max_width, bool) or not isinstance(max_width, int) or max_width <= 0:
+            raise PointerError(f"local grounder max_width must be greater than 0, got {max_width!r}")
         self.model = model
         self.timeout_s = float(timeout_s)
+        self.max_width = max_width
         self.guard = guard
         self._post_fn = post_fn
         self._transport = transport
@@ -456,10 +492,13 @@ class LocalVLMGrounder:
         monitor_rect = meta.get("monitor_rect")
         verb = _infer_verb(instruction)
 
+        # why: send a 1280px frame by default to stay under 4s cold on 8 GB Vulkan GPUs
+        # while mapping Holo2's 0..1000 reply directly back to full active-frame (fw, fh).
+        query_jpeg = prepare_grounder_jpeg(frame.jpeg, max_width=self.max_width)
         t_start = time.perf_counter()
         coords, err_status, fallback_reason, detail, grounder_ms = await self._query(
             instruction,
-            frame.jpeg,
+            query_jpeg,
             fw,
             fh,
             zoomed=False,

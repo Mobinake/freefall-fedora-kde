@@ -73,11 +73,20 @@ remain pending explicit owner approval and target hardware:
 
 ### A4 — Live AMD RX 6600 Local Grounder (Holo2-4B) Benchmarks
 
-- Benchmark the local Holo2-4B grounder server bound to loopback (`127.0.0.1:8089`) on
-  AMD RX 6600 hardware:
-  - Cold-start load time and VRAM footprint
-  - Median / p95 inference latency (`grounder_ms`) on 1920x1080 full-resolution frames
-  - Click accuracy (px distance from target center) on `<24 px` controls (synthetic app,
-    Dolphin/Kate toolbar icons)
-  - Stability under sustained multi-turn desktop sessions and timeout fallback behavior
-- Status: **PENDING** (requires live GPU host and integrated `local_vlm` backend merge).
+Executed on host **AMD Radeon RX 6600 (RADV NAVI23, 8176 MiB VRAM)** using `llama-server`
+`b13810` (Vulkan, `GGML_VK_VISIBLE_DEVICES=0`, `--parallel 1`, `--n-gpu-layers 99`),
+`Holo2-4B.Q6_K.gguf` + `Holo2-4B.mmproj-f16.gguf`, and
+`scripts/local_grounder/bench_holo2.py --mode live` (10 deterministic `1920x1080` probes
+with 16–18 px target boxes):
+
+| Input Resolution | `HOLO2_CTX_SIZE` | Parse / Hit Rate | Cold p50 (ms) | Cold p95 (ms) | Mean / Max Error (px) | Peak VRAM (`amd_sysfs`) |
+| --- | ---: | --- | ---: | ---: | --- | --- |
+| `1920x1080` | `2048` | HTTP 400 (`2093 > 2048` tokens) | — | — | — | 6239 MiB (loaded) |
+| `1920x1080` (`--grounder-max-width 0`) | `3072` | 100.0% / 100.0% (10/10) | 4214.08 | 4733.86 | 3.53 / 7.07 | 6463.0 / 8176.0 MiB |
+| `1280x720` (default `1280`) | `3072` | 100.0% / 100.0% (10/10) | 1811.51 | 1878.59 | 2.99 / 5.10 | 6456.4 / 8176.0 MiB |
+
+- **Hardware-driven defaults applied:**
+  - `HOLO2_CTX_SIZE` raised from `2048` to `3072` (`start_holo2.sh` and systemd unit) so both `1280x720` (~903–962 prompt tokens) and native `1920x1080` (~2093 prompt tokens) fit without HTTP 400.
+  - `local_grounder_max_width = 1280` (`FREEFALL_LOCAL_GROUNDER_MAX_WIDTH`) added as default in `Config`, `LocalVLMGrounder`, and `bench_holo2.py` to cut cold latency by 2.3x (`1812 ms` vs `4214 ms`, comfortably inside the `4.0 s` timeout) and reduce GPU load/fan noise while keeping `0..1000` coordinate mapping in full active-frame pixels and 2x zoom crops at full resolution.
+- **Note on KV cache hits:** a second consecutive pass over identical synthetic `1920x1080` probes dropped to `515.50 ms` p50 (`600.23 ms` p95); changing desktop frames do not hit KV cache, so cold latency reflects real turn cost.
+- Status: **COMPLETED** (synthetic 10-target GPU benchmark on RX 6600; full desktop session evals remain under A3).

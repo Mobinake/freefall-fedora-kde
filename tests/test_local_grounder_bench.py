@@ -40,6 +40,7 @@ def test_bench_synthetic_json_cli() -> None:
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert data["mode"] == "synthetic"
+    assert data["grounder_max_width"] == 1280
     assert data["sample_count"] == 10
     assert data["parsed_count"] == 10
     assert len(data["samples"]) == 10
@@ -226,7 +227,7 @@ def test_start_holo2_dry_run_flags() -> None:
     assert proc.returncode == 0, proc.stderr
     tokens = shlex.split(proc.stdout.strip())
     assert tokens[0] == "llama-server"
-    assert "--ctx-size" in tokens and tokens[tokens.index("--ctx-size") + 1] == "2048"
+    assert "--ctx-size" in tokens and tokens[tokens.index("--ctx-size") + 1] == "3072"
     assert "--n-gpu-layers" in tokens and tokens[tokens.index("--n-gpu-layers") + 1] == "99"
     assert "--parallel" in tokens and tokens[tokens.index("--parallel") + 1] == "1"
     assert "--host" in tokens and tokens[tokens.index("--host") + 1] == "127.0.0.1"
@@ -279,4 +280,5 @@ def test_systemd_unit_is_portable_and_loopback_bound() -> None:
     assert "%h/.local/bin/freefall-start-holo2" in content
     assert "HOLO2_HOST=127.0.0.1" in content
     assert "HOLO2_PORT=8089" in content
+    assert "HOLO2_CTX_SIZE=3072" in content
     assert "/home/" not in content

@@ -19,7 +19,13 @@ from typing import Protocol
 
 from ..config import Config, split_spec
 from .dexter import DexterPointer, PointerError, PointResult, check_url, cleartext_remote
-from .local_vlm import LocalVLMGrounder, apply_monitor_offset, check_local_vlm_url, parse_holo2_coords
+from .local_vlm import (
+    LocalVLMGrounder,
+    apply_monitor_offset,
+    check_local_vlm_url,
+    parse_holo2_coords,
+    prepare_grounder_jpeg,
+)
 
 __all__ = [
     "Pointer",
@@ -29,6 +35,7 @@ __all__ = [
     "parse_holo2_coords",
     "apply_monitor_offset",
     "check_local_vlm_url",
+    "prepare_grounder_jpeg",
     "get_pointer",
     "pointer_url",
     "guard_for",
@@ -98,6 +105,7 @@ def get_pointer(spec: str, cfg: Config) -> Pointer | None:
             url,
             model=cfg.local_grounder_model,
             timeout_s=cfg.local_grounder_timeout_s,
+            max_width=cfg.local_grounder_max_width,
             guard=guard_for(cfg),
             api_key=cfg.api_key("local_vlm") or cfg.api_key("holo2"),
         )

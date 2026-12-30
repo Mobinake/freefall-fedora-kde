@@ -72,13 +72,13 @@ Do not skip checksum verification for downloaded model artifacts.
 
 ## 3. VRAM Budget on AMD Radeon RX 6600 (8 GB)
 
-Freefall queries the local grounder with strictly **stateless** 2-message requests (`system` + `user`, single JPEG, no conversation history). Keeping `--ctx-size 2048 --parallel 1` bounds KV cache growth inside 8 GB VRAM:
+Freefall queries the local grounder with strictly **stateless** 2-message requests (`system` + `user`, single JPEG, no conversation history). Keeping `--ctx-size 3072 --parallel 1` fits both the default `1280x720` grounder input (~903–962 tokens) and native `1920x1080` (~2093 tokens, which exceeds `2048` and returns HTTP 400 on Qwen3-VL) comfortably inside 8 GB VRAM:
 
 | Component | Approximate VRAM |
 | --- | --- |
-| Holo2-4B `Q6_K` + `mmproj` + stateless KV cache (`--ctx-size 2048 --parallel 1`) | ~4.5 GB |
-| Plasma 6 / KWin Wayland + active browser | ~1.5–1.8 GB |
-| Remaining headroom | ~2.0 GB |
+| Holo2-4B `Q6_K` + `mmproj` + stateless KV cache (`--ctx-size 3072 --parallel 1`) | ~4.9 GB delta |
+| Plasma 6 / KWin Wayland + active browser | ~1.4–1.5 GB |
+| Total peak measured on RX 6600 (`card1`) | ~6.46 / 8.18 GB (~1.7 GB headroom) |
 
 Inspect current AMD DRM VRAM usage directly via sysfs (replace `card1` with the card showing ~8 GB total):
 
@@ -109,7 +109,7 @@ Default flags:
 
 - `--host 127.0.0.1`
 - `--port 8089`
-- `--ctx-size 2048`
+- `--ctx-size 3072`
 - `--n-gpu-layers 99`
 - `--parallel 1`
 - `--alias holo2-4b`
@@ -126,7 +126,7 @@ The server exposes `http://127.0.0.1:8089/v1/chat/completions`.
 | `HOLO2_MMPROJ_FILE` | `mmproj-Holo2-4B-f16.gguf` |
 | `HOLO2_HOST` | `127.0.0.1` |
 | `HOLO2_PORT` | `8089` |
-| `HOLO2_CTX_SIZE` | `2048` |
+| `HOLO2_CTX_SIZE` | `3072` |
 | `HOLO2_GPU_LAYERS` | `99` |
 | `HOLO2_PARALLEL` | `1` |
 | `HOLO2_ALIAS` | `holo2-4b` |
@@ -141,6 +141,7 @@ grounding_mode = "local_pointer"
 local_grounder_url = "http://127.0.0.1:8089/v1/chat/completions"
 local_grounder_model = "holo2-4b"
 local_grounder_timeout_s = 4.0
+local_grounder_max_width = 1280
 planner_light_max_width = 960
 planner_light_jpeg_quality = 70
 ```
@@ -152,6 +153,7 @@ export FREEFALL_GROUNDING_MODE=local_pointer
 export FREEFALL_LOCAL_GROUNDER_URL=http://127.0.0.1:8089/v1/chat/completions
 export FREEFALL_LOCAL_GROUNDER_MODEL=holo2-4b
 export FREEFALL_LOCAL_GROUNDER_TIMEOUT_S=4.0
+export FREEFALL_LOCAL_GROUNDER_MAX_WIDTH=1280
 export FREEFALL_PLANNER_LIGHT_MAX_WIDTH=960
 export FREEFALL_PLANNER_LIGHT_JPEG_QUALITY=70
 ```
@@ -167,11 +169,23 @@ Run [bench_holo2.py](../scripts/local_grounder/bench_holo2.py) to validate the c
 python3 scripts/local_grounder/bench_holo2.py --mode synthetic
 python3 scripts/local_grounder/bench_holo2.py --mode synthetic --json
 
-# Live benchmark against a running llama-server instance:
+# Live benchmark against a running llama-server instance (defaults to --grounder-max-width 1280):
 python3 scripts/local_grounder/bench_holo2.py --mode live \
   --url http://127.0.0.1:8089/v1/chat/completions \
   --timeout 4.0
+
+# Optional full 1920x1080 probe without downscaling:
+python3 scripts/local_grounder/bench_holo2.py --mode live --grounder-max-width 0 --timeout 10.0
 ```
+
+## Measured Defaults on AMD Radeon RX 6600 (Vulkan `b13810`)
+
+Defaulting `local_grounder_max_width = 1280` keeps cold inference well under the `4.0 s` timeout with lower GPU compute and fan noise than native `1920x1080`, while still remapping `0..1000` coordinates to full active-frame pixels (and keeping 2x zoom refinement on full-res crops):
+
+| Grounder Input | `ctx-size` | Parse / Hit (16–18 px) | Cold p50 / p95 (ms) | Mean / Max Error (px) | Peak VRAM (`card1`) |
+| --- | ---: | --- | --- | --- | --- |
+| `1920x1080` (`--grounder-max-width 0`) | `3072` | 100% / 100% (10/10) | 4214 / 4734 | 3.53 / 7.07 | 6463.0 / 8176.0 MiB |
+| `1280x720` (default `1280`) | `3072` | 100% / 100% (10/10) | 1812 / 1879 | 2.99 / 5.10 | 6456.4 / 8176.0 MiB |
 
 VRAM reporting prefers AMD sysfs (`/sys/class/drm/card*/device/mem_info_vram_used`, selecting the discrete GPU with the largest `mem_info_vram_total`), falling back to `rocm-smi` and then `nvidia-smi`.
 
@@ -201,6 +215,6 @@ Environment=GGML_VK_VISIBLE_DEVICES=0
 ## Troubleshooting
 
 - **Slow inference / low VRAM usage on RX 6600 host**: Confirm `vulkaninfo --summary` lists the RX 6600 and set `GGML_VK_VISIBLE_DEVICES` so `llama-server` does not select the integrated AMD GPU.
-- **Out-of-memory error**: Keep `--ctx-size 2048 --parallel 1`, close heavy WebGL/video tabs, or switch to a smaller quantization if other GPU workloads exceed ~2 GB.
+- **Out-of-memory error**: Keep `--ctx-size 3072 --parallel 1`, close heavy WebGL/video tabs, or switch to a smaller quantization if other GPU workloads exceed ~1.7 GB.
 - **Connection refused in `--mode live`**: Run `bash scripts/local_grounder/start_holo2.sh --check` and confirm the service is listening on `127.0.0.1:8089`.
 - **Timeouts under Freefall**: Check live p95 latency with `bench_holo2.py --mode live` and adjust `FREEFALL_LOCAL_GROUNDER_TIMEOUT_S` if needed.

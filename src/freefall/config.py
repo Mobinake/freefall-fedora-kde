@@ -70,6 +70,7 @@ FREEFALL_ENVS = {
     "FREEFALL_LOCAL_GROUNDER_URL": "local_grounder_url",
     "FREEFALL_LOCAL_GROUNDER_MODEL": "local_grounder_model",
     "FREEFALL_LOCAL_GROUNDER_TIMEOUT_S": "local_grounder_timeout_s",
+    "FREEFALL_LOCAL_GROUNDER_MAX_WIDTH": "local_grounder_max_width",
     "FREEFALL_PLANNER_LIGHT_MAX_WIDTH": "planner_light_max_width",
     "FREEFALL_PLANNER_LIGHT_JPEG_QUALITY": "planner_light_jpeg_quality",
 }
@@ -241,6 +242,7 @@ _CWD_CONFIG_REFUSED = frozenset(
         "local_grounder_url",
         "local_grounder_model",
         "local_grounder_timeout_s",
+        "local_grounder_max_width",
         "planner_light_max_width",
         "planner_light_jpeg_quality",
     }
@@ -429,6 +431,7 @@ class Config:
     local_grounder_url: str = "http://127.0.0.1:8089/v1/chat/completions"
     local_grounder_model: str = "holo2-4b"
     local_grounder_timeout_s: float = 4.0
+    local_grounder_max_width: int = 1280
     planner_light_max_width: int = 960
     planner_light_jpeg_quality: int = 70
 
@@ -1047,6 +1050,15 @@ def load_config(
         raise ConfigError(
             f"local_grounder_timeout_s must be greater than 0, not {cfg.local_grounder_timeout_s!r} "
             "(check FREEFALL_LOCAL_GROUNDER_TIMEOUT_S or the config file)"
+        )
+    if (
+        isinstance(cfg.local_grounder_max_width, bool)
+        or not isinstance(cfg.local_grounder_max_width, int)
+        or cfg.local_grounder_max_width <= 0
+    ):
+        raise ConfigError(
+            f"local_grounder_max_width must be greater than 0, not {cfg.local_grounder_max_width!r} "
+            "(check FREEFALL_LOCAL_GROUNDER_MAX_WIDTH or the config file)"
         )
     if (
         isinstance(cfg.planner_light_max_width, bool)
