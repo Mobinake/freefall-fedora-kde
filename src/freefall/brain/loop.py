@@ -1244,6 +1244,127 @@ class BrainConfig:
     # the brain finds it in the newest table and presses it as `press #N`.
     # Off: such a line is rejected as before (a bad key).
     named_press: bool = True
+    # Grounding mode: "planner_direct" (default) sends full frames to planner;
+    # "local_pointer" sends a light frame to planner and resolves `point "..."`
+    # via the local grounder on the full-resolution frame.
+    grounding_mode: str = "planner_direct"
+    planner_light_max_width: int = 960
+    planner_light_jpeg_quality: int = 70
+
+
+_CLICK_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r'^(\s*)click_target\s*\(\s*"((?:\\.|[^"\\])*)"\s*\)\s*$'),
+    re.compile(r"^(\s*)click_target\s*\(\s*'((?:\\.|[^'\\])*)'\s*\)\s*$"),
+    re.compile(r'^(\s*)click_target\s+"((?:\\.|[^"\\])*)"\s*$'),
+    re.compile(r"^(\s*)click_target\s+'((?:\\.|[^'\\])*)'\s*$"),
+)
+
+_POINT_COORD_RE = re.compile(r"^(\s*)(click|double|move)(\s+)(-?\d+(?:\.\d+)?)(\s+)(-?\d+(?:\.\d+)?)(.*)$", re.I)
+_DRAG_COORD_RE = re.compile(
+    r"^(\s*)(drag)(\s+)(-?\d+(?:\.\d+)?)(\s+)(-?\d+(?:\.\d+)?)(\s+)(-?\d+(?:\.\d+)?)(\s+)(-?\d+(?:\.\d+)?)(.*)$",
+    re.I,
+)
+_SCROLL_COORD_RE = re.compile(r"^(\s*)(scroll)(\s+)(-?\d+(?:\.\d+)?)(\s+)(-?\d+(?:\.\d+)?)(.*)$", re.I)
+_INSPECT_COORD_RE = re.compile(
+    r"^(\s*)(inspect)(\s+)(-?\d+(?:\.\d+)?)(\s+)(-?\d+(?:\.\d+)?)(\s+)(-?\d+(?:\.\d+)?)(\s+)(-?\d+(?:\.\d+)?)(.*)$",
+    re.I,
+)
+
+
+def make_planner_frame(frame: Frame, *, max_width: int = 960, quality: int = 70) -> Frame:
+    """Return a downscaled JPEG Frame for the planner using Pillow LANCZOS.
+
+    Preserves frame metadata (`t`, `seq`, `display`, `changed`, `diff`, `label`,
+    `meta`). Returns `frame` unchanged when `width <= max_width` or undecodable.
+    """
+    if max_width <= 0 or frame.width <= max_width or not frame.jpeg:
+        return frame
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        img = Image.open(BytesIO(frame.jpeg))
+        img.load()
+    except (OSError, ValueError):
+        return frame
+    if img.width <= max_width or img.width <= 0 or img.height <= 0:
+        return frame
+    new_w = int(max_width)
+    new_h = max(1, int(round(img.height * (new_w / img.width))))
+    # why: use LANCZOS resampling only (never ImageMath) so Pillow stays clean and fast.
+    resized = img.convert("RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
+    buf = BytesIO()
+    resized.save(buf, format="JPEG", quality=max(1, min(95, int(quality))))
+    return Frame(
+        jpeg=buf.getvalue(),
+        width=new_w,
+        height=new_h,
+        t=frame.t,
+        seq=frame.seq,
+        display=frame.display,
+        changed=frame.changed,
+        diff=frame.diff,
+        label=frame.label,
+        meta=dict(frame.meta) if frame.meta else {},
+    )
+
+
+def _unescape_quoted(text: str, qchar: str) -> str:
+    return text.replace(f"\\{qchar}", qchar).replace("\\\\", "\\")
+
+
+def normalize_click_target_line(line: str) -> str:
+    """Rewrite `click_target(...)` / `click_target "..."` lines into `point "..."`."""
+    for idx, pat in enumerate(_CLICK_TARGET_PATTERNS):
+        m = pat.match(line)
+        if m:
+            qchar = '"' if idx in (0, 2) else "'"
+            target = _unescape_quoted(m.group(2), qchar)
+            return f"{m.group(1)}point {quote(target)}"
+    return line
+
+
+def rescale_planner_coord_line(line: str, src_size: tuple[int, int], dst_size: tuple[int, int]) -> str:
+    """Rescale direct pixel coordinates emitted against a downscaled planner frame."""
+    src_w, src_h = src_size
+    dst_w, dst_h = dst_size
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0 or (src_w, src_h) == (dst_w, dst_h):
+        return line
+    sx = dst_w / src_w
+    sy = dst_h / src_h
+
+    def _cx(val: str) -> str:
+        return str(max(0, min(dst_w - 1, int(round(float(val) * sx)))))
+
+    def _cy(val: str) -> str:
+        return str(max(0, min(dst_h - 1, int(round(float(val) * sy)))))
+
+    def _cw(val: str) -> str:
+        return str(max(1, min(dst_w, int(round(float(val) * sx)))))
+
+    def _ch(val: str) -> str:
+        return str(max(1, min(dst_h, int(round(float(val) * sy)))))
+
+    m = _POINT_COORD_RE.match(line)
+    if m:
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}{_cx(m.group(4))}{m.group(5)}{_cy(m.group(6))}{m.group(7)}"
+    m = _DRAG_COORD_RE.match(line)
+    if m:
+        return (
+            f"{m.group(1)}{m.group(2)}{m.group(3)}{_cx(m.group(4))}{m.group(5)}{_cy(m.group(6))}"
+            f"{m.group(7)}{_cx(m.group(8))}{m.group(9)}{_cy(m.group(10))}{m.group(11)}"
+        )
+    m = _SCROLL_COORD_RE.match(line)
+    if m:
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}{_cx(m.group(4))}{m.group(5)}{_cy(m.group(6))}{m.group(7)}"
+    m = _INSPECT_COORD_RE.match(line)
+    if m:
+        return (
+            f"{m.group(1)}{m.group(2)}{m.group(3)}{_cx(m.group(4))}{m.group(5)}{_cy(m.group(6))}"
+            f"{m.group(7)}{_cw(m.group(8))}{m.group(9)}{_ch(m.group(10))}{m.group(11)}"
+        )
+    return line
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -2824,6 +2945,10 @@ class Brain:
         self.visual_ring = visual_ring
         self._turn_drop_reasons: list[dict[str, str]] = []
         self._turn_proposed_actions: list[dict[str, Any]] = []
+        self._turn_grounder_ms: float = 0.0
+        self._turn_grounder_target: str | None = None
+        self._turn_grounder_fallback: str | None = None
+        self._turn_pointer_zoom_refined: bool = False
         self._turn_history = TurnHistory(maxlen=4)
         self._last_turn_record: TurnRecord | None = None
         self._last_turn_frame: Frame | None = None
@@ -8598,6 +8723,7 @@ class Brain:
 
         instruction = cmd.args["text"]
         self.print(f"point: {instruction!r} -> {self.pointer.name}")
+        t0 = time.monotonic()
         result = await self.pointer.point(
             instruction,
             frames=self.ring,
@@ -8605,12 +8731,50 @@ class Brain:
             should_stop=lambda: self.killswitch.stopped or self.interrupted.is_set(),
             stop_after_press=self.cfg.dry_run,
         )
+        wall_ms = (time.monotonic() - t0) * 1000.0
+        reported_ms = getattr(result, "grounder_ms", None)
+        if isinstance(reported_ms, (int, float)) and not isinstance(reported_ms, bool) and reported_ms >= 0:
+            elapsed_ms = float(reported_ms)
+        else:
+            elapsed_ms = wall_ms
+        self._turn_grounder_ms += elapsed_ms
+        self._turn_grounder_target = instruction
+        if getattr(result, "zoom_refined", False):
+            self._turn_pointer_zoom_refined = True
+        resolved_xy = getattr(result, "resolved_xy", None)
+        if (
+            isinstance(resolved_xy, (tuple, list))
+            and len(resolved_xy) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in resolved_xy)
+        ):
+            self._turn_proposed_actions.append(
+                {
+                    "verb": "point",
+                    "raw": cmd.raw,
+                    "x": int(round(resolved_xy[0])),
+                    "y": int(round(resolved_xy[1])),
+                    "target": instruction,
+                }
+            )
         timing.dispatched_t = self.clock.now()
         summary = result.summary()
         self.print(f"  {summary}")
         self.confirmed.append(f"{cmd.raw} ({summary})")
         if result.status not in ("done", "pressed"):
-            self.feedback.append(f"{cmd.raw} ended: {result.status} {result.detail}".strip())
+            fallback_reason = str(getattr(result, "fallback_reason", None) or result.status)
+            self._turn_grounder_fallback = fallback_reason
+            self._log(
+                "local_grounder_fallback",
+                turn=self._turn_no,
+                target=instruction,
+                reason=fallback_reason,
+                detail=result.detail,
+                grounder_ms=round(elapsed_ms, 1),
+            )
+            self.feedback.append(
+                f"{cmd.raw} ended: {result.status} {result.detail}".strip()
+                + " Fall back to click X Y or inspect X Y W H."
+            )
         if result.status in ("error", "stopped"):
             timing.extra["error"] = f"point_{result.status}"
         self._log(
@@ -9049,17 +9213,31 @@ class Brain:
                 "app_notes": None,
             }
         )
+        local_pointer_active = (
+            self.cfg.grounding_mode == "local_pointer" and self.pointer is not None and not self.cfg.guide
+        )
+        planner_frame = (
+            make_planner_frame(
+                frame,
+                max_width=self.cfg.planner_light_max_width,
+                quality=self.cfg.planner_light_jpeg_quality,
+            )
+            if local_pointer_active
+            else frame
+        )
+        planner_downscaled = planner_frame.width != frame.width or planner_frame.height != frame.height
         self.feedback = []
         if before_crop_frame is not None:
-            frame.label = NOW_IMAGE_LABEL
+            planner_frame.label = NOW_IMAGE_LABEL
             before_crop_frame.label = BEFORE_IMAGE_LABEL
-            images = [frame, before_crop_frame, *self.extra_images]
+            images = [planner_frame, before_crop_frame, *self.extra_images]
         else:
-            images = list(frames) + self.extra_images
+            images = [planner_frame if f is frame else f for f in frames] + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,
             pointer=self.pointer is not None and not self.cfg.guide,
+            grounding_mode=self.cfg.grounding_mode,
             elements=bool(table),
             guide=self.cfg.guide,
             platform=self.cfg.platform,
@@ -9096,6 +9274,10 @@ class Brain:
         self._named_lines.clear()
         self._turn_drop_reasons = []
         self._turn_proposed_actions = []
+        self._turn_grounder_ms = 0.0
+        self._turn_grounder_target = None
+        self._turn_grounder_fallback = None
+        self._turn_pointer_zoom_refined = False
         self._turn_hist_actions = []
         self._turn_hist_verbs = []
         self._turn_last_spatial_xy = None
@@ -9254,7 +9436,18 @@ class Brain:
                 if p.verb == "done":
                     done_queued = True
 
+        def _rewrite_planner_line(raw_line: str) -> str:
+            out = normalize_click_target_line(raw_line)
+            if planner_downscaled and self.space != NORM1000:
+                out = rescale_planner_coord_line(
+                    out,
+                    (planner_frame.width, planner_frame.height),
+                    (frame.width, frame.height),
+                )
+            return out
+
         guard = StreamGuard()
+        raw_line_buf = ""
         streamed_say: str | None = None  # the words of the say line streaming now, as last shown
         streamed_any = False  # this reply showed a say line's words before the line was complete
         streamed_at = 0.0  # time.monotonic() of the last words shown
@@ -9281,7 +9474,21 @@ class Brain:
                 text_parts.append(chunk)
                 if line_start is None and chunk.strip():
                     line_start = now
-                if "\n" in chunk:
+                if local_pointer_active:
+                    raw_line_buf += chunk
+                    while "\n" in raw_line_buf:
+                        raw_line, raw_line_buf = raw_line_buf.split("\n", 1)
+                        rewritten = _rewrite_planner_line(raw_line)
+                        parsed = parser.feed(rewritten + "\n")
+                        handle(parsed, now, line_start)
+                        line_start = now if raw_line_buf.strip() else None
+                        if streamed_say is not None:
+                            first = parsed[0] if parsed else None
+                            if not (isinstance(first, Command) and first.verb == "say"):
+                                self.say_stream.withdraw()
+                            streamed_say = None
+                    active_buf = raw_line_buf
+                elif "\n" in chunk:
                     parsed = parser.feed(chunk)
                     handle(parsed, now, line_start)
                     line_start = now if parser.buffer.strip() else None
@@ -9293,9 +9500,11 @@ class Brain:
                         if not (isinstance(first, Command) and first.verb == "say"):
                             self.say_stream.withdraw()
                         streamed_say = None
+                    active_buf = parser.buffer
                 else:
                     parser.feed(chunk)
-                if self.say_stream is not None and parser.buffer.strip():
+                    active_buf = parser.buffer
+                if self.say_stream is not None and active_buf.strip():
                     # A say line still streaming shows its words at once, but
                     # only when it is the next line to run (every line before
                     # it in this reply has run) and nothing has ended the
@@ -9303,7 +9512,7 @@ class Brain:
                     # cases as the complete line would. Its complete line
                     # still runs as before and replaces them.
                     words = (
-                        say_so_far(parser.buffer, parser)
+                        say_so_far(active_buf, parser)
                         if not (unfinished or done_queued or rejected or self._refused_turn)
                         and self._hold is None  # an overlapped step_done may still end the task
                         and not self._stopping()
@@ -9330,11 +9539,14 @@ class Brain:
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
                     raise ProviderError("the planner returned no text")
-                elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
+                elif getattr(getattr(self.provider, "timing", None), "truncated", False) and (
+                    (local_pointer_active and raw_line_buf.strip()) or parser.buffer.strip()
+                ):
                     # The reply stopped at the token limit in the middle of a
                     # line: `click 640 300` cut to `click 640 3` is a valid
                     # command the model never meant. The finished lines ran.
-                    cut = parser.buffer.strip()
+                    cut = (raw_line_buf if local_pointer_active else parser.buffer).strip()
+                    raw_line_buf = ""
                     parser.buffer = ""
                     self.print(f"reply cut at the token limit: {cut[:80]!r} did not run")
                     self._log("reply_cut", turn=turn, raw=cut)
@@ -9343,6 +9555,9 @@ class Brain:
                         "Resend that command, and keep replies shorter."
                     )
                 else:
+                    if local_pointer_active and raw_line_buf:
+                        parser.feed(_rewrite_planner_line(raw_line_buf))
+                        raw_line_buf = ""
                     handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
             await disp_task
@@ -9359,6 +9574,8 @@ class Brain:
                     visual_recorded = True
                     pt_err = getattr(self.provider, "timing", None)
                     lat_ms = (time.monotonic() - turn_t0) * 1000.0
+                    g_ms = self._turn_grounder_ms if self._turn_grounder_ms > 0 else None
+                    p_ms = max(0.0, lat_ms - self._turn_grounder_ms) if g_ms is not None else lat_ms
                     try:
                         self.visual_ring.record_turn(
                             turn=turn,
@@ -9374,6 +9591,11 @@ class Brain:
                             actions=list(self._turn_proposed_actions),
                             timing=pt_err,
                             latency_ms=lat_ms,
+                            planner_ms=p_ms,
+                            grounder_ms=g_ms,
+                            grounding_mode=self.cfg.grounding_mode,
+                            grounder_target=self._turn_grounder_target,
+                            grounder_fallback=self._turn_grounder_fallback,
                             changed_rect=(frame.meta or {}).get("changed_rect"),
                             drop_reasons=list(self._turn_drop_reasons),
                         )
@@ -9428,6 +9650,8 @@ class Brain:
                 turn_latency_ms = (done_at - req_start) * 1000.0
             else:
                 turn_latency_ms = (time.monotonic() - turn_t0) * 1000.0
+            g_ms = self._turn_grounder_ms if self._turn_grounder_ms > 0 else None
+            p_ms = max(0.0, turn_latency_ms - self._turn_grounder_ms) if g_ms is not None else turn_latency_ms
             try:
                 self.visual_ring.record_turn(
                     turn=turn,
@@ -9443,6 +9667,11 @@ class Brain:
                     actions=list(self._turn_proposed_actions),
                     timing=pt,
                     latency_ms=turn_latency_ms,
+                    planner_ms=p_ms,
+                    grounder_ms=g_ms,
+                    grounding_mode=self.cfg.grounding_mode,
+                    grounder_target=self._turn_grounder_target,
+                    grounder_fallback=self._turn_grounder_fallback,
                     changed_rect=(frame.meta or {}).get("changed_rect"),
                     drop_reasons=list(self._turn_drop_reasons),
                 )
@@ -12035,6 +12264,9 @@ class Brain:
         low_conf = self._turn_zoom_low_confidence
         self._turn_zoom_candidate = None
         self._turn_zoom_low_confidence = False
+        if self._turn_pointer_zoom_refined:
+            self._turn_pointer_zoom_refined = False
+            return False
         if cmd is None or self._zoom_refining:
             return False
 

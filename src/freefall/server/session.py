@@ -1755,9 +1755,24 @@ class Session:
         return bool(self.target_app) or (self.capture_mode == "screen" and "ax.elements" in self.capabilities)
 
     def pointer(self):
-        """The pointer lane, only for a remote client capturing one target app
-        (Private mode). Screen capture and local sessions never get one.
+        """The pointer lane.
+
+        In `planner_direct` mode, restricted to remote clients capturing one
+        target app (Private mode). In `local_pointer` mode, screen capture is
+        allowed fail-closed ONLY when the resolved grounder URL host is loopback.
         """
+        gmode = getattr(self.cfg, "grounding_mode", "planner_direct")
+        if gmode == "local_pointer":
+            spec = self.cfg.pointer or "local_vlm"
+            from urllib.parse import urlsplit
+
+            from ..point import get_pointer, pointer_url
+            from ..point.dexter import is_loopback
+
+            url = pointer_url(spec, self.cfg)
+            if not self.private_capture and not is_loopback(urlsplit(url).hostname):
+                return None
+            return get_pointer(spec, self.cfg)
         if not self.cfg.pointer or not self.private_capture:
             return None
         from ..point import get_pointer
@@ -1847,6 +1862,9 @@ class Session:
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
                 named_press=getattr(cfg, "named_press", True),
+                grounding_mode=getattr(cfg, "grounding_mode", "planner_direct"),
+                planner_light_max_width=getattr(cfg, "planner_light_max_width", 960),
+                planner_light_jpeg_quality=getattr(cfg, "planner_light_jpeg_quality", 70),
                 # Planned lines only: instant commands, routines and `act`
                 # lines never go to a model and keep their benchmarked speed.
                 read_back=planned and read_back[0],

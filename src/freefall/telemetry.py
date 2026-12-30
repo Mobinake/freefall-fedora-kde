@@ -224,13 +224,25 @@ def extract_visual_action(cmd: Any) -> dict[str, Any]:
 
 def _has_xy(action: dict[str, Any]) -> bool:
     x, y = action.get("x"), action.get("y")
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and isinstance(y, (int, float)) and not isinstance(y, bool)
+    return (
+        isinstance(x, (int, float))
+        and not isinstance(x, bool)
+        and isinstance(y, (int, float))
+        and not isinstance(y, bool)
+    )
 
 
 def _action_label(action: dict[str, Any]) -> str:
     verb = str(action.get("verb") or "action")
+    target = action.get("target")
+    target_str = " ".join(str(target).split()).strip() if isinstance(target, str) else ""
     if _has_xy(action):
-        return f"{verb} ({int(round(action['x']))}, {int(round(action['y']))})"
+        base = f"{verb} ({int(round(action['x']))}, {int(round(action['y']))})"
+        if target_str:
+            return f'"{target_str}" -> {base}'
+        return base
+    if target_str:
+        return f'"{target_str}" -> {verb}'
     return verb
 
 
@@ -339,7 +351,9 @@ class VisualRingBuffer:
         task: str = "",
         scenario_id: str | None = None,
     ) -> None:
-        self.root_dir = Path(root_dir) if (root_dir is not None and str(root_dir).strip()) else default_visual_ring_dir()
+        self.root_dir = (
+            Path(root_dir) if (root_dir is not None and str(root_dir).strip()) else default_visual_ring_dir()
+        )
         self.session_id = _safe_session_id(session_id)
         self.session_dir = self.root_dir / self.session_id
         self.max_sessions = max(1, int(max_sessions))
@@ -385,6 +399,11 @@ class VisualRingBuffer:
         tokens: dict[str, Any] | None = None,
         timing: Any = None,
         latency_ms: float = 0.0,
+        planner_ms: float | None = None,
+        grounder_ms: float | None = None,
+        grounding_mode: str | None = None,
+        grounder_target: str | None = None,
+        grounder_fallback: str | None = None,
         changed_rect: list[int] | tuple[int, ...] | None = None,
         drop_reasons: list[dict[str, Any]] | None = None,
         timestamp: str | None = None,
@@ -412,6 +431,12 @@ class VisualRingBuffer:
             if _has_xy(item):
                 entry["x"] = int(round(item["x"]))
                 entry["y"] = int(round(item["y"]))
+            target = item.get("target")
+            if isinstance(target, str) and target.strip():
+                # why: redact before truncating so secrets split at the cap never leak as a prefix.
+                cleaned_target = " ".join(str(_redact_obj(target)).split())
+                if cleaned_target:
+                    entry["target"] = cleaned_target[:64]
             norm_actions.append(entry)
 
         norm_drops: list[dict[str, Any]] = []
@@ -451,6 +476,16 @@ class VisualRingBuffer:
             "drop_reasons": norm_drops,
             "frame": {"width": int(width), "height": int(height), "seq": int(seq)},
         }
+        if planner_ms is not None and not isinstance(planner_ms, bool):
+            meta["planner_ms"] = round(max(0.0, float(planner_ms)), 1)
+        if grounder_ms is not None and not isinstance(grounder_ms, bool):
+            meta["grounder_ms"] = round(max(0.0, float(grounder_ms)), 1)
+        if isinstance(grounding_mode, str) and grounding_mode.strip():
+            meta["grounding_mode"] = grounding_mode.strip()
+        if isinstance(grounder_target, str) and grounder_target.strip():
+            meta["grounder_target"] = " ".join(grounder_target.split())[:160]
+        if isinstance(grounder_fallback, str) and grounder_fallback.strip():
+            meta["grounder_fallback"] = grounder_fallback.strip()[:80]
         meta = _redact_obj(meta)
         _write_private_bytes(meta_path, json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8"))
 

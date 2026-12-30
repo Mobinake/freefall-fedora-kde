@@ -183,6 +183,14 @@ point "Click the \\"Apply\\" button"   (one short mouse step: click, double clic
 - Prefer point over guessing coordinates for small or hard-to-find targets. One target per point line. Type and press keys yourself.
 """
 
+LOCAL_POINTER_PROMPT = """
+Local visual grounding (available in this session):
+point "<unambiguous visual description>"   (e.g. point "blue Save button in bottom-right corner")
+- Prefer point with a clear visual description (text, icon, color, role, and screen region) instead of guessing pixel coordinates. The local grounder resolves exact coordinates on the full-resolution screenshot and clicks it.
+- Emit one target per point line. Type text and press keyboard shortcuts yourself.
+- If point fails or is unavailable, fall back to click X Y or inspect X Y W H.
+"""
+
 
 ELEMENT_PROMPT = """
 Element commands (this turn lists the app's accessibility elements as #N):
@@ -355,6 +363,7 @@ def system_prompt(
     space: str = "pixels",
     *,
     pointer: bool = False,
+    grounding_mode: str = "planner_direct",
     elements: bool = False,
     guide: bool = False,
     platform: str | None = None,
@@ -376,6 +385,7 @@ def system_prompt(
     can_media/can_window/can_clipboard: client advertised native OS primitive
     capabilities for media.*, window.*, and clipboard.*.
     pointer: add the `point "..."` line.
+    grounding_mode: "planner_direct" (default) or "local_pointer".
     elements: add the element commands (only when this turn has a table).
     guide: the teaching prompt (Guide mode): say, point and ink only.
     platform: the client's OS (session.create). None: the brain's own OS.
@@ -414,7 +424,8 @@ def system_prompt(
         if elements
         else ""
     )
-    return prompt + os_sections + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    pointer_block = (LOCAL_POINTER_PROMPT if grounding_mode == "local_pointer" else POINT_PROMPT) if pointer else ""
+    return prompt + os_sections + el + pointer_block + seen + _language_hint(language)
 
 
 # The clock the Now line reads: None is the brain's local clock. A replay sets
