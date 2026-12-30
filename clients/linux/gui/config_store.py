@@ -60,6 +60,9 @@ DEFAULT_MOUSE_SPEED = "fast"
 MOUSE_SPEED_CHOICES: tuple[str, ...] = ("fast", "balanced", "deliberate")
 DEFAULT_REASONING_EFFORT = "low"
 REASONING_EFFORT_CHOICES: tuple[str, ...] = ("off", "low", "medium")
+DEFAULT_GROUNDING_MODE = "planner_direct"
+GROUNDING_MODES: tuple[str, ...] = ("planner_direct", "local_pointer")
+DEFAULT_LOCAL_GROUNDER_URL = "http://127.0.0.1:8089/v1/chat/completions"
 DEFAULT_WAYLAND_PHYSICAL_TAKEOVER = False
 DEFAULT_PII_REDACTION = "off"
 DEFAULT_PII_MODEL = "rfdetr:v11"
@@ -355,6 +358,14 @@ def normalize_reasoning_effort(value: Any) -> str:
     return DEFAULT_REASONING_EFFORT
 
 
+def normalize_grounding_mode(value: Any) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in GROUNDING_MODES:
+            return cleaned
+    return DEFAULT_GROUNDING_MODE
+
+
 def normalize_wayland_physical_takeover(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -445,6 +456,7 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         "provider": DEFAULT_PROVIDER,
         "decider": DEFAULT_DECIDER,
         "reasoning_effort": DEFAULT_REASONING_EFFORT,
+        "grounding_mode": DEFAULT_GROUNDING_MODE,
         "confirmations": DEFAULT_CONFIRMATIONS,
         "confirm_close": DEFAULT_CONFIRM_CLOSE,
         "max_width": DEFAULT_MAX_WIDTH,
@@ -477,6 +489,8 @@ def read_config(path: Path | None = None) -> dict[str, Any]:
         result["decider"] = data["decider"].strip()
     if "reasoning_effort" in data:
         result["reasoning_effort"] = normalize_reasoning_effort(data["reasoning_effort"])
+    if "grounding_mode" in data:
+        result["grounding_mode"] = normalize_grounding_mode(data["grounding_mode"])
     if isinstance(data.get("confirmations"), bool):
         result["confirmations"] = data["confirmations"]
     if isinstance(data.get("confirm_close"), bool):
@@ -531,6 +545,7 @@ def write_config(
     confirmations: bool | None = None,
     confirm_close: bool | None = None,
     reasoning_effort: str | None = None,
+    grounding_mode: str | None = None,
     stt: str | None = None,
     stt_language: str | None = None,
     voice_engine: str | None = None,
@@ -563,6 +578,8 @@ def write_config(
         updates["confirm_close"] = "true" if bool(confirm_close) else "false"
     if reasoning_effort is not None:
         updates["reasoning_effort"] = _toml_string(normalize_reasoning_effort(reasoning_effort))
+    if grounding_mode is not None:
+        updates["grounding_mode"] = _toml_string(normalize_grounding_mode(grounding_mode))
     if stt is not None:
         updates["stt"] = _toml_string(stt.strip() or "off")
     if stt_language is not None:
@@ -803,6 +820,7 @@ def build_child_env(
     provider: str | None = None,
     decider: str | None = None,
     reasoning_effort: str | None = None,
+    grounding_mode: str | None = None,
     confirmations: bool | None = None,
     confirm_close: bool | None = None,
     stt: str | None = None,
@@ -835,6 +853,7 @@ def build_child_env(
             "provider": DEFAULT_PROVIDER,
             "decider": DEFAULT_DECIDER,
             "reasoning_effort": DEFAULT_REASONING_EFFORT,
+            "grounding_mode": DEFAULT_GROUNDING_MODE,
             "confirmations": DEFAULT_CONFIRMATIONS,
             "confirm_close": DEFAULT_CONFIRM_CLOSE,
             "max_width": DEFAULT_MAX_WIDTH,
@@ -861,6 +880,10 @@ def build_child_env(
         env["FREEFALL_REASONING_EFFORT"] = normalize_reasoning_effort(reasoning_effort)
     elif not env.get("FREEFALL_REASONING_EFFORT", "").strip():
         env["FREEFALL_REASONING_EFFORT"] = normalize_reasoning_effort(cfg.get("reasoning_effort"))
+    if grounding_mode is not None:
+        env["FREEFALL_GROUNDING_MODE"] = normalize_grounding_mode(grounding_mode)
+    elif not env.get("FREEFALL_GROUNDING_MODE", "").strip():
+        env["FREEFALL_GROUNDING_MODE"] = normalize_grounding_mode(cfg.get("grounding_mode"))
     if confirmations is not None:
         env["FREEFALL_CONFIRMATIONS"] = "true" if bool(confirmations) else "false"
     elif not env.get("FREEFALL_CONFIRMATIONS", "").strip():

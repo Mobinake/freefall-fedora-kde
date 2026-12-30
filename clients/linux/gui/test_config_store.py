@@ -183,6 +183,55 @@ class ConfigStoreMouseSpeedTests(unittest.TestCase):
         self.cfg_path.write_text('reasoning_effort = "turbo"\n', encoding="utf-8")
         self.assertEqual(config_store.read_config(self.cfg_path)["reasoning_effort"], "low")
 
+    def test_grounding_mode_defaults_normalization_persistence_and_env(self) -> None:
+        cfg = config_store.read_config(self.cfg_path)
+        self.assertEqual(cfg["grounding_mode"], "planner_direct")
+        self.assertEqual(config_store.GROUNDING_MODES, ("planner_direct", "local_pointer"))
+        self.assertEqual(
+            config_store.DEFAULT_LOCAL_GROUNDER_URL,
+            "http://127.0.0.1:8089/v1/chat/completions",
+        )
+        self.assertEqual(config_store.normalize_grounding_mode("LOCAL_POINTER"), "local_pointer")
+        self.assertEqual(config_store.normalize_grounding_mode(" planner_direct "), "planner_direct")
+        self.assertEqual(config_store.normalize_grounding_mode("unknown"), "planner_direct")
+        self.assertEqual(config_store.normalize_grounding_mode(42), "planner_direct")
+
+        config_store.write_config(
+            config_store.DEFAULT_PROVIDER,
+            config_store.DEFAULT_DECIDER,
+            1920,
+            path=self.cfg_path,
+            grounding_mode="local_pointer",
+        )
+        parsed = tomllib.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["grounding_mode"], "local_pointer")
+        self.assertEqual(config_store.read_config(self.cfg_path)["grounding_mode"], "local_pointer")
+
+        env = config_store.build_child_env(
+            base_env={},
+            config_path=self.cfg_path,
+            secrets_path=self.base / "missing.env",
+        )
+        self.assertEqual(env["FREEFALL_GROUNDING_MODE"], "local_pointer")
+
+        env_override = config_store.build_child_env(
+            base_env={"FREEFALL_GROUNDING_MODE": "planner_direct"},
+            config_path=self.cfg_path,
+            secrets_path=self.base / "missing.env",
+        )
+        self.assertEqual(env_override["FREEFALL_GROUNDING_MODE"], "planner_direct")
+
+        env_explicit = config_store.build_child_env(
+            base_env={"FREEFALL_GROUNDING_MODE": "planner_direct"},
+            config_path=self.cfg_path,
+            secrets_path=self.base / "missing.env",
+            grounding_mode="local_pointer",
+        )
+        self.assertEqual(env_explicit["FREEFALL_GROUNDING_MODE"], "local_pointer")
+
+        self.cfg_path.write_text('grounding_mode = "bogus"\n', encoding="utf-8")
+        self.assertEqual(config_store.read_config(self.cfg_path)["grounding_mode"], "planner_direct")
+
 
 if __name__ == "__main__":
     unittest.main()

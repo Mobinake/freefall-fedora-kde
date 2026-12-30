@@ -493,6 +493,26 @@ class SettingsDialog(QDialog):
         reasoning_row.addWidget(self.reasoning_effort_box)
         models_body.addLayout(reasoning_row)
 
+        grounding_row = QHBoxLayout()
+        grounding_lbl = QLabel("Grounding Mode")
+        grounding_lbl.setObjectName("fieldLabel")
+        self.grounding_mode_box = QComboBox()
+        for code, label in (
+            ("planner_direct", "Planner Direct"),
+            ("local_pointer", "Local Pointer (Holo2-4B)"),
+        ):
+            self.grounding_mode_box.addItem(label, code)
+        cur_grounding = config_store.normalize_grounding_mode(
+            cfg.get("grounding_mode", config_store.DEFAULT_GROUNDING_MODE)
+        )
+        gmode_idx = self.grounding_mode_box.findData(cur_grounding)
+        self.grounding_mode_box.setCurrentIndex(gmode_idx if gmode_idx >= 0 else 0)
+        self.grounding_mode_box.setMinimumWidth(190)
+        grounding_row.addWidget(grounding_lbl)
+        grounding_row.addStretch()
+        grounding_row.addWidget(self.grounding_mode_box)
+        models_body.addLayout(grounding_row)
+
         safety_divider = QFrame()
         safety_divider.setFixedHeight(1)
         safety_divider.setStyleSheet("background-color: rgba(255, 255, 255, 18); border: none;")
@@ -851,6 +871,7 @@ class SettingsDialog(QDialog):
         self.provider_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.decider_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.reasoning_effort_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
+        self.grounding_mode_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
         self.confirm_actions_cb.toggled.connect(lambda _c: self._refresh_section_summaries())
         self.stt_box.currentTextChanged.connect(lambda _t: self._refresh_section_summaries())
         self.stt_lang_box.currentIndexChanged.connect(lambda _i: self._refresh_section_summaries())
@@ -893,8 +914,10 @@ class SettingsDialog(QDialog):
         prov = config_store.short_model_name(self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER)
         dec = config_store.short_model_name(self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER)
         effort_val = config_store.normalize_reasoning_effort(self.reasoning_effort_box.currentData())
+        gmode_val = config_store.normalize_grounding_mode(self.grounding_mode_box.currentData())
+        gmode_short = "Local" if gmode_val == "local_pointer" else "Direct"
         confirm_state = "Ask On" if self.confirm_actions_cb.isChecked() else "Ask Off"
-        self.models_section.set_summary(f"{prov} · {dec} · {effort_val} · {confirm_state}")
+        self.models_section.set_summary(f"{prov} · {dec} · {effort_val} · {gmode_short} · {confirm_state}")
 
         engine = config_store.normalize_voice_engine(self.voice_engine_box.currentData())
         if engine == "live_multimodal":
@@ -1161,6 +1184,7 @@ class SettingsDialog(QDialog):
         provider = self.provider_box.currentText().strip() or config_store.DEFAULT_PROVIDER
         decider = self.decider_box.currentText().strip() or config_store.DEFAULT_DECIDER
         reasoning_effort = config_store.normalize_reasoning_effort(self.reasoning_effort_box.currentData())
+        grounding_mode = config_store.normalize_grounding_mode(self.grounding_mode_box.currentData())
         confirm_active = bool(self.confirm_actions_cb.isChecked())
         voice_engine = config_store.normalize_voice_engine(self.voice_engine_box.currentData())
         live_provider = config_store.normalize_live_provider(self.live_provider_box.currentText())
@@ -1195,6 +1219,7 @@ class SettingsDialog(QDialog):
                 confirmations=confirm_active,
                 confirm_close=confirm_active,
                 reasoning_effort=reasoning_effort,
+                grounding_mode=grounding_mode,
                 stt=stt,
                 stt_language=stt_language,
                 voice_engine=voice_engine,
@@ -1221,6 +1246,7 @@ class SettingsDialog(QDialog):
             "provider": provider,
             "decider": decider,
             "reasoning_effort": reasoning_effort,
+            "grounding_mode": grounding_mode,
             "confirmations": confirm_active,
             "confirm_close": confirm_active,
             "max_width": max_width,
