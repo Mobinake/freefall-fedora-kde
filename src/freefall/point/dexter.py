@@ -59,6 +59,12 @@ class PointResult:
     setup_ms: float = 0.0  # connect + view + warmup + session
     first_press_ms: float | None = None  # instruction -> first click-like line
     capture: Rect | None = None
+    grounder_ms: float | None = None
+    resolved_xy: tuple[int, int] | None = None
+    global_xy: tuple[int, int] | None = None
+    target: str = ""
+    fallback_reason: str | None = None
+    zoom_refined: bool = False
 
     def summary(self) -> str:
         s = f"pointer {self.status}"

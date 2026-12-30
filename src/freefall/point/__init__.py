@@ -8,6 +8,8 @@ scroll). Each line goes through the safety gate and the client like any other.
     pointer = ""                          off (default)
     pointer = "dexter"                    dexter-server at FREEFALL_DEXTER_URL
     pointer = "dexter:ws://host:8765/ws"  dexter-server at that URL
+    pointer = "local_vlm"                 Holo2/VLM HTTP endpoint at FREEFALL_LOCAL_GROUNDER_URL
+    pointer = "holo2"                     alias for local_vlm
 """
 
 from __future__ import annotations
@@ -17,8 +19,20 @@ from typing import Protocol
 
 from ..config import Config, split_spec
 from .dexter import DexterPointer, PointerError, PointResult, check_url, cleartext_remote
+from .local_vlm import LocalVLMGrounder, apply_monitor_offset, check_local_vlm_url, parse_holo2_coords
 
-__all__ = ["Pointer", "PointResult", "PointerError", "get_pointer", "pointer_url", "guard_for"]
+__all__ = [
+    "Pointer",
+    "PointResult",
+    "PointerError",
+    "LocalVLMGrounder",
+    "parse_holo2_coords",
+    "apply_monitor_offset",
+    "check_local_vlm_url",
+    "get_pointer",
+    "pointer_url",
+    "guard_for",
+]
 
 
 class Pointer(Protocol):
@@ -37,8 +51,13 @@ class Pointer(Protocol):
 
 def pointer_url(spec: str, cfg: Config) -> str:
     vendor, rest = split_spec(spec)
+    if vendor in ("local_vlm", "holo2"):
+        url = rest or cfg.local_grounder_url
+        if not url:
+            raise PointerError(f"pointer {vendor} needs FREEFALL_LOCAL_GROUNDER_URL")
+        return check_local_vlm_url(url)
     if vendor != "dexter":
-        raise PointerError(f"unknown pointer {spec!r} (use dexter or dexter:ws://host:port/ws)")
+        raise PointerError(f"unknown pointer {spec!r} (use dexter, dexter:ws://host:port/ws, local_vlm, or holo2)")
     url = rest or cfg.dexter_url
     if not url:
         raise PointerError("pointer dexter needs FREEFALL_DEXTER_URL (for example ws://127.0.0.1:8770/ws)")
@@ -72,10 +91,20 @@ def guard_for(cfg: Config) -> Callable[[bytes], None] | None:
 def get_pointer(spec: str, cfg: Config) -> Pointer | None:
     if not spec or spec.strip().lower() in ("off", "none"):
         return None
+    vendor, _ = split_spec(spec)
+    url = pointer_url(spec, cfg)
+    if vendor in ("local_vlm", "holo2"):
+        return LocalVLMGrounder(
+            url,
+            model=cfg.local_grounder_model,
+            timeout_s=cfg.local_grounder_timeout_s,
+            guard=guard_for(cfg),
+            api_key=cfg.api_key("local_vlm") or cfg.api_key("holo2"),
+        )
     from .. import __version__
 
     return DexterPointer(
-        pointer_url(spec, cfg),
+        url,
         key=cfg.api_key("dexter"),
         max_seconds=cfg.pointer_max_seconds,
         max_presses=cfg.pointer_max_presses,

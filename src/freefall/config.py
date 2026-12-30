@@ -42,6 +42,8 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 
 # The safety gate's profiles (Config.gate_profile; safety/gate.py).
 GATE_PROFILES = ("main", "floor")
+# Pointer grounding modes (Config.grounding_mode; point/local_vlm.py).
+GROUNDING_MODES = ("planner_direct", "local_pointer")
 
 
 def gate_profile_notice(cfg) -> str | None:
@@ -64,6 +66,12 @@ FREEFALL_ENVS = {
     "FREEFALL_VISUAL_RING_DIR": "visual_ring_dir",
     "FREEFALL_REASONING_EFFORT": "reasoning_effort",
     "FREEFALL_ENABLE_FAST_PATHS": "enable_fast_paths",
+    "FREEFALL_GROUNDING_MODE": "grounding_mode",
+    "FREEFALL_LOCAL_GROUNDER_URL": "local_grounder_url",
+    "FREEFALL_LOCAL_GROUNDER_MODEL": "local_grounder_model",
+    "FREEFALL_LOCAL_GROUNDER_TIMEOUT_S": "local_grounder_timeout_s",
+    "FREEFALL_PLANNER_LIGHT_MAX_WIDTH": "planner_light_max_width",
+    "FREEFALL_PLANNER_LIGHT_JPEG_QUALITY": "planner_light_jpeg_quality",
 }
 
 # Where Windows keeps the environment variables new processes get: the
@@ -227,6 +235,14 @@ _CWD_CONFIG_REFUSED = frozenset(
         "can_media",
         "can_window",
         "can_clipboard",
+        # Local VLM grounding and lightweight planner image settings: a cloned
+        # repo must not redirect screen frames or degrade planner image quality.
+        "grounding_mode",
+        "local_grounder_url",
+        "local_grounder_model",
+        "local_grounder_timeout_s",
+        "planner_light_max_width",
+        "planner_light_jpeg_quality",
     }
 )
 
@@ -408,6 +424,13 @@ class Config:
     pointer_guard_box: str = ""
     # ws:// to a host that is not this Mac is refused unless this is set.
     dexter_allow_cleartext: bool = False
+    # Hybrid local VLM grounding (point/local_vlm.py) and lightweight planner images.
+    grounding_mode: str = "planner_direct"
+    local_grounder_url: str = "http://127.0.0.1:8089/v1/chat/completions"
+    local_grounder_model: str = "holo2-4b"
+    local_grounder_timeout_s: float = 4.0
+    planner_light_max_width: int = 960
+    planner_light_jpeg_quality: int = 70
 
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
@@ -1013,6 +1036,36 @@ def load_config(
             "(check FREEFALL_REASONING_EFFORT or the config file)"
         )
     cfg.reasoning_effort = effort
+    grounding_mode = str(cfg.grounding_mode).strip().lower()
+    if grounding_mode not in GROUNDING_MODES:
+        raise ConfigError(
+            f"grounding_mode must be one of {', '.join(GROUNDING_MODES)}, not {cfg.grounding_mode!r} "
+            "(check FREEFALL_GROUNDING_MODE or the config file)"
+        )
+    cfg.grounding_mode = grounding_mode
+    if not (math.isfinite(cfg.local_grounder_timeout_s) and cfg.local_grounder_timeout_s > 0):
+        raise ConfigError(
+            f"local_grounder_timeout_s must be greater than 0, not {cfg.local_grounder_timeout_s!r} "
+            "(check FREEFALL_LOCAL_GROUNDER_TIMEOUT_S or the config file)"
+        )
+    if (
+        isinstance(cfg.planner_light_max_width, bool)
+        or not isinstance(cfg.planner_light_max_width, int)
+        or cfg.planner_light_max_width <= 0
+    ):
+        raise ConfigError(
+            f"planner_light_max_width must be greater than 0, not {cfg.planner_light_max_width!r} "
+            "(check FREEFALL_PLANNER_LIGHT_MAX_WIDTH or the config file)"
+        )
+    if (
+        isinstance(cfg.planner_light_jpeg_quality, bool)
+        or not isinstance(cfg.planner_light_jpeg_quality, int)
+        or not (1 <= cfg.planner_light_jpeg_quality <= 100)
+    ):
+        raise ConfigError(
+            f"planner_light_jpeg_quality must be between 1 and 100, not {cfg.planner_light_jpeg_quality!r} "
+            "(check FREEFALL_PLANNER_LIGHT_JPEG_QUALITY or the config file)"
+        )
     return cfg
 
 
