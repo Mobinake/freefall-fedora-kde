@@ -1,13 +1,13 @@
-# Freefall Fedora KDE Fork — Agent Workflow
+# Freefall Linux Fork — Agent Workflow
 
 ## Remotes and Branches (PR-Optional Workflow on `main`)
 
-- `fork` (`Mobinake/freefall-fedora-kde`): personal Fedora 45 KDE fork. Default and primary working branch is `main` (`fedora-kde-main` is legacy/deprecated — do not push new work to it).
+- `fork` (`Mobinake/freefall-linux`): personal Linux-exclusive fork (tested on Fedora 45 KDE Plasma Wayland). Default and primary working branch is `main` (`fedora-kde-main` is legacy/deprecated — do not push new work to it).
 - `origin` (`walidboulanouar/freefall`): upstream repository (read-only). Never push to `origin` and never open pull requests against `walidboulanouar/freefall`.
 - **Ask Before PR vs Direct to `main` (Mandatory)**:
   - Before starting work on any problem or task, **always ask the owner whether to open a PR**.
   - **If the owner says no or does not reply**: commit and push work directly to `fork main` (`git push fork main`) after passing local gates.
-  - **If the owner says yes**: create a branch from `fork/main`, accumulate all commits for the task on that branch, and open a single PR against `fork` (`Mobinake/freefall-fedora-kde`) `main` so commits are batched together and GitHub Actions (which triggers on `push` to `main`) runs once on merge instead of on every individual commit.
+  - **If the owner says yes**: create a branch from `fork/main`, accumulate all commits for the task on that branch, and open a single PR against `fork` (`Mobinake/freefall-linux`) `main` so commits are batched together and GitHub Actions (which triggers on `push` to `main`) runs once on merge instead of on every individual commit.
 
 ## Commits and Tracking
 
@@ -50,4 +50,4 @@ Whenever `pyproject.toml` version bumps or significant changes (Rust client, GUI
 1. Rebuild locally via `clients/linux/packaging/build-appimage.sh`, refresh desktop via `./clients/linux/packaging/install-desktop.sh`, and run smoke test + local gates above.
 2. Verify version match, freshness (`mtime >= latest relevant commit`), and SHA-256 via the global `release-artifact` skill:
    `python3 ~/.gemini/config/skills/release-artifact/scripts/verify_release_artifact.py --repo . --kind appimage --write-sums .scratch/release-assets`
-3. Never commit `.AppImage` binaries into Git. After explicit owner approval, publish `Freefall-linux-x86_64.AppImage` + `SHA256SUMS` to GitHub Releases on `fork` (`Mobinake/freefall-fedora-kde`) under tag `linux-vX.Y.Z` (`gh release create`).
+3. Never commit `.AppImage` binaries into Git. After explicit owner approval, publish `Freefall-linux-x86_64.AppImage` + `SHA256SUMS` to GitHub Releases on `fork` (`Mobinake/freefall-linux`) under tag `linux-vX.Y.Z` (`gh release create`).

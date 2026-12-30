@@ -9,7 +9,7 @@ This fork provides a working **Freefall** build (Rust Linux client `freefall-lin
 
 ## Fork Overview vs Upstream (`walidboulanouar/freefall`)
 
-| Area | Upstream (`walidboulanouar/freefall`) | This Fork (`Mobinake/freefall-fedora-kde`) |
+| Area | Upstream (`walidboulanouar/freefall`) | This Fork (`Mobinake/freefall-linux`) |
 |---|---|---|
 | Primary target | macOS-first; Windows and Linux in preview | Tuned and hardened for **Fedora 45, KDE Plasma 6.8, Wayland, PipeWire 1.6, `xdg-desktop-portal-kde`** |
 | Linux capture & portals | Basic Linux preview path | DMA-BUF `mapoffset`/bounds safety, `SPA_PARAM_Buffers` negotiation, stream-loss recovery, `Session::Closed` handling, restore-token and symlink hardening |
@@ -138,7 +138,7 @@ Based on upstream `main` (`a85dec9`):
 FREEFALL_PII_REDACTION=on ./.scratch/appimage/Freefall-x86_64.AppImage --text "describe what is on screen"
 ```
 
-> The minimal, zero-overlap subset of fixes (items 1 partial + 7) is kept separately on branch [`fix/wayland-restore-stopfile-stream-loss`](https://github.com/Mobinake/freefall-fedora-kde/tree/fix/wayland-restore-stopfile-stream-loss) for upstream PR [`#2960`](https://github.com/walidboulanouar/freefall/pull/2960).
+> The minimal, zero-overlap subset of fixes (items 1 partial + 7) is kept separately on branch [`fix/wayland-restore-stopfile-stream-loss`](https://github.com/Mobinake/freefall-linux/tree/fix/wayland-restore-stopfile-stream-loss) for upstream PR [`#2960`](https://github.com/walidboulanouar/freefall/pull/2960).
 
 ## Quick Start (Fedora 45 KDE Plasma)
 

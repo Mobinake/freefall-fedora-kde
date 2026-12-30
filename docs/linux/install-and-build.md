@@ -4,11 +4,11 @@
 
 ## 1. Download the Prebuilt Linux AppImage
 
-Prebuilt releases live on [`Mobinake/freefall-fedora-kde/releases`](https://github.com/Mobinake/freefall-fedora-kde/releases/latest). The AppImage bundles `freefall-linux` (with PipeWire), CPython `3.12.16`, the PySide6 GUI scripts, and pinned ONNX Runtime for optional local PII redaction.
+Prebuilt releases live on [`Mobinake/freefall-linux/releases`](https://github.com/Mobinake/freefall-linux/releases/latest). The AppImage bundles `freefall-linux` (with PipeWire), CPython `3.12.16`, the PySide6 GUI scripts, and pinned ONNX Runtime for optional local PII redaction.
 
 ```bash
-curl -fLO https://github.com/Mobinake/freefall-fedora-kde/releases/latest/download/Freefall-linux-x86_64.AppImage
-curl -fLO https://github.com/Mobinake/freefall-fedora-kde/releases/latest/download/SHA256SUMS
+curl -fLO https://github.com/Mobinake/freefall-linux/releases/latest/download/Freefall-linux-x86_64.AppImage
+curl -fLO https://github.com/Mobinake/freefall-linux/releases/latest/download/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
 chmod +x Freefall-linux-x86_64.AppImage
 ```

@@ -1,7 +1,7 @@
 # Freefall Evolution Summary (Phase 0 -> Phase 4)
 
 This document summarizes the architectural progression across Phases 0 through 4 on the
-Fedora KDE fork (`Mobinake/freefall-fedora-kde`), together with verified offline test
+Linux-exclusive fork (`Mobinake/freefall-linux`), together with verified offline test
 counts and pending live benchmarks. No live desktop or GPU latency numbers are
 fabricated here.
 
@@ -90,3 +90,18 @@ with 16–18 px target boxes):
   - `local_grounder_max_width = 1280` (`FREEFALL_LOCAL_GROUNDER_MAX_WIDTH`) added as default in `Config`, `LocalVLMGrounder`, and `bench_holo2.py` to cut cold latency by 2.3x (`1812 ms` vs `4214 ms`, comfortably inside the `4.0 s` timeout) and reduce GPU load/fan noise while keeping `0..1000` coordinate mapping in full active-frame pixels and 2x zoom crops at full resolution.
 - **Note on KV cache hits:** a second consecutive pass over identical synthetic `1920x1080` probes dropped to `515.50 ms` p50 (`600.23 ms` p95); changing desktop frames do not hit KV cache, so cold latency reflects real turn cost.
 - Status: **COMPLETED** (synthetic 10-target GPU benchmark on RX 6600; full desktop session evals remain under A3).
+
+## `v0.5.0` Release Verification (`Mobinake/freefall-linux`)
+
+Executed on commit `0ee2895` (`v0.5.0` version bump and Linux-exclusive metadata) prior to publishing `linux-v0.5.0`:
+
+| Check / Benchmark | Verified Result |
+| --- | --- |
+| AppImage build (`build-appimage-22.04.sh`) | PASS — `109.15 MiB`, `glibc <= 2.35`, clean path-leak check, SHA-256 `b515c71f74585996bd69384400e1499e718925e1e02f2bbd1a38c11184b6465d` |
+| AppImage `doctor` & fake dry-run smoke | PASS (`freefall 0.5.0`, Wayland/PipeWire/Portal/AT-SPI/PII ok, smoke exit `0`) |
+| Python pytest (17 suites: AGENTS.md + Phase 0–4 + `test_eval_harness.py`) | **1062 passed, 0 failed** |
+| Linux GUI unit tests (`clients/linux/gui`) | **217 passed, 0 failed** (`9.095s`) |
+| Rust Docker tests (`freefall-protocol`, `freefall-client-core`, `freefall-linux`) | **424 passed, 0 failed, 1 ignored** (`425` listed) |
+| Eval harness (`evals/run_baseline.py --list` / `--mode synthetic`) | 12 scenarios listed; synthetic report OK (`4` collector fixtures) |
+| Live RX 6600 Holo2-4B (`1280x720`, `ctx=3072`, `--timeout 4.0`) | **100.0% parse / 100.0% hit (10/10)**, p50 **`1784.82 ms`**, p95 **`2114.07 ms`** (sample 0 cold `2366.75 ms`), mean/max error **`2.99 / 5.10 px`**, VRAM **`6520.7 / 8176.0 MiB`** (`1509 MiB` after shutdown) |
+| Repo gates (`gate.py leaks`, `gate.py conflicts`, `ruff check`) | PASS (`leaks: ok`, `conflicts: ok`, `All checks passed!`) |

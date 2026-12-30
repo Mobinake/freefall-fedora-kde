@@ -2,13 +2,13 @@
 
 # What's New vs Original Freefall
 
-This page documents what [`Mobinake/freefall-fedora-kde`](https://github.com/Mobinake/freefall-fedora-kde) adds, fixes, and adapts compared to upstream [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall).
+This page documents what [`Mobinake/freefall-linux`](https://github.com/Mobinake/freefall-linux) adds, fixes, and adapts compared to upstream [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall).
 
 > **Upstream sync status:** based on `v0.3.1` with upstream `main` synced through commit `a85dec9` (including upstream task lists, `say.stream`/`say.partial`, `act-or-wait` settle logic, Wayland share-picker timeout/messages, and consent keepalive fixes).
 
 ## Side-by-Side Comparison
 
-| Capability | Upstream `walidboulanouar/freefall` | This Linux Fork (`Mobinake/freefall-fedora-kde`) |
+| Capability | Upstream `walidboulanouar/freefall` | This Linux Fork (`Mobinake/freefall-linux`) |
 |---|---|---|
 | Primary OS focus | macOS-first; Windows and Linux in preview | **Linux-first** (Wayland, PipeWire, KDE Plasma 6.8 on Fedora 45) |
 | Desktop UI | macOS Swift app; CLI-only on Linux | Native **PySide6 floating pill GUI** with popover, cards, tray, and Settings |
