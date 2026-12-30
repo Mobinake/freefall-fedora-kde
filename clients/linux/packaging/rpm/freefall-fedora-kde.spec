@@ -2,12 +2,12 @@
 %bcond_without vendor
 
 Name:           freefall-fedora-kde
-Version:        0.3.1
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Floating computer-use agent for Fedora KDE Plasma (Wayland & PipeWire)
 
 License:        MIT
-URL:            https://github.com/Mobinake/freefall-fedora-kde
+URL:            https://github.com/Mobinake/freefall-linux
 Source0:        %{name}-%{version}.tar.gz
 %if %{with vendor}
 Source1:        %{name}-%{version}-vendor.tar.gz
